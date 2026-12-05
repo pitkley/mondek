@@ -8,6 +8,9 @@ defmodule Mondek.Application do
       [
         Mondek.Repo,
         Mondek.GatewayKeys,
+        Supervisor.child_spec({Mondek.GatewayKeys, name: Mondek.CloudflareDiagnosticKeys},
+          id: Mondek.CloudflareDiagnosticKeys
+        ),
         Mondek.ConfigurationRepositoryBootstrap,
         {Phoenix.PubSub, name: Mondek.PubSub}
       ] ++

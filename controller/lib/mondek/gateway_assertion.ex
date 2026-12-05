@@ -4,6 +4,8 @@ defmodule Mondek.GatewayAssertion do
   @moduledoc false
 
   @max_token_bytes 8192
+  @signed_denials ~w(route_grant_missing service_sub_missing service_sub_nonempty
+    service_sub_invalid service_identity_mismatch service_audience_unconfigured)a
 
   def header(%{name: "cloudflare"}), do: "cf-access-jwt-assertion"
   def header(%{name: "pomerium"}), do: "x-pomerium-jwt-assertion"
@@ -44,6 +46,112 @@ defmodule Mondek.GatewayAssertion do
       {:error, _reason} -> :error
       proof -> proof
     end
+  end
+
+  def cloudflare_denial_evidence(conn, provider, reason) do
+    with [token] when byte_size(token) <= @max_token_bytes <-
+           Plug.Conn.get_req_header(conn, header(provider)),
+         :nomatch <- :binary.match(token, ","),
+         [header, payload, signature] <- :binary.split(token, ".", [:global]) do
+      signature_bytes = Base.url_decode64(signature, padding: false)
+
+      {header_check, kid} =
+        case decode_object(header) do
+          {:ok, fields} ->
+            case validate_header(fields, provider.algorithm) do
+              {:ok, kid} -> {:passed, kid}
+              {:error, _} -> {:failed, nil}
+            end
+
+          :error ->
+            {:skipped, nil}
+        end
+
+      {claims, issuer, timestamps} =
+        case decode_object(payload) do
+          {:ok, claims} ->
+            issuer =
+              if validate_issuer(claims, provider.issuer) == :ok, do: :passed, else: :failed
+
+            {claims, issuer, check_timestamps(claims)}
+
+          :error ->
+            {nil, :skipped, :skipped}
+        end
+
+      {signing_key, signature} =
+        diagnostic_crypto(provider, kid, header <> "." <> payload, signature_bytes, reason)
+
+      format =
+        if header_check != :skipped and is_map(claims) and match?({:ok, _}, signature_bytes),
+          do: :passed,
+          else: :failed
+
+      {claims,
+       %{
+         jwt_format: format,
+         header: header_check,
+         issuer: issuer,
+         timestamps: timestamps,
+         signing_key: signing_key,
+         signature: signature
+       }}
+    else
+      _ ->
+        {nil,
+         %{
+           jwt_format: jwt_format_without_parts(reason),
+           header: :skipped,
+           issuer: :skipped,
+           timestamps: :skipped,
+           signing_key: :skipped,
+           signature: :skipped
+         }}
+    end
+  end
+
+  defp jwt_format_without_parts(:jwt_format_invalid), do: :failed
+  defp jwt_format_without_parts(_), do: :skipped
+
+  defp check_timestamps(claims) do
+    case validate_timestamps(claims, System.system_time(:second)) do
+      {:ok, _expires} -> :passed
+      {:error, _} -> :failed
+    end
+  end
+
+  # Reuse the primary decision's outcome whenever it already selected a key.
+  defp diagnostic_crypto(_, _, _, _, reason) when reason in @signed_denials,
+    do: {:passed, :passed}
+
+  defp diagnostic_crypto(_, _, _, _, :jwt_signature_invalid), do: {:passed, :failed}
+  defp diagnostic_crypto(_, _, _, _, :jwt_signing_key_not_found), do: {:not_found, :skipped}
+  defp diagnostic_crypto(_, _, _, _, :jwt_signing_keys_unavailable), do: {:unavailable, :skipped}
+  defp diagnostic_crypto(_, nil, _, _, _), do: {:skipped, :skipped}
+
+  defp diagnostic_crypto(provider, kid, message, signature_bytes, _) do
+    case Mondek.GatewayKeys.fetch_for_cloudflare_diagnostic(provider.jwks_url, kid) do
+      {:ok, key} ->
+        signature =
+          case signature_bytes do
+            {:ok, bytes} -> diagnostic_signature(provider.algorithm, message, bytes, key)
+            :error -> :skipped
+          end
+
+        {:passed, signature}
+
+      {:error, :jwt_signing_key_not_found} ->
+        {:not_found, :skipped}
+
+      {:error, :jwt_signing_keys_unavailable} ->
+        {:unavailable, :skipped}
+    end
+  end
+
+  defp diagnostic_signature(algorithm, message, bytes, key) do
+    if valid_signature?(algorithm, message, bytes, key), do: :passed, else: :failed
+  rescue
+    _ in [ArgumentError, ErlangError] -> :failed
   end
 
   defp verify_with_reason(token, config, now)

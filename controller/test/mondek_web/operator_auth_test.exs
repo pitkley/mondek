@@ -3,7 +3,6 @@
 defmodule MondekWeb.OperatorAuthTest do
   use Mondek.DataCase, async: false
   import Bitwise
-  import ExUnit.CaptureLog
   alias Mondek.{OperatorSessions, Repo}
 
   @origin "http://localhost"
@@ -15,6 +14,16 @@ defmodule MondekWeb.OperatorAuthTest do
   @hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-operator-ingress"), padding: false)
   @policy_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-policy-ingress"), padding: false)
   @mcp_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-mcp-ingress"), padding: false)
+
+  defmodule DenialLogHandler do
+    def log(%{msg: {:report, %{event: :cloudflare_machine_auth_denied} = event}}, %{
+          config: %{test: test}
+        }) do
+      send(test, {:cloudflare_denial, event})
+    end
+
+    def log(_, _), do: :ok
+  end
 
   setup_all do
     key = :public_key.generate_key({:rsa, 2048, 65_537})
@@ -462,6 +471,7 @@ defmodule MondekWeb.OperatorAuthTest do
     key: key,
     keys: keys
   } do
+    capture_denials()
     config = Application.fetch_env!(:mondek, :access)
     grant = {:machine_api, "synthetic-client", MapSet.new()}
     clients = %{{@service_audience, @incident_client} => grant}
@@ -502,7 +512,7 @@ defmodule MondekWeb.OperatorAuthTest do
       headers = if identity, do: ["Cf-Access-Jwt-Assertion: #{token}" | headers], else: headers
 
       {{^status, response_headers, ""}, log} =
-        with_log(fn -> http(origin, "GET", path, headers) end)
+        capture_denial_log(fn -> http(origin, "GET", path, headers) end)
 
       assert response_headers =~ "cache-control: no-store"
       assert log =~ "cloudflare_machine_auth_denied"
@@ -510,7 +520,6 @@ defmodule MondekWeb.OperatorAuthTest do
       assert log =~ ray
       refute log =~ token
       refute log =~ @incident_client
-      refute log =~ @service_audience
       refute log =~ "synthetic-alice"
       refute log =~ "synthetic-unknown-key"
       refute log =~ "synthetic-non-app"
@@ -523,7 +532,7 @@ defmodule MondekWeb.OperatorAuthTest do
     hop = "X-Mondek-Ingress: #{@mcp_hop}"
 
     {{403, _, ""}, log} =
-      with_log(fn -> http(origin, "GET", path, [assertion, hop, "Cf-Ray: #{ray}"]) end)
+      capture_denial_log(fn -> http(origin, "GET", path, [assertion, hop, "Cf-Ray: #{ray}"]) end)
 
     assert log =~ "conflicting_credentials"
     refute log =~ @mcp_hop
@@ -531,7 +540,7 @@ defmodule MondekWeb.OperatorAuthTest do
 
     for assertions <- [[assertion, assertion], ["#{assertion}, #{token}"]] do
       {{403, _, ""}, log} =
-        with_log(fn -> http(origin, "GET", path, ["Cf-Ray: #{ray}" | assertions]) end)
+        capture_denial_log(fn -> http(origin, "GET", path, ["Cf-Ray: #{ray}" | assertions]) end)
 
       assert log =~ "assertion_header_count_invalid"
       assert log =~ ray
@@ -540,7 +549,7 @@ defmodule MondekWeb.OperatorAuthTest do
 
     for ray_headers <- [["Cf-Ray: synthetic-secret"], ["Cf-Ray: #{ray}", "Cf-Ray: #{ray}"]] do
       {{403, _, ""}, log} =
-        with_log(fn -> http(origin, "GET", path, [assertion | ray_headers]) end)
+        capture_denial_log(fn -> http(origin, "GET", path, [assertion | ray_headers]) end)
 
       assert log =~ "route_grant_missing"
       refute log =~ "synthetic-secret"
@@ -552,12 +561,228 @@ defmodule MondekWeb.OperatorAuthTest do
     Application.put_env(:mondek, :access, %{access | provider: offline_provider})
 
     {{403, _, ""}, log} =
-      with_log(fn -> http(origin, "GET", path, [assertion, "Cf-Ray: #{ray}"]) end)
+      capture_denial_log(fn -> http(origin, "GET", path, [assertion, "Cf-Ray: #{ray}"]) end)
 
     assert log =~ "jwt_signing_keys_unavailable"
     assert log =~ ray
     refute log =~ token
     refute log =~ offline_provider.jwks_url
+  end
+
+  test "Cloudflare audience diagnostics are bounded and independent of authorization", %{
+    origin: origin,
+    key: key
+  } do
+    capture_denials()
+
+    previous_revision = System.get_env("MONDEK_BUILD_REVISION")
+    revision = String.duplicate("d", 40)
+    System.put_env("MONDEK_BUILD_REVISION", revision)
+
+    on_exit(fn ->
+      if previous_revision,
+        do: System.put_env("MONDEK_BUILD_REVISION", previous_revision),
+        else: System.delete_env("MONDEK_BUILD_REVISION")
+    end)
+
+    path = "/api/v1/incidents/health"
+    ray = "0123456789abcdef-TST"
+    config = Application.fetch_env!(:mondek, :access)
+
+    %{route: route, plug: controller, plug_opts: action} =
+      Phoenix.Router.route_info(MondekWeb.Router, "GET", path, "localhost")
+
+    access = {:machine_api, "synthetic-client", MapSet.new([{route, controller, action}])}
+    clients = %{{@service_audience, @incident_client} => access}
+    Application.put_env(:mondek, :access, %{config | cloudflare_clients: clients})
+
+    now = System.system_time(:second)
+
+    service = %{
+      "aud" => [@service_audience],
+      "type" => "app",
+      "common_name" => @incident_client,
+      "sub" => "",
+      "iss" => @issuer,
+      "iat" => now - 60,
+      "exp" => now + 60,
+      "unlisted_claim" => "synthetic-unlisted-secret"
+    }
+
+    send_request = fn claims, valid?, request_path ->
+      jwt = sign_assertion(key, claims, "RS256", "synthetic-key", valid?)
+
+      result =
+        http(origin, "GET", request_path, ["Cf-Ray: #{ray}", "Cf-Access-Jwt-Assertion: #{jwt}"])
+
+      {result, jwt}
+    end
+
+    assert {{200, _, _}, _jwt} = send_request.(service, true, path)
+    refute_receive {:cloudflare_denial, _}
+    authorization_cache = :sys.get_state(Mondek.GatewayKeys)
+
+    first_four = for letter <- ~w(c d e f), do: String.duplicate(letter, 64)
+    audiences = first_four ++ [@audience, @service_audience]
+
+    for {claims, request_path, reason, shape, count, values, operator?, machine?, granted?,
+         route_check} <- [
+          {Map.put(service, "aud", @service_audience), path, :cloudflare_aud_invalid, :string,
+           nil, [@service_audience], false, true, true, :passed},
+          {service, "/api/v1/results", :route_grant_missing, :array, 1, [@service_audience],
+           false, true, true, :failed},
+          {Map.put(service, "aud", audiences), path, :cloudflare_aud_invalid, :array, 6,
+           first_four, true, true, true, :passed},
+          {Map.delete(service, "aud"), path, :cloudflare_aud_invalid, :missing, nil, [], false,
+           false, false, :skipped}
+        ] do
+      assert {{403, _, ""}, jwt} = send_request.(claims, true, request_path)
+      assert_receive {:cloudflare_denial, event}
+
+      if shape == :string, do: assert(:sys.get_state(Mondek.GatewayKeys) == authorization_cache)
+
+      assert event == %{
+               event: :cloudflare_machine_auth_denied,
+               cf_ray: ray,
+               reason: reason,
+               build: %{version: to_string(Application.spec(:mondek, :vsn)), revision: revision},
+               assertion_header_count: 1,
+               signature_verified: true,
+               claims_verified: true,
+               checks: %{
+                 jwt_format: :passed,
+                 header: :passed,
+                 issuer: :passed,
+                 timestamps: :passed,
+                 signing_key: :passed,
+                 signature: :passed,
+                 type: :passed,
+                 route_grant: route_check
+               },
+               aud: %{
+                 shape: shape,
+                 array_count: count,
+                 values: values,
+                 values_truncated: count == 6,
+                 values_redacted: false,
+                 malformed_entries: [],
+                 malformed_entries_truncated: false,
+                 operator_aud_present: operator?,
+                 machine_aud_present: machine?,
+                 exact_grant_match: granted?
+               },
+               common_name: %{present: true, type: :string},
+               sub: %{present: true, type: :string, empty: true}
+             }
+
+      refute inspect(event) =~ jwt
+    end
+
+    malformed = ["synthetic-malformed", 42, true, %{"nested" => "synthetic-extra"}, nil]
+    assert {{403, _, ""}, _jwt} = send_request.(Map.put(service, "aud", malformed), true, path)
+    assert_receive {:cloudflare_denial, event}
+    assert event.aud.array_count == 5
+    assert event.aud.values == []
+    assert event.aud.malformed_entries_truncated
+
+    assert event.aud.malformed_entries == [
+             %{type: :string, length_bytes: 19},
+             %{type: :number},
+             %{type: :boolean},
+             %{type: :object}
+           ]
+
+    refute inspect(event) =~ "synthetic-"
+
+    malformed_claims =
+      service |> Map.merge(%{"aud" => true, "common_name" => nil}) |> Map.delete("sub")
+
+    assert {{403, _, ""}, _jwt} = send_request.(malformed_claims, true, path)
+    assert_receive {:cloudflare_denial, event}
+    assert event.aud.shape == :boolean
+    assert event.aud.array_count == nil
+    assert event.aud.malformed_entries == [%{type: :boolean}]
+    assert event.common_name == %{present: true, type: :null}
+    assert event.sub == %{present: false, type: :missing, empty: nil}
+
+    forged =
+      Map.merge(service, %{
+        "aud" => @service_audience,
+        "iss" => "https://other.example.test",
+        "exp" => now,
+        "sub" => "synthetic-subject"
+      })
+
+    assert {{403, _, ""}, jwt} = send_request.(forged, false, path)
+    assert_receive {:cloudflare_denial, event}
+    assert event.reason == :jwt_issuer_invalid
+    refute event.signature_verified
+    refute event.claims_verified
+    assert event.aud.values_redacted and event.aud.values == []
+    assert event.aud.exact_grant_match
+    assert event.sub == %{present: true, type: :string, empty: false}
+    assert event.checks.issuer == :failed
+    assert event.checks.timestamps == :failed
+    assert event.checks.signing_key == :passed
+    assert event.checks.signature == :failed
+    assert event.checks.route_grant == :passed
+    refute inspect(event) =~ jwt
+    refute inspect(event) =~ @service_audience
+    refute inspect(event) =~ "synthetic-subject"
+    refute inspect(event) =~ "https://other.example.test"
+  end
+
+  test "an independent JWKS lookup cannot delay the Cloudflare denial response", %{
+    origin: origin,
+    key: key,
+    jwks: jwks
+  } do
+    capture_denials()
+    test = self()
+
+    keys =
+      listener(
+        {fn conn, _ ->
+           send(test, {:keys_requested, self()})
+
+           receive do
+             :return_keys -> Plug.Conn.send_resp(conn, 200, jwks)
+           after
+             2_000 -> Plug.Conn.send_resp(conn, 503, "")
+           end
+         end, []}
+      )
+
+    config = Application.fetch_env!(:mondek, :access)
+    provider = %{config.provider | jwks_url: "http://127.0.0.1:#{keys}/keys"}
+    Application.put_env(:mondek, :access, %{config | provider: provider})
+
+    jwt = signed(key, "service-multi-aud")
+    headers = ["Connection: close", "Cf-Access-Jwt-Assertion: #{jwt}"]
+    socket = open(origin, "GET", "/api/v1/incidents/health", headers, "")
+    {head, ""} = read_head(socket)
+    assert status(head) == 403
+    assert head =~ "content-length: 0"
+    assert_receive {:keys_requested, worker}
+    refute_receive {:cloudflare_denial, _}
+    send(worker, :return_keys)
+
+    assert_receive {:cloudflare_denial,
+                    %{reason: :cloudflare_aud_invalid, signature_verified: true}}
+
+    :gen_tcp.close(socket)
+  end
+
+  defp capture_denials do
+    handler = :cloudflare_denial_test
+    assert :ok = :logger.add_handler(handler, DenialLogHandler, %{config: %{test: self()}})
+    on_exit(fn -> :logger.remove_handler(handler) end)
+  end
+
+  defp capture_denial_log(request) do
+    response = request.()
+    assert_receive {:cloudflare_denial, event}, 3_000
+    {response, inspect(event)}
   end
 
   defp mcp(gateway, headers, method, params) do
@@ -1092,18 +1317,17 @@ defmodule MondekWeb.OperatorAuthTest do
 
     algorithm = if identity == "service-wrong-algorithm", do: "RS512", else: "RS256"
     kid = if identity == "service-unknown-key", do: "synthetic-unknown-key", else: "synthetic-key"
+
+    valid? =
+      identity not in ~w(wrong-signature service-wrong-signature service-missing-sub-wrong-signature)
+
+    sign_assertion(key, claims, algorithm, kid, valid?)
+  end
+
+  defp sign_assertion(key, claims, algorithm, kid, valid?) do
     header = encode(%{"alg" => algorithm, "kid" => kid})
     message = header <> "." <> encode(claims)
-
-    signature =
-      if identity in [
-           "wrong-signature",
-           "service-wrong-signature",
-           "service-missing-sub-wrong-signature"
-         ],
-         do: <<0>>,
-         else: :public_key.sign(message, :sha256, key)
-
+    signature = if valid?, do: :public_key.sign(message, :sha256, key), else: <<0>>
     message <> "." <> Base.url_encode64(signature, padding: false)
   end
 

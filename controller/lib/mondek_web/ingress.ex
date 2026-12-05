@@ -5,7 +5,7 @@ defmodule MondekWeb.Ingress do
   @behaviour Plug
   import Plug.Conn
   alias Mondek.GatewayAssertion
-  require Logger
+  alias MondekWeb.CloudflareDenial
 
   @header "x-mondek-ingress"
   @cloudflare_assertion "cf-access-jwt-assertion"
@@ -50,6 +50,7 @@ defmodule MondekWeb.Ingress do
     # that classification, then demand the literal path for machine endpoints.
     segments = Enum.map(conn.path_info, &URI.decode/1)
     path = "/" <> Enum.join(segments, "/")
+    canonical? = conn.request_path == path
     surface = surface(segments, conn.method)
 
     cloudflare_read? =
@@ -59,20 +60,31 @@ defmodule MondekWeb.Ingress do
     ingress =
       if config.mode == :cloudflare and surface == :public, do: nil, else: ingress(conn, config)
 
-    if cloudflare_read? and is_nil(ingress), do: log_cloudflare_denial(conn, :assertion_missing)
-
     case ingress do
       {:error, status, reason} ->
-        if cloudflare_read? or reason in @service_denials, do: log_cloudflare_denial(conn, reason)
-        deny(conn, status)
+        denied = deny(conn, status)
+
+        if cloudflare_read? or reason in @service_denials,
+          do: CloudflareDenial.log(denied, config, segments, canonical?, reason)
+
+        denied
 
       {:machine_api, name, operations} ->
-        if conn.request_path == path and MondekWeb.MachineAPI.allowed?(conn, segments, operations) do
+        if canonical? and MondekWeb.MachineAPI.allowed?(conn, segments, operations) do
           conn |> delete_req_header(@cloudflare_assertion) |> admit({:machine_api, name})
         else
-          if config.mode == :cloudflare, do: log_cloudflare_denial(conn, :route_grant_missing)
-          deny(conn, 403)
+          denied = deny(conn, 403)
+
+          if config.mode == :cloudflare,
+            do: CloudflareDenial.log(denied, config, segments, canonical?, :route_grant_missing)
+
+          denied
         end
+
+      nil when cloudflare_read? ->
+        denied = authorize_surface(conn, config, surface, segments, path, nil)
+        CloudflareDenial.log(denied, config, segments, canonical?, :assertion_missing)
+        denied
 
       ingress ->
         authorize_surface(conn, config, surface, segments, path, ingress)
@@ -263,18 +275,6 @@ defmodule MondekWeb.Ingress do
           do: {:error, 403, :service_identity_mismatch},
           else: {:error, 403, :service_audience_unconfigured}
     end
-  end
-
-  defp log_cloudflare_denial(conn, reason) do
-    cf_ray =
-      with [ray] when byte_size(ray) in [16, 20] <- get_req_header(conn, "cf-ray"),
-           true <- Regex.match?(~r/\A[0-9a-fA-F]{16}(?:-[A-Z]{3})?\z/, ray) do
-        ray
-      else
-        _ -> nil
-      end
-
-    Logger.warning(%{event: :cloudflare_machine_auth_denied, cf_ray: cf_ray, reason: reason})
   end
 
   defp hop_ingress(conn, tokens) do

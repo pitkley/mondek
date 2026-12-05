@@ -9,7 +9,8 @@ defmodule Mondek.GatewayKeys do
   @timeout :timer.seconds(2)
   @max_body 65_536
 
-  def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+  def start_link(options),
+    do: GenServer.start_link(__MODULE__, nil, name: Keyword.get(options, :name, __MODULE__))
 
   def fetch(url, kid, profile \\ :strict) do
     case fetch_with_reason(url, kid, profile) do
@@ -19,7 +20,15 @@ defmodule Mondek.GatewayKeys do
   end
 
   def fetch_with_reason(url, kid, profile) do
-    GenServer.call(__MODULE__, {:fetch, {url, profile}, kid}, @timeout + 500)
+    fetch_from(__MODULE__, url, kid, profile)
+  end
+
+  def fetch_for_cloudflare_diagnostic(url, kid) do
+    fetch_from(Mondek.CloudflareDiagnosticKeys, url, kid, :strict)
+  end
+
+  defp fetch_from(server, url, kid, profile) do
+    GenServer.call(server, {:fetch, {url, profile}, kid}, @timeout + 500)
   catch
     :exit, _ -> {:error, :jwt_signing_keys_unavailable}
   end
