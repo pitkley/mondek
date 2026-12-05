@@ -8,10 +8,10 @@ defmodule MondekWeb.OperatorAccess do
 
   @session_key "operator_token"
 
-  def call(conn, config) do
+  def call(conn, config, verified_assertion \\ nil) do
     with :ok <- check_origin(conn, config.origin),
          :ok <- check_session_cookie(conn),
-         {:ok, assertion} <- GatewayAssertion.from_request(conn, config.provider) do
+         {:ok, assertion} <- assertion(conn, config.provider, verified_assertion) do
       conn
       |> delete_req_header(GatewayAssertion.header(config.provider))
       |> Map.replace!(:secret_key_base, Endpoint.config(:secret_key_base))
@@ -24,6 +24,9 @@ defmodule MondekWeb.OperatorAccess do
   rescue
     _ in [DBConnection.ConnectionError, Postgrex.Error] -> deny(conn, 503)
   end
+
+  defp assertion(conn, provider, nil), do: GatewayAssertion.from_request(conn, provider)
+  defp assertion(_conn, _provider, verified), do: {:ok, verified}
 
   defp admit(conn, assertion, config) do
     token = get_session(conn, @session_key)

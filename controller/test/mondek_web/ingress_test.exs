@@ -86,18 +86,83 @@ defmodule MondekWeb.IngressTest do
 
     assert_raise RuntimeError, ~r/OPERATOR_INGRESS_TOKEN is required/, fn ->
       Mondek.AccessConfig.load!(
-        %{"MONDEK_ACCESS_MODE" => "cloudflare"},
+        %{"MONDEK_ACCESS_MODE" => "pomerium"},
         URI.parse("https://mondek.example.test")
       )
     end
 
-    config = Map.put(config, "MONDEK_ACCESS_MODE", "cloudflare")
+    config = Map.put(config, "MONDEK_ACCESS_MODE", "pomerium")
 
     assert_raise RuntimeError, ~r/Ingress tokens must be distinct/, fn ->
       Mondek.AccessConfig.load!(
         Map.put(config, "MONDEK_MCP_INGRESS_TOKEN", @tokens.operator),
         URI.parse("https://mondek.example.test")
       )
+    end
+  end
+
+  test "Cloudflare requires signed machine identities and reserves the browser audience" do
+    path = Path.join(System.tmp_dir!(), "mondek-cloudflare-api-#{Ecto.UUID.generate()}.json")
+    on_exit(fn -> File.rm(path) end)
+    origin = URI.parse("https://mondek.example.test")
+    audience = String.duplicate("a", 64)
+    machine_audience = String.duplicate("b", 64)
+
+    settings = %{
+      "MONDEK_ACCESS_MODE" => "cloudflare",
+      "MONDEK_CLOUDFLARE_ISSUER" => "https://example.cloudflareaccess.com",
+      "MONDEK_CLOUDFLARE_AUDIENCE" => audience,
+      "MONDEK_RUNNER_INGRESS_TOKEN" => @tokens.runner
+    }
+
+    assert %{tokens: %{runner: runner} = tokens, cloudflare_clients: %{}} =
+             Mondek.AccessConfig.load!(settings, origin)
+
+    assert runner == @tokens.runner
+    refute Map.has_key?(tokens, :operator)
+
+    assert_raise RuntimeError, ~r/Remove MONDEK_OPERATOR_INGRESS_TOKEN/, fn ->
+      Mondek.AccessConfig.load!(
+        Map.put(settings, "MONDEK_OPERATOR_INGRESS_TOKEN", @tokens.operator),
+        origin
+      )
+    end
+
+    settings = Map.put(settings, "MONDEK_MACHINE_API_CONFIG_FILE", path)
+    identity = {machine_audience, "synthetic-reader.access"}
+
+    grant = %{
+      name: "reader",
+      audience: machine_audience,
+      client_id: "synthetic-reader.access",
+      operations: ["listHealthIncidents"]
+    }
+
+    File.write!(path, Jason.encode!([grant]))
+    File.chmod!(path, 0o600)
+
+    assert %{cloudflare_clients: %{^identity => {:machine_api, "reader", _}}} =
+             Mondek.AccessConfig.load!(settings, origin)
+
+    for invalid <- [
+          %{grant | audience: audience},
+          %{grant | audience: "invalid"},
+          %{grant | client_id: "display-name"},
+          %{grant | operations: ["acknowledge"]},
+          Map.put(grant, :token, @tokens.mcp),
+          %{name: "reader", token: @tokens.mcp, operations: grant.operations}
+        ] do
+      File.write!(path, Jason.encode!([invalid]))
+
+      assert_raise RuntimeError, ~r/Each Cloudflare machine API client requires/, fn ->
+        Mondek.AccessConfig.load!(settings, origin)
+      end
+    end
+
+    File.write!(path, Jason.encode!([grant, %{grant | name: "another-reader"}]))
+
+    assert_raise RuntimeError, ~r/audience and client ID pairs must be distinct/, fn ->
+      Mondek.AccessConfig.load!(settings, origin)
     end
   end
 

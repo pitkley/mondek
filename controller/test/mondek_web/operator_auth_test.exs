@@ -7,15 +7,13 @@ defmodule MondekWeb.OperatorAuthTest do
 
   @origin "http://localhost"
   @issuer "https://identity.example.test"
-  @audience "synthetic-audience"
+  @audience String.duplicate("a", 64)
+  @service_audience String.duplicate("b", 64)
+  @incident_client "synthetic-incident-reader.access"
+  @result_client "synthetic-result-reader.access"
   @hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-operator-ingress"), padding: false)
   @policy_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-policy-ingress"), padding: false)
   @mcp_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-mcp-ingress"), padding: false)
-
-  @incident_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-incident-reader"),
-                  padding: false
-                )
-  @result_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-result-reader"), padding: false)
 
   setup_all do
     key = :public_key.generate_key({:rsa, 2048, 65_537})
@@ -81,7 +79,8 @@ defmodule MondekWeb.OperatorAuthTest do
         audience: @audience,
         jwks_url: "http://127.0.0.1:#{keys}/cdn-cgi/access/certs"
       },
-      tokens: %{operator: @hop, mcp: @mcp_hop, policy: @policy_hop}
+      tokens: %{mcp: @mcp_hop, policy: @policy_hop},
+      cloudflare_clients: %{}
     }
 
     previous = Application.fetch_env!(:mondek, :access)
@@ -107,11 +106,24 @@ defmodule MondekWeb.OperatorAuthTest do
 
   test "trusted browser navigation establishes a session and protects API and LiveView", %{
     gateway: gateway,
-    origin: origin
+    origin: origin,
+    key: key
   } do
     assert {401, _, _} = http(gateway, "GET", "/guide", [])
     assert {401, _, _} = http(gateway, "GET", "/api/v1/snapshot", alice())
     assert {401, _, _} = http(origin, "GET", "/guide", alice() ++ html())
+    assert {401, _, _} = http(origin, "GET", "/guide", ["X-Mondek-Ingress: #{@hop}"] ++ html())
+    assert {200, _, _} = http(origin, "GET", "/health", ["Cf-Access-Jwt-Assertion: forged"])
+
+    assert {403, _, _} =
+             http(
+               origin,
+               "GET",
+               "/guide",
+               ["X-Mondek-Ingress: #{@hop}", "Cf-Access-Jwt-Assertion: #{signed(key, "alice")}"] ++
+                 html()
+             )
+
     assert {403, _, _} = http(gateway, "GET", "/guide", synthetic("wrong-audience") ++ html())
     assert {403, _, _} = http(gateway, "GET", "/guide", synthetic("wrong-signature") ++ html())
     assert {403, _, _} = http(gateway, "GET", "/guide", synthetic("service") ++ html())
@@ -302,9 +314,10 @@ defmodule MondekWeb.OperatorAuthTest do
     assert_closed(long, 6_000)
   end
 
-  test "gateway-authenticated machine clients only reach their configured reads", %{
+  test "signed Cloudflare service identities only reach their configured reads", %{
     gateway: gateway,
-    origin: origin
+    origin: origin,
+    key: key
   } do
     config = Application.fetch_env!(:mondek, :access)
     grants_path = Path.join(System.tmp_dir!(), "mondek-machine-api-#{Ecto.UUID.generate()}.json")
@@ -312,21 +325,23 @@ defmodule MondekWeb.OperatorAuthTest do
 
     incident_grant = %{
       name: "incident-display",
-      token: @incident_hop,
+      audience: @service_audience,
+      client_id: @incident_client,
       operations:
         ~w(listHealthIncidents getHealthIncident listMonitoringLossIncidents getMonitoringLossIncident)
     }
 
     result_grant = %{
       name: "result-reader",
-      token: @result_hop,
+      audience: @service_audience,
+      client_id: @result_client,
       operations: ["listResults", "policy_export"]
     }
 
     File.write!(grants_path, Jason.encode!([incident_grant, result_grant]))
     File.chmod!(grants_path, 0o600)
-    grants = MondekWeb.MachineAPI.load!(grants_path)
-    Application.put_env(:mondek, :access, %{config | tokens: Map.merge(config.tokens, grants)})
+    grants = MondekWeb.MachineAPI.load!(grants_path, {:cloudflare, @audience})
+    Application.put_env(:mondek, :access, %{config | cloudflare_clients: grants})
 
     connect()
     ingest(measurement("CRIT"))
@@ -366,12 +381,23 @@ defmodule MondekWeb.OperatorAuthTest do
     assert {403, _, _} = http(gateway, "GET", export, reader)
     assert {403, _, _} = http(gateway, "HEAD", health, reader)
     assert {401, _, _} = http(gateway, "GET", health, [])
+    assert {401, _, _} = http(gateway, "GET", health, alice())
 
     assert {401, _, _} =
              http(origin, "GET", health, [
-               "X-Mondek-Ingress: #{@incident_hop}",
-               "X-Mondek-Ingress: #{@incident_hop}"
+               "CF-Access-Client-Id: #{@incident_client}",
+               "X-Mondek-Ingress: #{@hop}"
              ])
+
+    for identity <-
+          ~w(service-wrong-audience service-wrong-client service-wrong-issuer service-wrong-signature service-with-user service-expired service-multi-aud user-machine-aud) do
+      assert {403, _, _} = http(gateway, "GET", health, synthetic(identity))
+    end
+
+    proof = "Cf-Access-Jwt-Assertion: #{signed(key, "incident-reader")}"
+    assert {403, _, _} = http(origin, "GET", health, [proof, proof])
+    assert {403, _, _} = http(origin, "GET", health, [proof, "X-Mondek-Ingress: #{@mcp_hop}"])
+    assert {403, _, _} = http(origin, "POST", "/mcp", [proof, "X-Mondek-Ingress: #{@mcp_hop}"])
 
     for path <- [
           "/api/v1/results",
@@ -394,9 +420,9 @@ defmodule MondekWeb.OperatorAuthTest do
     assert Repo.get!(Incident, incident.id).acknowledgement_revision == 0
 
     File.write!(grants_path, Jason.encode!([result_grant]))
-    grants = MondekWeb.MachineAPI.load!(grants_path)
-    Application.put_env(:mondek, :access, %{config | tokens: Map.merge(config.tokens, grants)})
-    assert {401, _, _} = http(gateway, "GET", health, reader)
+    grants = MondekWeb.MachineAPI.load!(grants_path, {:cloudflare, @audience})
+    Application.put_env(:mondek, :access, %{config | cloudflare_clients: grants})
+    assert {403, _, _} = http(gateway, "GET", health, reader)
     assert {200, _, _} = http(gateway, "GET", "/api/v1/results", synthetic("result-reader"))
   end
 
@@ -453,7 +479,12 @@ defmodule MondekWeb.OperatorAuthTest do
       jwks_url: "http://127.0.0.1:#{keys}/oidc/keys"
     }
 
-    Application.put_env(:mondek, :access, %{config | mode: :oidc_gateway, provider: provider})
+    Application.put_env(:mondek, :access, %{
+      config
+      | mode: :oidc_gateway,
+        provider: provider,
+        tokens: Map.put(config.tokens, :operator, @hop)
+    })
 
     now = System.system_time(:second)
 
@@ -517,6 +548,19 @@ defmodule MondekWeb.OperatorAuthTest do
     proof = token_header.(Map.put(header, "typ", "at+jwt"), claims)
     assert {403, _, _} = http(origin, "GET", "/guide", hop ++ proof ++ html())
     assert :error = Mondek.GatewayKeys.fetch(provider.jwks_url, "synthetic-key")
+
+    token = Base.url_encode64(:crypto.hash(:sha256, "synthetic-gateway-reader"), padding: false)
+    grants_path = Path.join(System.tmp_dir!(), "mondek-oidc-api-#{Ecto.UUID.generate()}.json")
+    on_exit(fn -> File.rm(grants_path) end)
+    grant = %{name: "gateway-reader", token: token, operations: ["listHealthIncidents"]}
+    File.write!(grants_path, Jason.encode!([grant]))
+    File.chmod!(grants_path, 0o600)
+    grants = MondekWeb.MachineAPI.load!(grants_path)
+    access = Application.fetch_env!(:mondek, :access)
+    Application.put_env(:mondek, :access, %{access | tokens: Map.merge(access.tokens, grants)})
+    machine = ["X-Mondek-Ingress: #{token}"]
+    assert {200, _, _} = http(origin, "GET", "/api/v1/incidents/health", machine)
+    assert {403, _, _} = http(origin, "GET", "/api/v1/snapshot", machine)
   end
 
   test "remote MCP checks a Pomerium assertion's algorithm, issuer, audience and expiry", %{
@@ -840,21 +884,16 @@ defmodule MondekWeb.OperatorAuthTest do
 
     {:ok, socket} = dial(upstream)
 
-    hop =
+    hops =
       case identity do
-        "policy-agent" -> @policy_hop
-        "mcp-client" -> @mcp_hop
-        "incident-reader" -> @incident_hop
-        "result-reader" -> @result_hop
-        _ -> @hop
+        "policy-agent" -> ["X-Mondek-Ingress: #{@policy_hop}"]
+        "mcp-client" -> ["X-Mondek-Ingress: #{@mcp_hop}"]
+        _ -> []
       end
-
-    hops = ["X-Mondek-Ingress: #{hop}"]
 
     assertions =
       case identity do
-        name
-        when name in [nil, "policy-agent", "mcp-client", "incident-reader", "result-reader"] ->
+        name when name in [nil, "policy-agent", "mcp-client"] ->
           []
 
         "repeated" ->
@@ -909,12 +948,29 @@ defmodule MondekWeb.OperatorAuthTest do
       "exp" => now + 60
     }
 
+    service =
+      Map.merge(base, %{
+        "aud" => [@service_audience],
+        "sub" => "",
+        "common_name" => @incident_client
+      })
+
     claims =
       case identity do
         "short" -> Map.put(base, "exp", now + 2)
         "expired" -> Map.merge(base, %{"iat" => now - 60, "exp" => now})
         "future" -> Map.put(base, "nbf", now + 60)
         "service" -> Map.put(base, "common_name", "synthetic-service")
+        "incident-reader" -> service
+        "result-reader" -> Map.put(service, "common_name", @result_client)
+        "service-wrong-audience" -> Map.put(service, "aud", [@audience])
+        "service-wrong-client" -> Map.put(service, "common_name", "unlisted.access")
+        "service-wrong-issuer" -> Map.put(service, "iss", "https://unrelated.example.test")
+        "service-with-user" -> Map.put(service, "sub", subject)
+        "service-expired" -> Map.merge(service, %{"iat" => now - 60, "exp" => now})
+        "service-multi-aud" -> Map.put(service, "aud", [@service_audience, @audience])
+        "service-wrong-signature" -> service
+        "user-machine-aud" -> Map.put(base, "aud", [@service_audience])
         "wrong-audience" -> Map.put(base, "aud", ["another-application"])
         _ -> base
       end
@@ -923,7 +979,9 @@ defmodule MondekWeb.OperatorAuthTest do
     message = header <> "." <> encode(claims)
 
     signature =
-      if identity == "wrong-signature", do: <<0>>, else: :public_key.sign(message, :sha256, key)
+      if identity in ["wrong-signature", "service-wrong-signature"],
+        do: <<0>>,
+        else: :public_key.sign(message, :sha256, key)
 
     message <> "." <> Base.url_encode64(signature, padding: false)
   end
