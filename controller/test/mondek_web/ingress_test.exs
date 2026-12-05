@@ -101,6 +101,66 @@ defmodule MondekWeb.IngressTest do
     end
   end
 
+  test "machine configuration rejects ambiguity and non-GET operations" do
+    path = Path.join(System.tmp_dir!(), "mondek-machine-api-#{Ecto.UUID.generate()}.json")
+    on_exit(fn -> File.rm(path) end)
+    origin = URI.parse("https://mondek.example.test")
+
+    settings = %{
+      "MONDEK_ACCESS_MODE" => "pomerium",
+      "MONDEK_OPERATOR_INGRESS_TOKEN" => @tokens.operator,
+      "MONDEK_MACHINE_API_CONFIG_FILE" => path
+    }
+
+    grant = %{name: "reader", token: @tokens.mcp, operations: ["listHealthIncidents"]}
+    File.write!(path, Jason.encode!([grant]))
+    File.chmod!(path, 0o644)
+
+    assert_raise RuntimeError, ~r/private readable JSON/, fn ->
+      Mondek.AccessConfig.load!(settings, origin)
+    end
+
+    File.chmod!(path, 0o600)
+    assert %{tokens: tokens} = Mondek.AccessConfig.load!(settings, origin)
+
+    assert Enum.any?(tokens, fn
+             {{:machine_api, "reader", _}, token} -> token == @tokens.mcp
+             _ -> false
+           end)
+
+    assert_raise RuntimeError, ~r/Ingress tokens must be distinct/, fn ->
+      Mondek.AccessConfig.load!(
+        Map.put(settings, "MONDEK_MCP_INGRESS_TOKEN", @tokens.mcp),
+        origin
+      )
+    end
+
+    for operations <- [
+          [],
+          ["acknowledge"],
+          ["health"],
+          ["show"],
+          ["*"],
+          ["listHealthIncidents", "listHealthIncidents"]
+        ] do
+      File.write!(path, Jason.encode!([%{grant | operations: operations}]))
+
+      assert_raise RuntimeError, ~r/distinct GET operation IDs/, fn ->
+        Mondek.AccessConfig.load!(settings, origin)
+      end
+    end
+
+    File.write!(path, Jason.encode!([grant, %{grant | token: @tokens.git}]))
+
+    assert_raise RuntimeError, ~r/Machine API client names must be distinct/, fn ->
+      Mondek.AccessConfig.load!(settings, origin)
+    end
+
+    assert_raise RuntimeError, ~r/Hosted access settings require/, fn ->
+      Mondek.AccessConfig.load!(%{"MONDEK_MACHINE_API_CONFIG_FILE" => path}, origin)
+    end
+  end
+
   defp hop(surface), do: ["X-Mondek-Ingress: #{@tokens[surface]}"]
 
   defp websocket do

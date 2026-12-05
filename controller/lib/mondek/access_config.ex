@@ -9,13 +9,14 @@ defmodule Mondek.AccessConfig do
                      "MONDEK_#{surface |> Atom.to_string() |> String.upcase()}_INGRESS_TOKEN"}
                   end)
 
+  @machine_api_setting "MONDEK_MACHINE_API_CONFIG_FILE"
   @cloudflare_settings ~w(MONDEK_CLOUDFLARE_ISSUER MONDEK_CLOUDFLARE_AUDIENCE)
 
   def load!(settings, public_uri) do
     case Map.get(settings, "MONDEK_ACCESS_MODE", "trusted_installation") do
       "trusted_installation" ->
         if Enum.any?(
-             Map.values(@token_settings) ++ @cloudflare_settings,
+             Map.values(@token_settings) ++ @cloudflare_settings ++ [@machine_api_setting],
              &Map.has_key?(settings, &1)
            ) do
           raise "Hosted access settings require MONDEK_ACCESS_MODE=cloudflare or pomerium"
@@ -98,6 +99,10 @@ defmodule Mondek.AccessConfig do
       end
 
     if !Map.has_key?(tokens, :operator), do: raise("MONDEK_OPERATOR_INGRESS_TOKEN is required")
+
+    tokens =
+      Map.merge(tokens, MondekWeb.MachineAPI.load!(Map.get(settings, @machine_api_setting)))
+
     values = Map.values(tokens)
     if Enum.uniq(values) != values, do: raise("Ingress tokens must be distinct")
     tokens
