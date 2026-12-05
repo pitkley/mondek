@@ -18,13 +18,19 @@ from pathlib import Path
 from typing import Any
 
 from .connection_diagnostics import BODY_LIMIT, failure_details, http_details
-from .controller_auth import ENVIRONMENT_VARIABLE, NoRedirect, controller_headers
+from .controller_auth import (
+    ENVIRONMENT_VARIABLE,
+    RUNNER_ALLOW_HTTP_HEADERS,
+    NoRedirect,
+    runner_controller_headers,
+)
 from .policy import PolicyError, controller_url
 
 ENDPOINTS = ("inventory", "control", "observations", "state")
 SERVICE_ENV = (
     "MONDEK_CONTROLLER_URL",
     ENVIRONMENT_VARIABLE,
+    RUNNER_ALLOW_HTTP_HEADERS,
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "HTTP_PROXY",
@@ -41,7 +47,7 @@ SERVICE_ENV = (
 def probe_once(url: str, timeout: float) -> dict[str, Any]:
     """Only GET existing POST routes. Never send registration or report payloads."""
     try:
-        headers = controller_headers(url)
+        headers = runner_controller_headers(url)
         request = urllib.request.Request(url, headers=headers, method="GET")
         try:
             response = urllib.request.build_opener(NoRedirect).open(

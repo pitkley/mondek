@@ -28,7 +28,7 @@ from .connections import ControllerHTTPHandler, ControllerHTTPSHandler
 from .controller_auth import (
     ControllerAuthError,
     NoRedirect,
-    controller_headers,
+    runner_controller_headers,
 )
 
 MAX_BODY = 262144
@@ -103,7 +103,7 @@ def exchange(url: str, raw: bytes, timeout: float) -> dict[str, Any]:
     request = urllib.request.Request(
         url,
         raw,
-        {"Content-Type": "application/json", **controller_headers(url)},
+        {"Content-Type": "application/json", **runner_controller_headers(url)},
         method="POST",
     )
     try:

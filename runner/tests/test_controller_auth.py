@@ -1,6 +1,6 @@
 # Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Real TLS requests through the bounded runner and policy subprocesses."""
+"""Real requests through the bounded runner and policy subprocesses."""
 
 import asyncio
 import json
@@ -21,7 +21,11 @@ from test_runner import assignment, outcome
 
 from mondek_runner.api import timestamp
 from mondek_runner.connection_diagnostics import ConnectionEvents, failure_details
-from mondek_runner.controller_auth import controller_headers
+from mondek_runner.controller_auth import (
+    RUNNER_ALLOW_HTTP_HEADERS,
+    ControllerAuthError,
+    controller_headers,
+)
 from mondek_runner.doctor import probe
 from mondek_runner.policy import PolicyError, request
 from mondek_runner.runtime import Runner
@@ -60,6 +64,7 @@ class ControllerAuthenticationTests(unittest.TestCase):
         self.calls = []
         self.accepted = []
         self.expected = "test-secret-one"
+        self.auth_header = "Authorization"
         self.status = 200
         self.body = None
         self.ray = None
@@ -74,13 +79,10 @@ class ControllerAuthenticationTests(unittest.TestCase):
                 self.do_GET()
 
             def do_GET(self):
-                owner.calls.append((self.path, self.headers.get("Authorization")))
+                credential = self.headers.get(owner.auth_header)
+                owner.calls.append((self.path, credential))
                 owner.methods.append(self.command)
-                code = (
-                    owner.status
-                    if self.headers.get("Authorization") == owner.expected
-                    else 403
-                )
+                code = owner.status if credential == owner.expected else 403
                 self.send_response(code, owner.expected)
                 if code == 302:
                     self.send_header("Location", "/stolen")
@@ -224,6 +226,64 @@ class ControllerAuthenticationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             controller_headers(self.origin)
         self.assertEqual(self.calls, [])
+
+    def test_runner_http_headers_require_opt_in_and_the_exact_origin(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), self.server.RequestHandlerClass)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        self.auth_header = "X-Mondek-Ingress"
+        origin = f"http://127.0.0.1:{server.server_port}"
+        endpoint = "/api/v1/runner/control"
+        url = origin + endpoint
+        headers = {self.auth_header: self.expected}
+        self.configure(origin=origin, headers=headers)
+        with patch.dict(os.environ, {"no_proxy": "*"}):
+            os.environ.pop(RUNNER_ALLOW_HTTP_HEADERS, None)
+            with self.assertRaises(ControllerAuthError):
+                post_json(url, {}, 5)
+            os.environ[RUNNER_ALLOW_HTTP_HEADERS] = "false"
+            with self.assertRaises(ControllerAuthError):
+                post_json(url, {}, 5)
+            self.assertEqual(self.calls, [])
+
+            os.environ[RUNNER_ALLOW_HTTP_HEADERS] = "true"
+            for other_origin in (
+                f"https://127.0.0.1:{server.server_port}",
+                f"http://localhost:{server.server_port}",
+                f"http://127.0.0.1:{self.server.server_port}",
+            ):
+                self.configure(origin=other_origin, headers=headers)
+                with self.assertRaises(ControllerAuthError) as rejected:
+                    post_json(url, {}, 5)
+                self.assertNotIn(self.expected, str(rejected.exception))
+            self.configure(origin=origin, headers=headers)
+            with self.assertRaises(PolicyError):
+                request(origin, "policy/plan", {})
+            self.path.chmod(0o644)
+            with self.assertRaises(ControllerAuthError):
+                post_json(url, {}, 5)
+            self.assertEqual(self.calls, [])
+
+            self.path.chmod(0o600)
+            self.body = b'{"version":1}'
+            self.assertEqual(post_json(url, {}, 5), {"version": 1})
+            self.assertEqual(self.calls, [(endpoint, self.expected)])
+
+            self.status = 302
+            with self.assertRaisesRegex(Exception, "redirects are refused") as error:
+                post_json(url, {}, 5)
+            self.assertNotIn(self.expected, str(error.exception))
+            self.assertEqual(self.calls, [(endpoint, self.expected)] * 2)
+
+            self.status = 405
+            report = probe(url, 3, dict(os.environ), {})
+            self.assertEqual(report["outcome"], "reachable_unverified")
+            self.assertEqual(self.calls, [(endpoint, self.expected)] * 3)
+            self.assertEqual(self.methods, ["POST", "POST", "GET"])
+            self.assertNotIn(self.expected, json.dumps(report))
 
     def test_auth_outage_preserves_journal_across_restart_and_reconnect(self):
         async def exercise():

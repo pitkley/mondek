@@ -13,11 +13,15 @@ The runner and `mondek-policy` accept generic HTTP authentication headers throug
 }
 ```
 
-Use the header names and values required by your gateway. Require a regular file readable by the process, with no group/other permissions (normally mode `0600`). The bounded file must contain exactly `origin` and `headers`. The origin must match the request's HTTPS host and port; credentials are refused over HTTP, for a different origin, or with URL user information. Header names are case-insensitively unique; protocol-controlled headers, control characters, duplicate JSON keys and oversized files are rejected. With no environment variable, local HTTP development continues unchanged.
+Use the header names and values required by your gateway. Require a regular file readable by the process, with no group/other permissions (normally mode `0600`). The bounded file must contain exactly `origin` and `headers`. The origin must match the request's scheme, hostname and port. URL user information is refused. Header names are case-insensitively unique. Protocol-controlled headers, control characters, duplicate JSON keys and oversized files are rejected. With no headers file configured, local HTTP development continues unchanged.
 
 Every HTTP helper reads the file afresh, so atomically replacing it rotates credentials without restarting the process. Requests already in flight may still use the previous token. Credentials are not put in command arguments, journalled request envelopes, inventory or policy plan files. Datasource HTTP requests do not use these headers. Consumer code runs under the runner's account and is trusted code; this is not a secret isolation boundary against that code.
 
 All runner HTTP exchanges refuse redirects, including redirects to the same origin. The policy CLI also refuses redirects. HTTP 401/403 produces an access-denied diagnostic; authenticated HTTP failures omit the response reason/body to avoid reflecting credentials from a gateway error. Invalid local credential files produce an actionable configuration error without including their contents. Existing retry, execution and journal behavior remains intact; access failures do not count as successful delivery.
+
+### Runner headers on a private HTTP connection
+
+The runner requires HTTPS for headers from the file by default. To send them on an isolated private HTTP link, set `MONDEK_RUNNER_ALLOW_HTTP_HEADERS=true` in the runner's environment. Set the same HTTP origin in the header file and in `MONDEK_CONTROLLER_URL`, for example `http://monitoring.internal.example.test:8080`. Header values travel in cleartext over HTTP. If the runner uses an HTTP proxy for other requests, add the controller hostname to `NO_PROXY` to keep these requests on the direct private link. This setting also applies to the runner's `doctor` probes. `mondek-policy` continues to require HTTPS for headers from the file.
 
 ## Address-family fallback
 

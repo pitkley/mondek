@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from . import environment
 
 ENVIRONMENT_VARIABLE = "MONDEK_CONTROLLER_HEADERS_FILE"
+RUNNER_ALLOW_HTTP_HEADERS = "MONDEK_RUNNER_ALLOW_HTTP_HEADERS"
 MAX_BYTES = 16384
 RESERVED = {
     "host",
@@ -49,10 +50,11 @@ def _unique(pairs):
     return result
 
 
-def _origin(url: str) -> tuple[str, str, int]:
+def _origin(url: str, *, allow_http: bool) -> tuple[str, str, int]:
     parts = urlsplit(url)
+    schemes = ("http", "https") if allow_http else ("https",)
     if (
-        parts.scheme != "https"
+        parts.scheme not in schemes
         or not parts.hostname
         or parts.username is not None
         or parts.password is not None
@@ -60,14 +62,22 @@ def _origin(url: str) -> tuple[str, str, int]:
         or any(ord(c) <= 32 or ord(c) >= 127 for c in url)
     ):
         raise ValueError("invalid origin")
+    port = parts.port
+    default_port = 443 if parts.scheme == "https" else 80
     return (
         parts.scheme,
         parts.hostname.lower(),
-        parts.port if parts.port is not None else 443,
+        port if port is not None else default_port,
     )
 
 
-def controller_headers(url: str) -> dict[str, str]:
+def runner_controller_headers(url: str) -> dict[str, str]:
+    return controller_headers(
+        url, allow_http=environment.get(RUNNER_ALLOW_HTTP_HEADERS) == "true"
+    )
+
+
+def controller_headers(url: str, *, allow_http: bool = False) -> dict[str, str]:
     """Reload for every exchange; errors deliberately omit paths and contents."""
     path = environment.get(ENVIRONMENT_VARIABLE)
     if path is None:
@@ -91,7 +101,9 @@ def controller_headers(url: str) -> dict[str, str]:
             or urlsplit(origin).query
         ):
             raise ValueError("invalid origin")
-        if _origin(origin) != _origin(url):
+        if _origin(origin, allow_http=allow_http) != _origin(
+            url, allow_http=allow_http
+        ):
             raise ValueError("origin mismatch")
         headers = document["headers"]
         if not isinstance(headers, dict) or not 1 <= len(headers) <= 32:
@@ -110,10 +122,11 @@ def controller_headers(url: str) -> dict[str, str]:
             seen.add(name.lower())
         return headers
     except (OSError, ValueError, TypeError, RecursionError):
+        scheme = "HTTP or HTTPS" if allow_http else "HTTPS"
         raise ControllerAuthError(
             "Invalid controller authentication file: require private permissions "
             "(0600), "
-            "a matching HTTPS origin and a JSON headers object."
+            f"a matching {scheme} origin and a JSON headers object."
         ) from None
 
 
