@@ -6968,7 +6968,7 @@
     }
   },
   "info": {
-    "description": "Experimental same-release API. Authentication and authorization are not implemented. Runner, resource and reviewed operator operations share this contract.",
+    "description": "Experimental same-release API. Access follows the installation mode and the granted permissions. Runner, resource and reviewed operator operations share this contract.",
     "title": "Mondek HTTP API",
     "version": "1"
   },

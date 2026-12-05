@@ -12,6 +12,11 @@ defmodule MondekWeb.OperatorAuthTest do
   @policy_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-policy-ingress"), padding: false)
   @mcp_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-mcp-ingress"), padding: false)
 
+  @incident_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-incident-reader"),
+                  padding: false
+                )
+  @result_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-result-reader"), padding: false)
+
   setup_all do
     key = :public_key.generate_key({:rsa, 2048, 65_537})
     {:RSAPrivateKey, _, modulus, public_exponent, _, _, _, _, _, _, _} = key
@@ -290,6 +295,104 @@ defmodule MondekWeb.OperatorAuthTest do
     Repo.update_all(from(s in OperatorSessions), set: [expires: System.system_time(:second)])
     assert {401, _} = upgrade(gateway, browser, alice())
     assert_closed(long, 6_000)
+  end
+
+  test "gateway-authenticated machine clients only reach their configured reads", %{
+    gateway: gateway,
+    origin: origin
+  } do
+    config = Application.fetch_env!(:mondek, :access)
+    grants_path = Path.join(System.tmp_dir!(), "mondek-machine-api-#{Ecto.UUID.generate()}.json")
+    on_exit(fn -> File.rm(grants_path) end)
+
+    incident_grant = %{
+      name: "incident-display",
+      token: @incident_hop,
+      operations:
+        ~w(listHealthIncidents getHealthIncident listMonitoringLossIncidents getMonitoringLossIncident)
+    }
+
+    result_grant = %{
+      name: "result-reader",
+      token: @result_hop,
+      operations: ["listResults", "policy_export"]
+    }
+
+    File.write!(grants_path, Jason.encode!([incident_grant, result_grant]))
+    File.chmod!(grants_path, 0o600)
+    grants = MondekWeb.MachineAPI.load!(grants_path)
+    Application.put_env(:mondek, :access, %{config | tokens: Map.merge(config.tokens, grants)})
+
+    connect()
+    ingest(measurement("CRIT"))
+    incident = Repo.one!(Incident)
+
+    loss =
+      Repo.insert!(%Mondek.MonitoringIncident{
+        scope_key: "coverage:synthetic",
+        scope_kind: "coverage",
+        source_id: "synthetic",
+        label: "Synthetic loss",
+        opened_at: at(),
+        member_count: 1
+      })
+
+    browser = sign_in(gateway)
+    reader = synthetic("incident-reader")
+    health = "/api/v1/incidents/health"
+    monitoring_loss = "/api/v1/incidents/monitoring-loss"
+
+    for path <- [
+          health <> "?status=open",
+          health <> "/" <> incident.id,
+          monitoring_loss <> "?status=open",
+          monitoring_loss <> "/" <> loss.id
+        ] do
+      assert {200, _, json} = http(gateway, "GET", path, reader)
+      assert %{"data" => _} = Jason.decode!(json)
+      assert {200, _, _} = http(gateway, "GET", path, alice() ++ cookies(browser))
+      assert {403, _, _} = http(gateway, "GET", path, synthetic("result-reader"))
+    end
+
+    assert {200, _, _} = http(gateway, "GET", "/api/v1/results", synthetic("result-reader"))
+    export = "/api/v1/configuration/policy/export?project=synthetic"
+    assert {200, _, _} = http(gateway, "GET", export, synthetic("result-reader"))
+    assert {200, _, _} = http(gateway, "GET", export, synthetic("policy-agent"))
+    assert {403, _, _} = http(gateway, "GET", export, reader)
+    assert {403, _, _} = http(gateway, "HEAD", health, reader)
+    assert {401, _, _} = http(gateway, "GET", health, [])
+
+    assert {401, _, _} =
+             http(origin, "GET", health, [
+               "X-Mondek-Ingress: #{@incident_hop}",
+               "X-Mondek-Ingress: #{@incident_hop}"
+             ])
+
+    for path <- [
+          "/api/v1/results",
+          "/api/v1/snapshot",
+          "/api/docs",
+          "/guide",
+          "/mcp",
+          "/configuration.git/info/refs",
+          "/api/v1/incidents//health",
+          "/api/v1/incidents/%68ealth"
+        ] do
+      assert {403, _, _} = http(gateway, "GET", path, reader ++ cookies(browser))
+    end
+
+    assert {403, _, _} =
+             http(gateway, "POST", health <> "/" <> incident.id <> "/acknowledge", reader)
+
+    assert {403, _, _} = http(gateway, "POST", "/api/v1/runner/control", reader)
+    assert {403, _} = upgrade(gateway, browser, reader)
+    assert Repo.get!(Incident, incident.id).acknowledgement_revision == 0
+
+    File.write!(grants_path, Jason.encode!([result_grant]))
+    grants = MondekWeb.MachineAPI.load!(grants_path)
+    Application.put_env(:mondek, :access, %{config | tokens: Map.merge(config.tokens, grants)})
+    assert {401, _, _} = http(gateway, "GET", health, reader)
+    assert {200, _, _} = http(gateway, "GET", "/api/v1/results", synthetic("result-reader"))
   end
 
   test "the private gateway preserves read-only MCP without operator access", %{gateway: gateway} do
@@ -654,6 +757,8 @@ defmodule MondekWeb.OperatorAuthTest do
       case identity do
         "policy-agent" -> @policy_hop
         "mcp-client" -> @mcp_hop
+        "incident-reader" -> @incident_hop
+        "result-reader" -> @result_hop
         _ -> @hop
       end
 
@@ -661,9 +766,15 @@ defmodule MondekWeb.OperatorAuthTest do
 
     assertions =
       case identity do
-        name when name in [nil, "policy-agent", "mcp-client"] -> []
-        "repeated" -> List.duplicate("Cf-Access-Jwt-Assertion: #{signed(key, "alice")}", 2)
-        name -> ["Cf-Access-Jwt-Assertion: #{signed(key, name)}"]
+        name
+        when name in [nil, "policy-agent", "mcp-client", "incident-reader", "result-reader"] ->
+          []
+
+        "repeated" ->
+          List.duplicate("Cf-Access-Jwt-Assertion: #{signed(key, "alice")}", 2)
+
+        name ->
+          ["Cf-Access-Jwt-Assertion: #{signed(key, name)}"]
       end
 
     :ok =

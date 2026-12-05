@@ -32,6 +32,25 @@ Configure machine access for the four runner endpoints: `/api/v1/runner/inventor
 `mondek-policy` uses the same private file format, but operator access to `/api/v1/configuration/*` needs an explicit gateway policy and appropriate credentials. Runner endpoint access alone does not grant configuration access. See [runner deployment](RUNNER-DEPLOYMENT.md) for installed-consumer and state handling.
 
 Hosted access modes disable HTTP method override. Gateways and clients send the actual HTTP method when calling an API route.
+
+## Gateway-managed machine API access
+
+In hosted access modes, an independently authenticated client can use the existing v1 JSON API without a browser session. Set `MONDEK_MACHINE_API_CONFIG_FILE` to a private JSON file readable by the controller with mode `0600` or `0400`. Each named client has its own gateway-to-controller hop secret and an explicit list of OpenAPI operation IDs. Mondek validates the file at startup. Unknown operations, non-GET operations, repeated client names and reused hop secrets fail startup. Omitting the file leaves machine API access unavailable. Restart the controller to apply grant or hop-secret changes.
+
+```json
+[
+  {
+    "name": "incident-display",
+    "token": "<generated gateway hop secret>",
+    "operations": ["listHealthIncidents", "listMonitoringLossIncidents"]
+  }
+]
+```
+
+Generate a distinct random URL-safe hop secret for each client, for example with `openssl rand -hex 32`. The client continues to authenticate with the gateway using its own credential. The gateway chooses the machine access route, removes any client-supplied `X-Mondek-Ingress`, and forwards the configured hop secret in that header only after authenticating the named client. Keep the controller private to the configured gateways. The client never receives the hop secret. Revoke a client credential at the gateway independently of other clients.
+
+Mondek checks the matched v1 `GET` operation before dispatch and rejects repeated or out-of-scope credentials. A machine credential cannot reach LiveView, the runner transport, configuration Git, MCP or write operations. Each grant covers every record and evidence field exposed by that operation, with its normal filters and pagination. Grant detail operations only to clients that need their evidence. Operator browser sessions can continue to use the same API routes. [HTTP operation catalog](../contracts/http/v1/openapi.json)
+
 ## Configuration Git trust boundary
 
 Configuration Git operates on one complete repository per installation. A Git client with read access can inspect its complete current tree and retained Git history. A Git client with write access can propose an update to the whole main tree. The controller validates the resulting tree and treats omission as removal. Configure access only for people or services trusted with that scope. A gateway policy for one source or environment cannot turn the repository into a scoped view. Filtered history and partial-tree pushes require their own protocol and repository design.

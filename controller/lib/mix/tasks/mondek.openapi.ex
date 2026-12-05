@@ -7,11 +7,7 @@ defmodule Mix.Tasks.Mondek.Openapi do
     Mix.Task.run("compile")
     spec = MondekWeb.API.ApiSpec.spec()
 
-    routes =
-      Enum.filter(
-        MondekWeb.Router.__routes__(),
-        &(String.starts_with?(&1.path, "/api/v1/") and &1.plug != MondekWeb.API.SpecController)
-      )
+    routes = MondekWeb.API.ApiSpec.routes()
 
     declared_ids =
       Enum.map(routes, fn route -> route.plug.open_api_operation(route.plug_opts).operationId end)

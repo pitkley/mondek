@@ -1,6 +1,6 @@
 # HTTP API
 
-Mondek has one experimental JSON API at `/api/v1` for runner communication, monitoring investigation and operator workflows. Use the controller, runner and CLI from the same release. Authentication and authorization are not implemented; this uses the installation's existing access boundary. See [deployment access](CONTROLLER-AUTH.md).
+Mondek has one experimental JSON API at `/api/v1` for runner communication, monitoring investigation and operator workflows. Use the controller, runner and CLI from the same release. Trusted-installation mode uses the existing gateway boundary. Hosted modes require an operator session or an explicitly admitted machine request. See [deployment access](CONTROLLER-AUTH.md).
 
 Open `/api/docs` for the operation viewer or download `/api/v1/openapi.json`. The checked-in [OpenAPI document](../contracts/http/v1/openapi.json) and [route inventory](API-ROUTES.md) are generated from the same declarations used for validation and rendering. HTML/LiveView, the `/health` process probe, MCP and configuration Git are separate transports.
 
@@ -36,7 +36,7 @@ Individual health details contain `recorded_measurement`; shared details contain
 
 The resolver tries the persisted latest-failure reference, opening reference and one retained firing/update notification reference, in that order. Each missing or unsuitable candidate preceding the selected measurement appears in `gaps`; when none succeeds, `measurement` and `basis` are null. Reasons distinguish missing references, unavailable observations, wrong episode/incarnation, missing selected output and nonfailure evidence. There is no deletion tombstone, so unavailable evidence is not labelled conclusively pruned. Existing incidents without a provable latest failure can return older retained evidence or an honest unavailable result. Current stream state and closing/recovery evidence remain separate. Monitoring loss has no invented health measurement.
 
-Incident reads include these labels and selected historical evidence directly; result endpoints are optional navigation and need not be allowed by an incident-only gateway policy. Such a policy grants access to the incident's selected measurement details and provenance, not unrelated outputs in its report. Authentication/authorization is still the deployment's responsibility.
+Incident reads include labels and selected historical evidence directly. A machine client can be granted the incident operations alone because result endpoints are optional navigation. Each grant covers the existing operation and its accepted query parameters, including its selected measurement details and provenance. See [machine API access](CONTROLLER-AUTH.md#gateway-managed-machine-api-access).
 
 Retained health, measurement freshness and latest execution are separate. Preserve original source, evaluation and receipt times when interpreting evidence. `as_of` is the freshness evaluation time for a read, not a durable cursor or historical database timestamp. Pages are independent live reads; changes between calls can skip or repeat items. These reads support dashboards and investigation, not lossless event synchronization.
 

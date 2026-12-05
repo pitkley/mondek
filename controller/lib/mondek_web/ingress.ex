@@ -38,9 +38,22 @@ defmodule MondekWeb.Ingress do
     # that classification, then demand the literal path for machine endpoints.
     segments = Enum.map(conn.path_info, &URI.decode/1)
     path = "/" <> Enum.join(segments, "/")
-    method = conn.method
 
-    case surface(segments, method) do
+    case ingress(conn, config) do
+      {:machine_api, name, operations} ->
+        if conn.request_path == path and MondekWeb.MachineAPI.allowed?(conn, segments, operations) do
+          admit(conn, {:machine_api, name})
+        else
+          deny(conn, 403)
+        end
+
+      ingress ->
+        authorize_surface(conn, config, segments, path, ingress)
+    end
+  end
+
+  defp authorize_surface(conn, config, segments, path, ingress) do
+    case surface(segments, conn.method) do
       :public when conn.request_path == path ->
         public(conn)
 
@@ -51,13 +64,13 @@ defmodule MondekWeb.Ingress do
         deny(conn, 403)
 
       :operator ->
-        operator(conn, config)
+        operator(conn, config, ingress)
 
       :denied ->
         deny(conn, 403)
 
       surface when conn.request_path == path ->
-        authenticate(conn, config, surface)
+        authenticate(conn, config, surface, ingress)
 
       _ ->
         deny(conn, 403)
@@ -120,23 +133,23 @@ defmodule MondekWeb.Ingress do
     end
   end
 
-  defp authenticate(conn, config, :runner_probe) do
-    case ingress(conn, config) do
+  defp authenticate(conn, _config, :runner_probe, ingress) do
+    case ingress do
       :runner -> conn |> put_resp_header("allow", "POST") |> deny(405)
       nil -> deny(conn, 401)
       _ -> deny(conn, 403)
     end
   end
 
-  defp authenticate(conn, config, :policy_or_operator) do
-    case ingress(conn, config) do
+  defp authenticate(conn, config, :policy_or_operator, ingress) do
+    case ingress do
       :policy -> admit(conn, :policy)
       ingress -> operator(conn, config, ingress)
     end
   end
 
-  defp authenticate(conn, config, :mcp) do
-    case ingress(conn, config) do
+  defp authenticate(conn, config, :mcp, ingress) do
+    case ingress do
       :mcp -> admit(conn, :mcp)
       :remote_mcp when config.mode == :pomerium -> remote_mcp(conn, config)
       nil -> deny(conn, 401)
@@ -144,8 +157,8 @@ defmodule MondekWeb.Ingress do
     end
   end
 
-  defp authenticate(conn, config, surface) do
-    case ingress(conn, config) do
+  defp authenticate(conn, _config, surface, ingress) do
+    case ingress do
       ^surface -> admit(conn, surface)
       nil -> deny(conn, 401)
       _ -> deny(conn, 403)
@@ -168,7 +181,6 @@ defmodule MondekWeb.Ingress do
     end
   end
 
-  defp operator(conn, config), do: operator(conn, config, ingress(conn, config))
   defp operator(conn, _config, nil), do: deny(conn, 401)
 
   defp operator(conn, config, :operator) do
