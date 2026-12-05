@@ -25,8 +25,10 @@ defmodule MondekWeb.Endpoint do
     body_reader: {MondekWeb.BodyReader, :read_body, []},
     length: 4_194_304
 
-  plug Plug.MethodOverride
+  plug :apply_method_override
   plug Plug.Head
   plug MondekWeb.RuntimeSession, @session_options
   plug MondekWeb.Router
+
+  defp apply_method_override(conn, options), do: MondekWeb.Ingress.method_override(conn, options)
 end
