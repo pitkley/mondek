@@ -12,9 +12,16 @@ defmodule Mondek.GatewayKeys do
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   def fetch(url, kid, profile \\ :strict) do
+    case fetch_with_reason(url, kid, profile) do
+      {:error, _reason} -> :error
+      key -> key
+    end
+  end
+
+  def fetch_with_reason(url, kid, profile) do
     GenServer.call(__MODULE__, {:fetch, {url, profile}, kid}, @timeout + 500)
   catch
-    :exit, _ -> :error
+    :exit, _ -> {:error, :jwt_signing_keys_unavailable}
   end
 
   @impl true
@@ -26,10 +33,15 @@ defmodule Mondek.GatewayKeys do
     state = refresh(state, source, kid, now)
 
     result =
-      with %{expires_at: expires, keys: keys} when now < expires <- state do
-        Map.fetch(keys, kid)
-      else
-        _ -> :error
+      case state do
+        %{expires_at: expires, keys: keys} when now < expires ->
+          case Map.fetch(keys, kid) do
+            :error -> {:error, :jwt_signing_key_not_found}
+            key -> key
+          end
+
+        _ ->
+          {:error, :jwt_signing_keys_unavailable}
       end
 
     {:reply, result, state}

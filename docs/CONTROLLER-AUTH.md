@@ -134,7 +134,18 @@ Use `MONDEK_MACHINE_API_CONFIG_FILE` to bind the machine application's AUD and s
 
 The configuration above permits only the two collection reads. On the same public hostname, the more specific machine app makes its configured URLs service-only. Even a human admitted by that app would receive its machine AUD, which cannot establish operator access. If both clients need the same paths, use a separately protected machine hostname and forward both hostnames to the same controller. For immediate origin-side revocation, remove the grant and restart Mondek. Mondek's local signature check has no live Access revocation lookup. [Cloudflare application token claims](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/)
 
-For origin denials, look for the `cloudflare_machine_auth_denied` warning in the controller log. Its `cf_ray` field uses a single well-formed `Cf-Ray` request header when available. API GET requests can report `assertion_missing`, `jwt_validation_failed` or `conflicting_credentials` before Mondek identifies a client. After verifying an assertion, Mondek can report `service_sub_missing`, `service_sub_nonempty`, `service_sub_invalid`, `service_identity_mismatch` or `route_grant_missing`. The latter means the configured client lacks the matched GET operation or the request did not use its canonical method and path. The warning omits the JWT, claim values, credentials and request URL. [Cloudflare Ray header](https://developers.cloudflare.com/fundamentals/reference/http-headers/#cf-ray)
+For origin denials, correlate the `cloudflare_machine_auth_denied` warning with the request using its `cf_ray` field. The warning has a single fixed reason. It omits the JWT, raw claim values, key IDs, credentials and request URL. A reason about the format or shape describes where validation stopped before Mondek established an identity. Service subject and grant failures require a verified signature and timestamps. [Cloudflare Ray header](https://developers.cloudflare.com/fundamentals/reference/http-headers/#cf-ray)
+
+| Reason | Check |
+| --- | --- |
+| `assertion_missing`, `assertion_header_count_invalid`, `conflicting_credentials` | Check that the proxy forwards exactly one Access assertion and strips any Mondek hop header on the machine API route. |
+| `jwt_format_invalid`, `jwt_header_invalid` | Check compact JWT encoding, then the expected signing algorithm, key ID and supported JWT headers. |
+| `jwt_issuer_invalid`, `jwt_timestamps_invalid` | Check the configured Access team and token lifetime or clock. |
+| `cloudflare_type_invalid`, `cloudflare_aud_invalid`, `cloudflare_common_name_invalid` | Check for an application token with a single audience and a string service token Client ID. |
+| `cloudflare_sub_invalid`, `service_sub_missing`, `service_sub_nonempty`, `service_sub_invalid` | Check the subject shape. An Access user assertion requires a valid user subject. A service assertion requires an empty string. |
+| `jwt_signing_keys_unavailable`, `jwt_signing_key_not_found`, `jwt_signature_invalid` | Distinguish an unavailable usable key set, a key absent from the usable set, and a signature that fails with the selected key. |
+| `service_audience_unconfigured`, `service_identity_mismatch` | Check the configured machine application audience and the Client ID registered for it. |
+| `route_grant_missing` | Check the configured GET operation grant and the request's canonical method and path. |
 
 ## Pomerium browser sign-in and remote MCP
 
