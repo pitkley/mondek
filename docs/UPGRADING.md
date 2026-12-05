@@ -6,8 +6,6 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
-Operator SSO adds an additive startup migration for revocable browser sessions and actor attribution on new configuration revisions. It does not change runner, evidence or configuration data. For rollback, first restore a restricted trusted-installation ingress and its existing gateway authentication, then remove the hosted SSO settings and select `trusted_installation`. Keep the database and existing state volumes. See [controller request authentication](CONTROLLER-AUTH.md#cloudflare-access-browser-sign-in).
-
 ## Fresh database baseline
 
 The initial database migration creates the current application schema and the pinned Oban schema. It requires a fresh database and refuses a database containing other migration versions. Historical pre-publication installations require a separately reviewed private transition; replacing migration records or pointing a fresh Compose project at an old volume is not an upgrade procedure. The baseline cannot be rolled back destructively through `ecto.rollback`.
@@ -93,6 +91,14 @@ Back up PostgreSQL and each runner’s complete state directory, then upgrade th
 Back up PostgreSQL and each runner's complete state directory, then upgrade the controller and SDK together. Packaged startup applies four migrations for reviewed secondary relationships, rule approvals and episode overrides, retained deterministic evaluations, and external decision requests. Existing cases retain operator provenance. Existing case membership, acknowledgements, batches and delivery history retain their original scope.
 
 Deterministic grouping requires an explicit rule. An external provider requires a private configuration file and an operator-initiated request. Verify existing cases and delivery records after upgrading. Before rolling back, stop the controller and its provider worker and preserve a database backup containing the new relationship and decision history. See [incident correlation](RUNTIME-INCIDENT-CORRELATION.md) and [external decisions](CORRELATION-DECISIONS.md).
+
+## 0.0.12: operator SSO and gateway access
+
+Back up PostgreSQL and the complete runner state directories before upgrading both components. Packaged startup applies `20261205130000_add_operator_sessions` for revocable browser sessions. Preserve existing database and runner state volumes. New configuration revisions made through hosted SSO can record a verified actor.
+
+Existing installations default to `trusted_installation` unless they select a hosted mode. Before enabling hosted SSO, prepare the gateway paths for operator HTTP and LiveView, runners and any private integrations. Configure machine API grants separately. If a runner needs file-backed headers over a private HTTP link, set `MONDEK_RUNNER_ALLOW_HTTP_HEADERS=true` in its environment. [Controller and runner authentication setup](CONTROLLER-AUTH.md)
+
+To turn off hosted SSO, first restore the restricted origin and the external gateway's original authentication rules. Then remove hosted access settings and select `trusted_installation`. Keep the database and existing state volumes.
 
 ## Runtime cases
 

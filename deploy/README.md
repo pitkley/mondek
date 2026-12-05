@@ -18,7 +18,7 @@ docker compose ps
 
 Open http://127.0.0.1:4000. The database has no published port and requires its configured password. Install the SDK in a separate monitoring project and connect its runner to this server; the controller never executes your Python code.
 
-For another machine, protect the controller with an authentication gateway and restrict direct origin access. Set MONDEK_DEPLOYMENT_MODE=true and MONDEK_PUBLIC_URL to the HTTPS origin in .env, and route the gateway to the loopback port. Browser/WebSocket and runner API access both need gateway policies; see [the access boundary](../docs/CONTROLLER-AUTH.md). The default 0.0.11 image relies on the gateway for user authentication. The hosted SSO settings in the access guide require a reviewed image built from source containing that feature.
+For another machine, protect the controller with an authentication gateway and restrict direct origin access. Set MONDEK_DEPLOYMENT_MODE=true and MONDEK_PUBLIC_URL to the HTTPS origin in .env, and route the gateway to the loopback port. Browser/WebSocket and runner API access both need gateway policies. Version 0.0.12 introduces the hosted SSO settings in the [controller authentication guide](../docs/CONTROLLER-AUTH.md). Earlier versions rely on their outer gateway for user authentication.
 
 ## Database address defaults
 
