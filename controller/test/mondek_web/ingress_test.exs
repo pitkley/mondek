@@ -11,7 +11,14 @@ defmodule MondekWeb.IngressTest do
 
   setup do
     previous = Application.fetch_env!(:mondek, :access)
-    Application.put_env(:mondek, :access, %{mode: :cloudflare, tokens: @tokens})
+
+    Application.put_env(:mondek, :access, %{
+      mode: :cloudflare,
+      tokens: @tokens,
+      provider: %{name: "cloudflare", audience: String.duplicate("a", 64)},
+      cloudflare_clients: %{}
+    })
+
     on_exit(fn -> Application.put_env(:mondek, :access, previous) end)
 
     [spec] =

@@ -106,6 +106,7 @@ jobs:
           load: true
           push: false
           tags: mondek-release:${{ matrix.architecture }}
+          build-args: MONDEK_BUILD_REVISION=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/pitkley/mondek
             org.opencontainers.image.licenses=Apache-2.0
