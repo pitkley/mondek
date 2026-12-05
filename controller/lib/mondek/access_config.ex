@@ -30,8 +30,10 @@ defmodule Mondek.AccessConfig do
       name when is_map_key(@modes, name) and is_struct(public_uri, URI) ->
         mode = Map.fetch!(@modes, name)
         validate_provider_settings!(settings, mode)
-        tokens = tokens!(settings)
         provider = provider!(mode, settings, public_uri)
+        path = Map.get(settings, @machine_api_setting)
+        {machine_tokens, cloudflare_clients} = machine_credentials!(path, provider)
+        tokens = tokens!(settings, mode, machine_tokens)
 
         if mode != :pomerium and Map.has_key?(tokens, :remote_mcp),
           do: raise("Remote MCP ingress requires MONDEK_ACCESS_MODE=pomerium")
@@ -39,6 +41,7 @@ defmodule Mondek.AccessConfig do
         %{
           mode: mode,
           tokens: tokens,
+          cloudflare_clients: cloudflare_clients,
           provider: provider,
           origin: URI.to_string(public_uri),
           version: :crypto.hash(:sha256, :erlang.term_to_binary({provider, public_uri}))
@@ -119,7 +122,13 @@ defmodule Mondek.AccessConfig do
     end
   end
 
-  defp tokens!(settings) do
+  defp machine_credentials!(path, %{name: "cloudflare", audience: audience}),
+    do: {%{}, MondekWeb.MachineAPI.load!(path, {:cloudflare, audience})}
+
+  defp machine_credentials!(path, _provider),
+    do: {MondekWeb.MachineAPI.load!(path), %{}}
+
+  defp tokens!(settings, mode, machine_tokens) do
     tokens =
       for {surface, name} <- @token_settings,
           token = Map.get(settings, name),
@@ -132,10 +141,18 @@ defmodule Mondek.AccessConfig do
         {surface, token}
       end
 
-    if !Map.has_key?(tokens, :operator), do: raise("MONDEK_OPERATOR_INGRESS_TOKEN is required")
+    case {mode, Map.has_key?(tokens, :operator)} do
+      {:cloudflare, true} ->
+        raise "Remove MONDEK_OPERATOR_INGRESS_TOKEN in cloudflare mode"
 
-    tokens =
-      Map.merge(tokens, MondekWeb.MachineAPI.load!(Map.get(settings, @machine_api_setting)))
+      {mode, false} when mode != :cloudflare ->
+        raise "MONDEK_OPERATOR_INGRESS_TOKEN is required"
+
+      _ ->
+        :ok
+    end
+
+    tokens = Map.merge(tokens, machine_tokens)
 
     values = Map.values(tokens)
     if Enum.uniq(values) != values, do: raise("Ingress tokens must be distinct")

@@ -36,22 +36,16 @@ defmodule Mondek.GatewayAssertion do
          {:ok, claims} <- decode_object(payload),
          %{
            "iss" => ^issuer,
-           "sub" => subject,
-           "aud" => _,
            "iat" => issued,
            "exp" => expires
          } <- claims,
-         true <-
-           is_binary(subject) and byte_size(subject) in 1..512 and String.trim(subject) != "" and
-             not String.contains?(subject, <<0>>),
-         true <- valid_audience?(config, claims),
-         true <- valid_identity?(name, fields, claims),
+         {:ok, identity} <- identity(config, fields, claims),
          true <- is_integer(issued) and is_integer(expires) and issued <= now and now < expires,
          true <- valid_not_before?(claims, now),
          {:ok, signature} <- Base.url_decode64(signature, padding: false),
          {:ok, key} <- Mondek.GatewayKeys.fetch(url, kid, key_profile(name)),
          true <- valid_signature?(algorithm, header <> "." <> payload, signature, key) do
-      {:ok, %{provider: name, issuer: issuer, subject: subject, expires: expires}}
+      {:ok, Map.merge(identity, %{provider: name, issuer: issuer, expires: expires})}
     else
       _ -> :error
     end
@@ -74,8 +68,36 @@ defmodule Mondek.GatewayAssertion do
     end
   end
 
-  defp valid_audience?(%{name: "cloudflare", audience: audience}, %{"aud" => audiences}) do
-    is_list(audiences) and audience in audiences and Enum.all?(audiences, &is_binary/1)
+  defp identity(
+         %{name: "cloudflare", audience: audience},
+         _,
+         %{"type" => "app", "aud" => [audience], "sub" => subject} = claims
+       ) do
+    if valid_subject?(subject) and not Map.has_key?(claims, "common_name"),
+      do: {:ok, %{subject: subject}}
+  end
+
+  defp identity(
+         %{name: "cloudflare"},
+         _,
+         %{"type" => "app", "aud" => [audience], "sub" => "", "common_name" => id}
+       )
+       when is_binary(audience) and is_binary(id),
+       do: {:ok, %{service_identity: {audience, id}}}
+
+  defp identity(%{name: "cloudflare"}, _, _), do: :error
+
+  defp identity(config, fields, %{"sub" => subject} = claims) do
+    if valid_subject?(subject) and valid_audience?(config, claims) and
+         valid_identity?(config.name, fields),
+       do: {:ok, %{subject: subject}}
+  end
+
+  defp identity(_, _, _), do: :error
+
+  defp valid_subject?(subject) do
+    is_binary(subject) and byte_size(subject) in 1..512 and String.trim(subject) != "" and
+      not String.contains?(subject, <<0>>)
   end
 
   defp valid_audience?(%{name: "pomerium", audience: audience}, %{"aud" => provided}),
@@ -85,11 +107,10 @@ defmodule Mondek.GatewayAssertion do
     provided in [client_id, [client_id]] and Map.get(claims, "azp", client_id) == client_id
   end
 
-  defp valid_identity?("cloudflare", _, claims),
-    do: claims["type"] == "app" and not Map.has_key?(claims, "common_name")
+  defp valid_audience?(_, _), do: false
 
-  defp valid_identity?("pomerium", _, _), do: true
-  defp valid_identity?("oidc", header, _), do: Map.get(header, "typ", "JWT") == "JWT"
+  defp valid_identity?("pomerium", _), do: true
+  defp valid_identity?("oidc", header), do: Map.get(header, "typ", "JWT") == "JWT"
 
   defp valid_not_before?(%{"nbf" => value}, now), do: is_integer(value) and value <= now
   defp valid_not_before?(_, _), do: true

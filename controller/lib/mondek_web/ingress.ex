@@ -7,6 +7,7 @@ defmodule MondekWeb.Ingress do
   alias Mondek.GatewayAssertion
 
   @header "x-mondek-ingress"
+  @cloudflare_assertion "cf-access-jwt-assertion"
   @runner ~w(control inventory observations state)
   @policy_reads ~w(export values)
   @policy_writes ~w(plan apply)
@@ -41,22 +42,29 @@ defmodule MondekWeb.Ingress do
     # that classification, then demand the literal path for machine endpoints.
     segments = Enum.map(conn.path_info, &URI.decode/1)
     path = "/" <> Enum.join(segments, "/")
+    surface = surface(segments, conn.method)
 
-    case ingress(conn, config) do
+    ingress =
+      if config.mode == :cloudflare and surface == :public, do: nil, else: ingress(conn, config)
+
+    case ingress do
+      {:error, status} ->
+        deny(conn, status)
+
       {:machine_api, name, operations} ->
         if conn.request_path == path and MondekWeb.MachineAPI.allowed?(conn, segments, operations) do
-          admit(conn, {:machine_api, name})
+          conn |> delete_req_header(@cloudflare_assertion) |> admit({:machine_api, name})
         else
           deny(conn, 403)
         end
 
       ingress ->
-        authorize_surface(conn, config, segments, path, ingress)
+        authorize_surface(conn, config, surface, segments, path, ingress)
     end
   end
 
-  defp authorize_surface(conn, config, segments, path, ingress) do
-    case surface(segments, conn.method) do
+  defp authorize_surface(conn, config, surface, segments, path, ingress) do
+    case surface do
       :public when conn.request_path == path ->
         public(conn)
 
@@ -186,13 +194,47 @@ defmodule MondekWeb.Ingress do
 
   defp operator(conn, _config, nil), do: deny(conn, 401)
 
-  defp operator(conn, config, :operator) do
+  defp operator(conn, config, {:operator, assertion}) do
+    conn |> admit(:operator) |> MondekWeb.OperatorAccess.call(config, assertion)
+  end
+
+  defp operator(conn, %{mode: mode} = config, :operator) when mode != :cloudflare do
     conn |> admit(:operator) |> MondekWeb.OperatorAccess.call(config)
   end
 
   defp operator(conn, _config, _ingress), do: deny(conn, 403)
 
-  defp ingress(conn, %{tokens: tokens}) do
+  defp ingress(conn, %{mode: :cloudflare} = config) do
+    case {get_req_header(conn, @cloudflare_assertion), get_req_header(conn, @header)} do
+      {[], _} ->
+        hop_ingress(conn, config.tokens)
+
+      {[_], []} ->
+        cloudflare_ingress(conn, config)
+
+      _ ->
+        {:error, 403}
+    end
+  end
+
+  defp ingress(conn, config), do: hop_ingress(conn, config.tokens)
+
+  defp cloudflare_ingress(conn, config) do
+    case GatewayAssertion.from_request(conn, config.provider) do
+      {:ok, %{service_identity: identity, expires: expires}} ->
+        if expires > System.system_time(:second),
+          do: Map.get(config.cloudflare_clients, identity, {:error, 403}),
+          else: {:error, 403}
+
+      {:ok, assertion} ->
+        {:operator, assertion}
+
+      error ->
+        error
+    end
+  end
+
+  defp hop_ingress(conn, tokens) do
     with [value] <- get_req_header(conn, @header) do
       Enum.find_value(tokens, fn {surface, token} ->
         if Plug.Crypto.secure_compare(value, token), do: surface

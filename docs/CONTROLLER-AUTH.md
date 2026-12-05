@@ -35,7 +35,9 @@ Hosted access modes disable HTTP method override. Gateways and clients send the 
 
 ## Gateway-managed machine API access
 
-In hosted access modes, an independently authenticated client can use the existing v1 JSON API without a browser session. Set `MONDEK_MACHINE_API_CONFIG_FILE` to a private JSON file readable by the controller with mode `0600` or `0400`. Each named client has its own gateway-to-controller hop secret and an explicit list of OpenAPI operation IDs. Mondek validates the file at startup. Unknown operations, non-GET operations, repeated client names and reused hop secrets fail startup. Omitting the file leaves machine API access unavailable. Restart the controller to apply grant or hop-secret changes.
+In hosted access modes, an independently authenticated client can use the existing v1 JSON API without a browser session. Set `MONDEK_MACHINE_API_CONFIG_FILE` to a JSON file readable by the controller with mode `0600` or `0400`. Each named client has an explicit list of OpenAPI operation IDs. Mondek rejects unknown or non-GET operations, repeated client names and repeated credentials at startup. Omitting the file leaves machine API access unavailable. Restart the controller to apply changes.
+
+Use the [signed service identity configuration](#cloudflare-service-auth-for-machine-api-reads) in Cloudflare mode. In Pomerium and OIDC gateway modes, configure a distinct gateway-to-controller hop secret per client.
 
 ```json
 [
@@ -47,9 +49,9 @@ In hosted access modes, an independently authenticated client can use the existi
 ]
 ```
 
-Generate a distinct random URL-safe hop secret for each client, for example with `openssl rand -hex 32`. The client continues to authenticate with the gateway using its own credential. The gateway chooses the machine access route, removes any client-supplied `X-Mondek-Ingress`, and forwards the configured hop secret in that header only after authenticating the named client. Keep the controller private to the configured gateways. The client never receives the hop secret. Revoke a client credential at the gateway independently of other clients.
+In the hop-secret configuration, generate a random URL-safe value for each client, for example with `openssl rand -hex 32`. The client authenticates to the gateway using its own credential. The gateway chooses the machine access route, removes any client-supplied `X-Mondek-Ingress`, and sets it to the configured hop secret only after authenticating the named client. Keep the controller private to the configured gateways. Revoke client credentials independently at the gateway.
 
-Mondek checks the matched v1 `GET` operation before dispatch and rejects repeated or out-of-scope credentials. A machine credential cannot reach LiveView, the runner transport, configuration Git, MCP or write operations. Each grant covers every record and evidence field exposed by that operation, with its normal filters and pagination. Grant detail operations only to clients that need their evidence. Operator browser sessions can continue to use the same API routes. [HTTP operation catalog](../contracts/http/v1/openapi.json)
+Mondek checks the matched v1 `GET` operation before dispatch and rejects repeated or out-of-scope credentials. A machine credential cannot reach LiveView, the runner transport, configuration Git, MCP or write operations. Each grant covers every record and evidence field exposed by that operation, with its normal filters and pagination. Grant detail operations only to clients that need their evidence. Operator browser sessions can use those API routes when the gateway admits the browser to them. [HTTP operation catalog](../contracts/http/v1/openapi.json)
 
 ## Configuration Git trust boundary
 
@@ -97,13 +99,36 @@ Local tests use real HTTPS, trusted test certificates and the normal bounded sub
 
 ## Cloudflare Access browser sign-in
 
-Use a reviewed image built from source containing hosted SSO. The published 0.0.11 image predates these settings. Set `MONDEK_DEPLOYMENT_MODE=true`, configure `MONDEK_PUBLIC_URL` as the external HTTPS origin, and select `MONDEK_ACCESS_MODE=cloudflare`. Set `MONDEK_CLOUDFLARE_ISSUER=https://example.cloudflareaccess.com` and `MONDEK_CLOUDFLARE_AUDIENCE` to the Access application's AUD tag. Mondek derives the signing-key URL from the issuer. Configure an Access Allow policy for trusted operators on the whole operator origin, including `/live/websocket`. The downstream gateway must preserve the external `Host`, pass through the single Access assertion and send the HTTPS forwarding protocol. Bind the controller to loopback or use a specifically isolated backend network. Keep the gateway-to-controller hop private or encrypted.
+Use a controller image built with this Cloudflare assertion integration. The published 0.0.11 image predates hosted access and ignores these settings. Set `MONDEK_DEPLOYMENT_MODE=true`, configure `MONDEK_PUBLIC_URL` as the external HTTPS origin, and select `MONDEK_ACCESS_MODE=cloudflare`. Set `MONDEK_CLOUDFLARE_ISSUER=https://example.cloudflareaccess.com` and `MONDEK_CLOUDFLARE_AUDIENCE` to the root browser application's AUD tag. Mondek derives the signing-key URL from the issuer. Configure an Access Allow policy for trusted operators on the root app, including `/live/websocket`. The downstream proxy must preserve the external `Host`, forward the single `Cf-Access-Jwt-Assertion` header and set the trusted HTTPS forwarding protocol.
 
-Use independent randomly generated URL-safe secrets for the configured ingress paths. Each trusted gateway removes any client-supplied `X-Mondek-Ingress` header and sets it to the secret for that gateway's surface only after authenticating the caller. Use `MONDEK_OPERATOR_INGRESS_TOKEN` for browser and operator API traffic. Configure `MONDEK_RUNNER_INGRESS_TOKEN`, `MONDEK_POLICY_INGRESS_TOKEN`, `MONDEK_GIT_INGRESS_TOKEN` and `MONDEK_MCP_INGRESS_TOKEN` only for separately admitted private clients. The origin rejects reuse of those credentials on another surface. Git still checks its repository credential. Keep hop secrets out of client configuration, forwarding logs and diagnostic captures. The compatibility mode is `MONDEK_ACCESS_MODE=trusted_installation`. Existing installations with no hosted access settings keep that mode.
+Keep the controller and the proxy's Tunnel-facing listener private to their configured upstreams, for example on loopback or an isolated backend network. Access assertions are bearer credentials while valid. This network boundary prevents a caller from replaying an assertion directly at the origin and bypassing edge policy. Configure Tunnel ingress with Access validation for the intended team and application AUDs. Keep assertions and hop credentials out of logs. [Tunnel origin Access validation](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#access)
+
+When upgrading from a Cloudflare configuration that used `MONDEK_OPERATOR_INGRESS_TOKEN`, remove that setting and remove operator and machine API hop injection from the proxy. The controller rejects the former setting in Cloudflare mode. Strip any client-supplied `X-Mondek-Ingress` on these routes. If a machine API config file was in use, replace its `token` entries with the signed identity fields below.
+
+The separately admitted runner, policy, Git and private read-only MCP routes use their existing `MONDEK_RUNNER_INGRESS_TOKEN`, `MONDEK_POLICY_INGRESS_TOKEN`, `MONDEK_GIT_INGRESS_TOKEN` and `MONDEK_MCP_INGRESS_TOKEN` settings. A trusted proxy can set a distinct hop secret for the exact route after authenticating the client. If the private route is behind its own Access policy, validate that application's dedicated audience on the Tunnel route before setting the hop credential. Remove `Cf-Access-Jwt-Assertion` when forwarding those separately authenticated requests to Mondek. The listener rejects requests combining an Access assertion with a Mondek hop header. Git still checks its repository credential.
 
 After a verified full-page visit, Mondek issues a host-only Secure, HttpOnly, SameSite=Lax session cookie with an opaque identifier. The server stores its digest and expires it after at most 30 minutes or when the original assertion expires. Subsequent protected HTTP requests and WebSocket upgrades need a valid Access assertion for the same subject and an active Mondek session. Unsafe operator JSON requests also require the page's CSRF token in `X-CSRF-Token`. LiveView uses Phoenix's own origin and CSRF checks and is bounded by the assertion expiry observed on upgrade. Verified audit actor IDs use the provider and a fingerprint of its issuer and subject. Operator permissions match the existing trusted-operator permission set.
 
-**Sign out of Mondek** revokes its session and disconnects its live views. The Access session can still authorize a new visit. To end that session too, use Cloudflare Access logout. Live Cloudflare forwarding on HTTP and WebSocket, policy denial, upstream logout and the live private MCP path remain rollout checks. Local acceptance uses synthetic tokens, a local signing-key service and actual HTTP and WebSocket connections. [Cloudflare Access JWT validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/) · [Cloudflare session management](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/session-management/)
+**Sign out of Mondek** revokes its session and disconnects its live views. The Access session can still authorize a new visit. To end that session too, use Cloudflare Access logout. Local acceptance uses synthetic user and service assertions, a local signing-key service and actual HTTP and WebSocket connections. Live Cloudflare forwarding for both applications, including the upgrade, policy denial, upstream logout and the live private MCP path remain rollout checks. [Cloudflare Access JWT validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/) · [Cloudflare session management](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/session-management/)
+
+### Cloudflare Service Auth for machine API reads
+
+Put the existing API paths under a more specific Access application with its own AUD and a Service Auth policy for the selected service token. Configure the exact collection and detail paths required by the client. The path policy takes precedence over the root browser policy. The client keeps its URL and authenticates to Access with its service token. The proxy forwards the Access assertion and can strip the original service credentials after Access has authenticated the request. [Cloudflare path precedence](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/) · [Cloudflare service tokens](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/)
+
+Use `MONDEK_MACHINE_API_CONFIG_FILE` to bind the machine application's AUD and service token Client ID to a named API grant. Mondek verifies the team signature and lifetime and matches the single audience and signed `common_name` against this entry. The browser AUD cannot be used in a machine grant. Keep the service token secret at the caller.
+
+```json
+[
+  {
+    "name": "incident-display",
+    "audience": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "client_id": "synthetic-incident-reader.access",
+    "operations": ["listHealthIncidents", "listMonitoringLossIncidents"]
+  }
+]
+```
+
+The configuration above permits only the two collection reads. On the same public hostname, the more specific machine app makes its configured URLs service-only. Even a human admitted by that app would receive its machine AUD, which cannot establish operator access. If both clients need the same paths, use a separately protected machine hostname and forward both hostnames to the same controller. For immediate origin-side revocation, remove the grant and restart Mondek. Mondek's local signature check has no live Access revocation lookup. [Cloudflare application token claims](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/)
 
 ## Pomerium browser sign-in and remote MCP
 

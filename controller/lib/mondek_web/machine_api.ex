@@ -6,17 +6,19 @@ defmodule MondekWeb.MachineAPI do
 
   @max_config_bytes 65_536
 
-  def load!(nil), do: %{}
+  def load!(path, mode \\ :gateway)
 
-  def load!(path) do
+  def load!(nil, _mode), do: %{}
+
+  def load!(path, mode) do
     with {:ok, %File.Stat{type: :regular}} <- File.stat(path),
          {:ok, {:ok, body}} <- File.open(path, [:read, :binary, :raw], &read_private/1),
          {:ok, clients} when is_list(clients) <- Jason.decode(body, objects: :ordered_objects) do
       allowed = read_operations()
-      grants = Enum.map(clients, &grant!(&1, allowed))
+      grants = Enum.map(clients, &grant!(&1, allowed, mode))
       names = Enum.map(grants, fn {{:machine_api, name, _}, _} -> name end)
       if Enum.uniq(names) != names, do: raise("Machine API client names must be distinct")
-      Map.new(grants)
+      credential_map!(grants, mode)
     else
       _ ->
         raise "MONDEK_MACHINE_API_CONFIG_FILE must be a private readable JSON file within 64 KiB containing an array"
@@ -54,22 +56,57 @@ defmodule MondekWeb.MachineAPI do
     end
   end
 
-  defp grant!(%Jason.OrderedObject{values: fields}, allowed) when length(fields) == 3 do
-    with %{"name" => name, "token" => token, "operations" => operations} <- Map.new(fields),
+  defp grant!(%Jason.OrderedObject{values: fields}, allowed, mode) do
+    with data = Map.new(fields),
+         true <- length(fields) == map_size(data),
+         %{"name" => name, "operations" => operations} <- data,
          true <- is_binary(name) and Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/, name),
-         true <- is_binary(token) and Regex.match?(~r/\A[A-Za-z0-9_-]{43,128}\z/, token),
+         {:ok, credential} <- credential(data, mode),
          true <- is_list(operations) and operations != [] and Enum.uniq(operations) == operations,
          true <- Enum.all?(operations, &Map.has_key?(allowed, &1)) do
       routes = MapSet.new(operations, &Map.fetch!(allowed, &1))
-      {{:machine_api, name, routes}, token}
+      {{:machine_api, name, routes}, credential}
     else
-      _ -> invalid_grant!()
+      _ -> invalid_grant!(mode)
     end
   end
 
-  defp grant!(_, _), do: invalid_grant!()
+  defp grant!(_, _, mode), do: invalid_grant!(mode)
 
-  defp invalid_grant! do
+  defp credential(%{"token" => token} = data, :gateway)
+       when map_size(data) == 3 and is_binary(token) do
+    if Regex.match?(~r/\A[A-Za-z0-9_-]{43,128}\z/, token), do: {:ok, token}
+  end
+
+  defp credential(
+         %{"audience" => audience, "client_id" => id} = data,
+         {:cloudflare, operator_aud}
+       )
+       when map_size(data) == 4 and is_binary(audience) and is_binary(id) do
+    if audience != operator_aud and Regex.match?(~r/\A[a-f0-9]{64}\z/, audience) and
+         Regex.match?(~r/\A[A-Za-z0-9_-]{1,128}\.access\z/, id) do
+      {:ok, {audience, id}}
+    end
+  end
+
+  defp credential(_, _), do: :error
+
+  defp credential_map!(grants, :gateway), do: Map.new(grants)
+
+  defp credential_map!(grants, {:cloudflare, _}) do
+    clients = Map.new(grants, fn {grant, identity} -> {identity, grant} end)
+
+    if map_size(clients) != length(grants),
+      do: raise("Cloudflare machine API audience and client ID pairs must be distinct")
+
+    clients
+  end
+
+  defp invalid_grant!(:gateway) do
     raise "Each machine API client requires a name, a URL-safe ingress token, and distinct GET operation IDs"
+  end
+
+  defp invalid_grant!({:cloudflare, _}) do
+    raise "Each Cloudflare machine API client requires a name, a non-operator Access audience, a service token client ID, and distinct GET operation IDs"
   end
 end
