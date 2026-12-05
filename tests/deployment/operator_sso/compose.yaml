@@ -65,5 +65,21 @@ services:
     ports: ['127.0.0.1:18443:18443']
     depends_on: [dex]
 
+  keycloak:
+    profiles: [envoy]
+    image: quay.io/keycloak/keycloak:26.8.1@sha256:3f3c5f8e03c614774b4bd9173b88391fefa4153bfc010d8012d59ad825377332
+    command:
+      - start-dev
+      - --import-realm
+      - --hostname=https://oauth.sso.test:18445
+      - --https-port=18445
+      - --https-certificate-file=/tls/tls.pem
+      - --https-certificate-key-file=/tls/tls.key
+    volumes:
+      - ${MONDEK_SSO_WORK:?}/keycloak-realm.json:/opt/keycloak/data/import/mondek-realm.json:ro
+      - ${MONDEK_SSO_WORK:?}/tls.pem:/tls/tls.pem:ro
+      - ${MONDEK_SSO_WORK:?}/tls.key:/tls/tls.key:ro
+    ports: ['127.0.0.1:18445:18445']
+
 volumes:
   postgres_data:

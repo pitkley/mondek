@@ -1,0 +1,374 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: envoy
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: mondek
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: NodePort
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              ports:
+              - port: 18443
+                nodePort: 30443
+  telemetry:
+    accessLog:
+      disable: true
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: mondek
+spec:
+  gatewayClassName: envoy
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: mondek
+  listeners:
+  - name: https
+    hostname: mondek.sso.test
+    port: 18443
+    protocol: HTTPS
+    tls:
+      certificateRefs:
+      - name: mondek-tls
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: deny-unconfigured-routes
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    name: mondek
+  authorization:
+    defaultAction: Deny
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: mondek
+spec:
+  endpoints:
+  - ip:
+      address: '@HOST_IP@'
+      port: 18500
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: dex
+spec:
+  endpoints:
+  - ip:
+      address: '@HOST_IP@'
+      port: 18444
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: dex
+spec:
+  targetRefs:
+  - group: gateway.envoyproxy.io
+    kind: Backend
+    name: dex
+  validation:
+    hostname: idp.sso.test
+    caCertificateRefs:
+    - group: ''
+      kind: ConfigMap
+      name: dex-ca
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: operator-hop
+spec:
+  credentialInjection:
+    header: X-Mondek-Ingress
+    overwrite: true
+    credential:
+      valueRef:
+        name: mondek-operator-hop
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: operator
+spec:
+  parentRefs:
+  - name: mondek
+  rules:
+  - filters:
+    - type: ExtensionRef
+      extensionRef:
+        group: gateway.envoyproxy.io
+        kind: HTTPRouteFilter
+        name: operator-hop
+    backendRefs:
+    - group: gateway.envoyproxy.io
+      kind: Backend
+      name: mondek
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: operator
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: operator
+  oidc:
+    provider:
+      issuer: https://idp.sso.test:18444
+      authorizationEndpoint: https://idp.sso.test:18444/auth
+      tokenEndpoint: https://idp.sso.test:18444/token
+      backendRefs:
+      - group: gateway.envoyproxy.io
+        kind: Backend
+        name: dex
+    clientID: local-oidc-gateway
+    clientSecret:
+      name: mondek-oidc
+    redirectURL: https://mondek.sso.test:18443/oauth2/callback
+    logoutPath: /oauth2/sign_out
+    scopes: [email]
+    forwardIDToken:
+      header: X-Mondek-OIDC-ID-Token
+  jwt:
+    providers:
+    - name: dex
+      issuer: https://idp.sso.test:18444
+      audiences: [local-oidc-gateway]
+      extractFrom:
+        headers:
+        - name: X-Mondek-OIDC-ID-Token
+      remoteJWKS:
+        uri: https://idp.sso.test:18444/keys
+        backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: dex
+  authorization:
+    defaultAction: Deny
+    rules:
+    - action: Allow
+      principal:
+        jwt:
+          provider: dex
+          claims:
+          - name: sub
+            values: [CiQ4ZjRmZDM0ZS1kYzc0LTRhZWItOTg2OS0zY2YyMDNjMmU5ZmQSBWxvY2Fs]
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: reject-operator-bearer
+spec:
+  directResponse:
+    statusCode: 403
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: reject-operator-bearer
+spec:
+  parentRefs:
+  - name: mondek
+  rules:
+  - matches:
+    - headers:
+      - name: Authorization
+        type: RegularExpression
+        value: '.+'
+    filters:
+    - type: ExtensionRef
+      extensionRef:
+        group: gateway.envoyproxy.io
+        kind: HTTPRouteFilter
+        name: reject-operator-bearer
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: keycloak
+spec:
+  endpoints:
+  - ip:
+      address: '@HOST_IP@'
+      port: 18445
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: keycloak
+spec:
+  targetRefs:
+  - group: gateway.envoyproxy.io
+    kind: Backend
+    name: keycloak
+  validation:
+    hostname: oauth.sso.test
+    caCertificateRefs:
+    - group: ''
+      kind: ConfigMap
+      name: dex-ca
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: mcp-metadata
+spec:
+  directResponse:
+    contentType: application/json
+    body:
+      inline: >-
+        {"resource":"https://mondek.sso.test:18443/mcp",
+        "authorization_servers":["https://oauth.sso.test:18445/realms/mondek"],
+        "scopes_supported":["openid"]}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: mcp-metadata
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: mcp-metadata
+  authorization:
+    defaultAction: Allow
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: mcp-metadata
+spec:
+  parentRefs:
+  - name: mondek
+  rules:
+  - matches:
+    - path:
+        type: Exact
+        value: /.well-known/oauth-protected-resource/mcp
+      method: GET
+    filters:
+    - type: ExtensionRef
+      extensionRef:
+        group: gateway.envoyproxy.io
+        kind: HTTPRouteFilter
+        name: mcp-metadata
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: mcp-hop
+spec:
+  credentialInjection:
+    header: X-Mondek-Ingress
+    overwrite: true
+    credential:
+      valueRef:
+        name: mondek-mcp-hop
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: mcp
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: mcp
+  jwt:
+    providers:
+    - name: keycloak
+      issuer: https://oauth.sso.test:18445/realms/mondek
+      audiences: [https://mondek.sso.test:18443/mcp]
+      extractFrom:
+        headers:
+        - name: Authorization
+          valuePrefix: 'Bearer '
+      remoteJWKS:
+        uri: https://oauth.sso.test:18445/realms/mondek/protocol/openid-connect/certs
+        backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: keycloak
+  authorization:
+    defaultAction: Deny
+    rules:
+    - action: Allow
+      principal:
+        jwt:
+          provider: keycloak
+          claims:
+          - name: typ
+            values: [Bearer]
+          - name: sub
+            values: [f18e094b-a048-4857-b55b-7ec87ccbfd5d]
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: mcp-challenge
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: mcp
+  responseOverride:
+  - source: Local
+    match:
+      statusCodes:
+      - type: Value
+        value: 401
+    response:
+      header:
+        set:
+        - name: WWW-Authenticate
+          value: 'Bearer resource_metadata="https://mondek.sso.test:18443/.well-known/oauth-protected-resource/mcp"'
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: mcp
+spec:
+  parentRefs:
+  - name: mondek
+  rules:
+  - matches:
+    - path:
+        type: Exact
+        value: /mcp
+    filters:
+    - type: ExtensionRef
+      extensionRef:
+        group: gateway.envoyproxy.io
+        kind: HTTPRouteFilter
+        name: mcp-hop
+    - type: RequestHeaderModifier
+      requestHeaderModifier:
+        remove: [Authorization, Cookie, X-Mondek-OIDC-ID-Token]
+    backendRefs:
+    - group: gateway.envoyproxy.io
+      kind: Backend
+      name: mondek

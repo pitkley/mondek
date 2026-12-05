@@ -1,0 +1,48 @@
+{
+  "realm": "mondek",
+  "enabled": true,
+  "users": [
+    {
+      "id": "f18e094b-a048-4857-b55b-7ec87ccbfd5d",
+      "username": "allowed@example.test",
+      "email": "allowed@example.test",
+      "firstName": "Synthetic",
+      "lastName": "Allowed",
+      "enabled": true,
+      "credentials": [{"type": "password", "value": "@PASSWORD@"}]
+    },
+    {
+      "id": "7d37e45d-0afb-4c72-9241-2db895402ee3",
+      "username": "denied@example.test",
+      "email": "denied@example.test",
+      "firstName": "Synthetic",
+      "lastName": "Denied",
+      "enabled": true,
+      "credentials": [{"type": "password", "value": "@PASSWORD@"}]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "local-mcp-client",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://127.0.0.1:18888/callback"],
+      "attributes": {"pkce.code.challenge.method": "S256"},
+      "protocolMappers": [
+        {
+          "name": "Mondek MCP access token audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "https://mondek.sso.test:18443/mcp",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
+    }
+  ]
+}
