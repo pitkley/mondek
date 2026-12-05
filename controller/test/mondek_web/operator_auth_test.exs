@@ -150,7 +150,14 @@ defmodule MondekWeb.OperatorAuthTest do
              )
 
     browser = sign_in(gateway)
-    assert {200, _, _} = http(gateway, "GET", "/api/v1/snapshot", alice() ++ cookies(browser))
+
+    assert {200, _, _} =
+             http(
+               gateway,
+               "GET",
+               "/api/v1/snapshot",
+               synthetic("alice-scalar") ++ cookies(browser)
+             )
 
     assert {403, _, _} =
              http(gateway, "GET", "/api/v1/snapshot", synthetic("bob") ++ cookies(browser))
@@ -487,6 +494,9 @@ defmodule MondekWeb.OperatorAuthTest do
       {"service-wrong-issuer", 403, :jwt_issuer_invalid},
       {"service-wrong-type", 403, :cloudflare_type_invalid},
       {"service-missing-aud", 403, :cloudflare_aud_invalid},
+      {"service-empty-aud", 403, :cloudflare_aud_invalid},
+      {"service-empty-aud-string", 403, :cloudflare_aud_invalid},
+      {"service-number-aud", 403, :cloudflare_aud_invalid},
       {"service-multi-aud", 403, :cloudflare_aud_invalid},
       {"service-missing-common-name", 403, :cloudflare_common_name_invalid},
       {"service-invalid-common-name", 403, :cloudflare_common_name_invalid},
@@ -618,17 +628,31 @@ defmodule MondekWeb.OperatorAuthTest do
       {result, jwt}
     end
 
-    assert {{200, _, _}, _jwt} = send_request.(service, true, path)
+    scalar = Map.put(service, "aud", @service_audience)
+
+    for claims <- [service, scalar],
+        do: assert({{200, _, _}, _jwt} = send_request.(claims, true, path))
+
     refute_receive {:cloudflare_denial, _}
+    assert {{403, _, ""}, _jwt} = send_request.(scalar, false, path)
+
+    assert_receive {:cloudflare_denial,
+                    %{reason: :jwt_signature_invalid, signature_verified: false}}
+
     authorization_cache = :sys.get_state(Mondek.GatewayKeys)
 
     first_four = for letter <- ~w(c d e f), do: String.duplicate(letter, 64)
     audiences = first_four ++ [@audience, @service_audience]
+    different_audience = hd(first_four)
 
     for {claims, request_path, reason, shape, count, values, operator?, machine?, granted?,
          route_check} <- [
-          {Map.put(service, "aud", @service_audience), path, :cloudflare_aud_invalid, :string,
-           nil, [@service_audience], false, true, true, :passed},
+          {Map.put(scalar, "aud", different_audience), path, :service_audience_unconfigured,
+           :string, nil, [different_audience], false, false, false, :skipped},
+          {Map.put(scalar, "common_name", @result_client), path, :service_identity_mismatch,
+           :string, nil, [@service_audience], false, true, false, :skipped},
+          {scalar, "/api/v1/results", :route_grant_missing, :string, nil, [@service_audience],
+           false, true, true, :failed},
           {service, "/api/v1/results", :route_grant_missing, :array, 1, [@service_audience],
            false, true, true, :failed},
           {Map.put(service, "aud", audiences), path, :cloudflare_aud_invalid, :array, 6,
@@ -639,7 +663,8 @@ defmodule MondekWeb.OperatorAuthTest do
       assert {{403, _, ""}, jwt} = send_request.(claims, true, request_path)
       assert_receive {:cloudflare_denial, event}
 
-      if shape == :string, do: assert(:sys.get_state(Mondek.GatewayKeys) == authorization_cache)
+      if reason == :cloudflare_aud_invalid,
+        do: assert(:sys.get_state(Mondek.GatewayKeys) == authorization_cache)
 
       assert event == %{
                event: :cloudflare_machine_auth_denied,
@@ -1286,6 +1311,7 @@ defmodule MondekWeb.OperatorAuthTest do
 
     claims =
       case identity do
+        "alice-scalar" -> Map.put(base, "aud", @audience)
         "short" -> Map.put(base, "exp", now + 2)
         "expired" -> Map.merge(base, %{"iat" => now - 60, "exp" => now})
         "future" -> Map.put(base, "nbf", now + 60)
@@ -1297,6 +1323,9 @@ defmodule MondekWeb.OperatorAuthTest do
         "service-wrong-issuer" -> Map.put(service, "iss", "https://unrelated.example.test")
         "service-wrong-type" -> Map.put(service, "type", "synthetic-non-app")
         "service-missing-aud" -> Map.delete(service, "aud")
+        "service-empty-aud" -> Map.put(service, "aud", [])
+        "service-empty-aud-string" -> Map.put(service, "aud", "")
+        "service-number-aud" -> Map.put(service, "aud", [42])
         "service-missing-common-name" -> Map.delete(service, "common_name")
         "service-invalid-common-name" -> Map.put(service, "common_name", true)
         "service-unconfigured-audience" -> Map.put(service, "aud", [String.duplicate("c", 64)])
