@@ -5,7 +5,7 @@ config :mondek, ecto_repos: [Mondek.Repo]
 
 config :mondek, MondekWeb.Endpoint,
   url: [host: "localhost"],
-  adapter: Bandit.PhoenixAdapter,
+  adapter: MondekWeb.Listener,
   render_errors: [
     formats: [html: MondekWeb.ErrorHTML, json: MondekWeb.ErrorJSON],
     layout: false

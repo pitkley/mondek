@@ -31,6 +31,7 @@ Configure machine access for the four runner endpoints: `/api/v1/runner/inventor
 
 `mondek-policy` uses the same private file format, but operator access to `/api/v1/configuration/*` needs an explicit gateway policy and appropriate credentials. Runner endpoint access alone does not grant configuration access. See [runner deployment](RUNNER-DEPLOYMENT.md) for installed-consumer and state handling.
 
+Hosted access modes disable HTTP method override. Gateways and clients send the actual HTTP method when calling an API route.
 ## Configuration Git trust boundary
 
 Configuration Git operates on one complete repository per installation. A Git client with read access can inspect its complete current tree and retained Git history. A Git client with write access can propose an update to the whole main tree. The controller validates the resulting tree and treats omission as removal. Configure access only for people or services trusted with that scope. A gateway policy for one source or environment cannot turn the repository into a scoped view. Filtered history and partial-tree pushes require their own protocol and repository design.

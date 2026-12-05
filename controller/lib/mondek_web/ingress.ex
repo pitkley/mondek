@@ -1,0 +1,155 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule MondekWeb.Ingress do
+  @moduledoc false
+  @behaviour Plug
+  import Plug.Conn
+
+  @header "x-mondek-ingress"
+  @runner ~w(control inventory observations state)
+  @policy_reads ~w(export values)
+  @policy_writes ~w(plan apply)
+  @git_writes ~w(git-upload-pack git-receive-pack)
+  @static Plug.Static.init(
+            at: "/",
+            from: :mondek,
+            gzip: false,
+            only: ~w(assets images favicon.ico)
+          )
+
+  @impl true
+  def init({plug, options}), do: {plug, plug.init(options)}
+  def init(plug), do: init({plug, []})
+
+  @impl true
+  def call(conn, {plug, options}) do
+    conn =
+      case Application.fetch_env!(:mondek, :access) do
+        :trusted_installation -> conn
+        %{mode: :cloudflare} = config -> authorize(conn, config)
+      end
+
+    if conn.halted, do: conn, else: plug.call(conn, options)
+  end
+
+  defp authorize(conn, config) do
+    # Phoenix routes on decoded segments and Bandit removes empty segments. Match
+    # that classification, then demand the literal path for machine endpoints.
+    segments = Enum.map(conn.path_info, &URI.decode/1)
+    path = "/" <> Enum.join(segments, "/")
+    method = conn.method
+
+    case surface(segments, method) do
+      :public when conn.request_path == path -> public(conn)
+      :public -> deny(conn, 403)
+      :operator -> operator(conn, config)
+      :denied -> deny(conn, 403)
+      surface when conn.request_path == path -> authenticate(conn, config, surface)
+      _ -> deny(conn, 403)
+    end
+  end
+
+  defp surface(["health"], method) when method in ["GET", "HEAD"], do: :public
+  defp surface(["favicon.ico"], method) when method in ["GET", "HEAD"], do: :public
+
+  defp surface([directory | rest], method)
+       when directory in ["assets", "images"] and method in ["GET", "HEAD"] do
+    if rest != [] and Enum.all?(rest, &Regex.match?(~r/\A[\w.-]+\z/, &1)) and
+         Enum.all?(rest, &(&1 not in [".", ".."])) do
+      :public
+    else
+      :denied
+    end
+  end
+
+  defp surface(["mcp"], _), do: :mcp
+  defp surface(["mcp" | _], _), do: :denied
+  defp surface(["api", "v1", "runner", operation], "POST") when operation in @runner, do: :runner
+
+  defp surface(["api", "v1", "runner", operation], method)
+       when operation in @runner and method in ["GET", "HEAD"],
+       do: :runner_probe
+
+  defp surface(["api", "v1", "runner" | _], _), do: :denied
+
+  defp surface(["api", "v1", "configuration", "policy", operation], method)
+       when (operation in @policy_reads and method in ["GET", "HEAD"]) or
+              (operation in @policy_writes and method == "POST"),
+       do: :policy_or_operator
+
+  defp surface(["api", "v1", "configuration", "rules", id], "GET") do
+    if Regex.match?(~r/\A[\w.-]+\z/, id) and id not in [".", ".."],
+      do: :policy_or_operator,
+      else: :operator
+  end
+
+  defp surface(["configuration.git", "info", "refs"], "GET"), do: :git
+  defp surface(["configuration.git", operation], "POST") when operation in @git_writes, do: :git
+  defp surface(["configuration.git" | _], _), do: :denied
+  defp surface(["__plug__" | _], _), do: :denied
+  defp surface(_, _), do: :operator
+
+  defp public(%{request_path: "/health"} = conn) do
+    body = if conn.method == "HEAD", do: "", else: ~s({"status":"ok"})
+    conn |> put_resp_content_type("application/json") |> send_resp(200, body) |> halt()
+  end
+
+  defp public(conn) do
+    case Plug.Static.call(conn, @static) do
+      %{halted: true} = conn -> conn
+      conn -> deny(conn, 404)
+    end
+  end
+
+  defp authenticate(conn, config, :runner_probe) do
+    case ingress(conn, config) do
+      :runner -> conn |> put_resp_header("allow", "POST") |> deny(405)
+      nil -> deny(conn, 401)
+      _ -> deny(conn, 403)
+    end
+  end
+
+  defp authenticate(conn, config, :policy_or_operator) do
+    case ingress(conn, config) do
+      :policy -> admit(conn, :policy)
+      ingress -> operator(conn, config, ingress)
+    end
+  end
+
+  defp authenticate(conn, config, surface) do
+    case ingress(conn, config) do
+      ^surface -> admit(conn, surface)
+      nil -> deny(conn, 401)
+      _ -> deny(conn, 403)
+    end
+  end
+
+  defp operator(conn, config), do: operator(conn, config, ingress(conn, config))
+  defp operator(conn, _config, ingress) when ingress in [nil, :operator], do: deny(conn, 401)
+  defp operator(conn, _config, _ingress), do: deny(conn, 403)
+
+  defp ingress(conn, %{tokens: tokens}) do
+    with [value] <- get_req_header(conn, @header) do
+      Enum.find_value(tokens, fn {surface, token} ->
+        if Plug.Crypto.secure_compare(value, token), do: surface
+      end)
+    else
+      _ -> nil
+    end
+  end
+
+  defp admit(conn, surface) do
+    conn |> delete_req_header(@header) |> put_private(:mondek_ingress, surface)
+  end
+
+  defp deny(conn, status) do
+    conn |> put_resp_header("cache-control", "no-store") |> send_resp(status, "") |> halt()
+  end
+
+  def method_override(conn, _) do
+    case Application.fetch_env!(:mondek, :access) do
+      :trusted_installation -> Plug.MethodOverride.call(conn, [])
+      _ -> conn
+    end
+  end
+end

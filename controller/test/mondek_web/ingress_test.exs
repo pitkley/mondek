@@ -1,0 +1,121 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule MondekWeb.IngressTest do
+  use ExUnit.Case, async: false
+
+  @origin "http://localhost"
+  @tokens Map.new([:operator, :runner, :policy, :git, :mcp], fn surface ->
+            {surface,
+             Base.url_encode64(:crypto.hash(:sha256, Atom.to_string(surface)), padding: false)}
+          end)
+
+  setup do
+    previous = Application.fetch_env!(:mondek, :access)
+    Application.put_env(:mondek, :access, %{mode: :cloudflare, tokens: @tokens})
+    on_exit(fn -> Application.put_env(:mondek, :access, previous) end)
+
+    [spec] =
+      MondekWeb.Endpoint.config(:adapter).child_specs(MondekWeb.Endpoint,
+        otp_app: :mondek,
+        http: [ip: {127, 0, 0, 1}, port: 0, startup_log: false]
+      )
+
+    listener = start_supervised!(spec)
+    {:ok, {_, port}} = ThousandIsland.listener_info(listener)
+    %{port: port}
+  end
+
+  test "the real listener gates HTTP evidence and the WebSocket handshake", %{port: port} do
+    assert request(port, "GET", "/health") =~ "HTTP/1.1 200"
+    assert request(port, "GET", "/assets/missing.css") =~ "HTTP/1.1 404"
+    assert request(port, "GET", "/images/mondek-favicon.png") =~ "HTTP/1.1 200"
+    assert request(port, "GET", "/") =~ "HTTP/1.1 401"
+    assert request(port, "GET", "/api/v1/snapshot", hop(:runner)) =~ "HTTP/1.1 403"
+
+    assert request(port, "GET", "/api/v1/snapshot", ["X-Forwarded-User: synthetic"]) =~
+             "HTTP/1.1 401"
+
+    assert request(port, "GET", "/live/websocket", websocket()) =~ "HTTP/1.1 401"
+    assert request(port, "GET", "/live/websocket", hop(:mcp) ++ websocket()) =~ "HTTP/1.1 403"
+
+    Application.put_env(:mondek, :access, :trusted_installation)
+    assert request(port, "GET", "/live/websocket", websocket()) =~ "HTTP/1.1 101"
+  end
+
+  test "machine traffic is scoped by path, method and credential", %{port: port} do
+    path = "/api/v1/runner/control"
+    invalid_json = ["Content-Type: application/json", "Content-Length: 1"]
+    assert request(port, "POST", path, hop(:runner) ++ invalid_json, "{") =~ "HTTP/1.1 400"
+    assert request(port, "GET", path, hop(:runner)) =~ "HTTP/1.1 405"
+    assert request(port, "POST", path, hop(:policy) ++ invalid_json, "{") =~ "HTTP/1.1 403"
+    assert request(port, "POST", path, hop(:runner) ++ hop(:runner)) =~ "HTTP/1.1 401"
+    assert request(port, "POST", "/api/v1/%72unner/control", hop(:runner)) =~ "HTTP/1.1 403"
+    assert request(port, "POST", "/api/v1/runner//control", hop(:runner)) =~ "HTTP/1.1 403"
+
+    assert request(
+             port,
+             "POST",
+             "/api/v1/configuration/policy/plan",
+             hop(:policy) ++ invalid_json,
+             "{"
+           ) =~ "HTTP/1.1 400"
+
+    assert request(port, "POST", "/api/v1/configuration/policy/plan", hop(:runner)) =~
+             "HTTP/1.1 403"
+  end
+
+  test "MCP is gated before its protocol plug", %{port: port} do
+    assert request(port, "POST", "/mcp") =~ "HTTP/1.1 401"
+    assert request(port, "POST", "/mcp", hop(:operator)) =~ "HTTP/1.1 403"
+    assert request(port, "POST", "/mcp", hop(:mcp)) =~ "HTTP/1.1 415"
+    assert request(port, "POST", "/mcp", hop(:mcp) ++ ["Origin: #{@origin}"]) =~ "HTTP/1.1 403"
+    assert request(port, "GET", "/api/docs", hop(:mcp)) =~ "HTTP/1.1 403"
+  end
+
+  test "incomplete and ambiguous hosted configuration fails closed" do
+    config = %{"MONDEK_OPERATOR_INGRESS_TOKEN" => @tokens.operator}
+    assert Mondek.AccessConfig.load!(%{}, false) == :trusted_installation
+
+    assert_raise RuntimeError, ~r/Ingress tokens require/, fn ->
+      Mondek.AccessConfig.load!(config, true)
+    end
+
+    assert_raise RuntimeError, ~r/must be trusted_installation/, fn ->
+      Mondek.AccessConfig.load!(Map.put(config, "MONDEK_ACCESS_MODE", "clouflare"), true)
+    end
+
+    assert_raise RuntimeError, ~r/OPERATOR_INGRESS_TOKEN is required/, fn ->
+      Mondek.AccessConfig.load!(%{"MONDEK_ACCESS_MODE" => "cloudflare"}, true)
+    end
+
+    config = Map.put(config, "MONDEK_ACCESS_MODE", "cloudflare")
+
+    assert_raise RuntimeError, ~r/Ingress tokens must be distinct/, fn ->
+      Mondek.AccessConfig.load!(
+        Map.put(config, "MONDEK_MCP_INGRESS_TOKEN", @tokens.operator),
+        true
+      )
+    end
+  end
+
+  defp hop(surface), do: ["X-Mondek-Ingress: #{@tokens[surface]}"]
+
+  defp websocket do
+    [
+      "Origin: #{@origin}",
+      "Connection: Upgrade",
+      "Upgrade: websocket",
+      "Sec-WebSocket-Version: 13",
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    ]
+  end
+
+  defp request(port, method, path, headers \\ [], body \\ "") do
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 2_000)
+    headers = ["#{method} #{path} HTTP/1.1", "Host: localhost", "Connection: close" | headers]
+    :ok = :gen_tcp.send(socket, [Enum.join(headers, "\r\n"), "\r\n\r\n", body])
+    {:ok, response} = :gen_tcp.recv(socket, 0, 2_000)
+    :ok = :gen_tcp.close(socket)
+    response
+  end
+end
