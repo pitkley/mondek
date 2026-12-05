@@ -4,11 +4,11 @@ Mondek exposes seven investigation tools through MCP at `/mcp`. An agent can fin
 
 ## Deployment boundary
 
-There is no MCP authentication or authorization layer. The endpoint shares Mondek's existing trusted, isolated deployment boundary. Anyone who can reach it can read the exposed monitoring evidence. Keep it within that boundary; connecting an internet-hosted client requires an independently suitable deployment/network arrangement. Authentication is outside this implementation's scope. No tool can acknowledge incidents, change configuration, control runners, run commands or send notifications.
+The MCP endpoint exposes monitoring evidence. In trusted-installation mode, any caller admitted by the private network or existing gateway can read it. In hosted access mode, use a separately authenticated MCP ingress to limit admission before the tool dispatcher. No tool can acknowledge incidents, change configuration, control runners, run commands or send notifications.
 
 ## Connect a client
 
-For a client with access to your installation, configure a Streamable HTTP MCP server with URL `http://localhost:4001/mcp` (replace the origin with your installation). The server returns JSON responses and does not require credentials, sessions or an SSE connection. GET and DELETE return 405. Browser-origin requests are rejected and no CORS access is granted; MCP connections originate from the client host or its backend.
+For a client with access to your installation, configure a Streamable HTTP MCP server with URL `http://localhost:4001/mcp` (replace the origin with your installation). The server returns JSON responses without an SSE connection. Trusted-installation mode relies on the private network or existing gateway for client access. Hosted access modes require a separately admitted MCP connection. GET and DELETE return 405. Browser-origin requests are rejected and no CORS access is granted; MCP connections originate from the client host or its backend.
 
 For local stdio clients, install the Mondek SDK from the same qualified release as the controller, then configure this command:
 
@@ -40,6 +40,8 @@ Alternatively, use `url = "http://localhost:4001/mcp"` instead of `command` and 
 ```
 
 These are local connection recipes, not a published ChatGPT plugin or Claude directory integration. Hosted clients cannot use your laptop's loopback address. ChatGPT web uses plugin packaging for remote MCP; Claude custom remote connectors connect from Anthropic's infrastructure even when configured in its desktop app. Consult the current [OpenAI MCP guide](https://learn.chatgpt.com/docs/extend/mcp) and [Claude remote connector guide](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) for client-specific availability and network requirements. Automated HTTP/stdio verification does not establish that every client version or hosted account supports the connection.
+
+In Cloudflare SSO mode, keep the read-only MCP route on a private transport. Have the private MCP gateway authenticate its clients, set the dedicated `X-Mondek-Ingress` hop secret from `MONDEK_MCP_INGRESS_TOKEN`, and forward the literal `/mcp` path over a private or encrypted link. The operator gateway must never issue that secret. Existing private processes can keep their Streamable HTTP clients and tools through the restricted gateway. See [controller request authentication](CONTROLLER-AUTH.md#cloudflare-access-browser-sign-in).
 
 ## Investigation contract
 

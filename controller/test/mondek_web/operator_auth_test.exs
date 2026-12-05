@@ -290,6 +290,43 @@ defmodule MondekWeb.OperatorAuthTest do
     assert_closed(long, 6_000)
   end
 
+  test "the private gateway preserves read-only MCP without operator access", %{gateway: gateway} do
+    headers =
+      synthetic("mcp-client") ++
+        [
+          "Content-Type: application/json",
+          "Accept: application/json, text/event-stream"
+        ]
+
+    init = %{
+      protocolVersion: "2025-11-25",
+      capabilities: %{},
+      clientInfo: %{name: "synthetic-test", version: "1"}
+    }
+
+    assert %{"serverInfo" => %{"name" => "mondek"}} = mcp(gateway, headers, "initialize", init)
+    headers = headers ++ ["MCP-Protocol-Version: 2025-11-25"]
+    assert %{"tools" => tools} = mcp(gateway, headers, "tools/list", %{})
+    assert Enum.any?(tools, &(&1["name"] == "list_cases"))
+
+    assert %{"isError" => false, "structuredContent" => %{}} =
+             mcp(gateway, headers, "tools/call", %{name: "list_cases", arguments: %{}})
+
+    assert {405, _, _} = http(gateway, "GET", "/mcp", headers)
+    assert {403, _, _} = http(gateway, "POST", "/mcp", headers ++ ["Origin: #{@origin}"])
+    assert {403, _, _} = http(gateway, "GET", "/guide", headers ++ html())
+    assert {403, _, _} = http(gateway, "GET", "/api/v1/snapshot", headers)
+    assert {403, _, _} = http(gateway, "POST", "/api/v1/runner/control", headers)
+    assert {403, _, _} = http(gateway, "POST", "/%6dcp", headers)
+  end
+
+  defp mcp(gateway, headers, method, params) do
+    request = Jason.encode!(%{jsonrpc: "2.0", id: 1, method: method, params: params})
+    assert {200, _, response} = http(gateway, "POST", "/mcp", headers, request)
+    assert %{"result" => result} = Jason.decode!(response)
+    result
+  end
+
   test "signing keys reject non-200, partial, oversized and redirected responses", %{keys: keys} do
     for path <- ~w(oversized partial non-success redirect) do
       refute match?(
@@ -534,12 +571,19 @@ defmodule MondekWeb.OperatorAuthTest do
       end)
 
     {:ok, socket} = dial(upstream)
-    hop = if identity == "policy-agent", do: @policy_hop, else: @hop
+
+    hop =
+      case identity do
+        "policy-agent" -> @policy_hop
+        "mcp-client" -> @mcp_hop
+        _ -> @hop
+      end
+
     hops = ["X-Mondek-Ingress: #{hop}"]
 
     assertions =
       case identity do
-        name when name in [nil, "policy-agent"] -> []
+        name when name in [nil, "policy-agent", "mcp-client"] -> []
         "repeated" -> List.duplicate("Cf-Access-Jwt-Assertion: #{signed(key, "alice")}", 2)
         name -> ["Cf-Access-Jwt-Assertion: #{signed(key, name)}"]
       end
