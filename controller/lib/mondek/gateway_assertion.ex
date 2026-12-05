@@ -8,24 +8,37 @@ defmodule Mondek.GatewayAssertion do
   def header(%{name: "oidc"}), do: "x-mondek-oidc-id-token"
 
   def from_request(conn, provider) do
-    case Plug.Conn.get_req_header(conn, header(provider)) do
-      [] ->
-        {:error, 401}
-
-      [token] ->
-        case verify(token, provider) do
-          {:ok, _} = proof -> proof
-          :error -> {:error, 403}
-        end
-
-      _ ->
-        {:error, 403}
+    case from_request_with_reason(conn, provider) do
+      {:error, status, _reason} -> {:error, status}
+      proof -> proof
     end
   end
 
-  def verify(token, config, now \\ System.system_time(:second))
+  def from_request_with_reason(conn, provider) do
+    case Plug.Conn.get_req_header(conn, header(provider)) do
+      [] ->
+        {:error, 401, :assertion_missing}
 
-  def verify(token, config, now) when is_binary(token) and byte_size(token) <= 8192 do
+      [token] ->
+        case verify_with_reason(token, provider, System.system_time(:second)) do
+          {:ok, _} = proof -> proof
+          {:error, reason} -> {:error, 403, reason}
+        end
+
+      _ ->
+        {:error, 403, :jwt_validation_failed}
+    end
+  end
+
+  def verify(token, config, now \\ System.system_time(:second)) do
+    case verify_with_reason(token, config, now) do
+      {:error, _reason} -> :error
+      proof -> proof
+    end
+  end
+
+  defp verify_with_reason(token, config, now)
+       when is_binary(token) and byte_size(token) <= 8192 do
     %{name: name, issuer: issuer, jwks_url: url, algorithm: algorithm} = config
 
     with [header, payload, signature] <- :binary.split(token, ".", [:global]),
@@ -39,19 +52,26 @@ defmodule Mondek.GatewayAssertion do
            "iat" => issued,
            "exp" => expires
          } <- claims,
-         {:ok, identity} <- identity(config, fields, claims),
+         identity when identity != :error <- identity(config, fields, claims),
          true <- is_integer(issued) and is_integer(expires) and issued <= now and now < expires,
          true <- valid_not_before?(claims, now),
          {:ok, signature} <- Base.url_decode64(signature, padding: false),
          {:ok, key} <- Mondek.GatewayKeys.fetch(url, kid, key_profile(name)),
          true <- valid_signature?(algorithm, header <> "." <> payload, signature, key) do
-      {:ok, Map.merge(identity, %{provider: name, issuer: issuer, expires: expires})}
+      # Specific claim failures are reported only after verifying the signature.
+      case identity do
+        {:ok, proof} ->
+          {:ok, Map.merge(proof, %{provider: name, issuer: issuer, expires: expires})}
+
+        error ->
+          error
+      end
     else
-      _ -> :error
+      _ -> {:error, :jwt_validation_failed}
     end
   end
 
-  def verify(_, _, _), do: :error
+  defp verify_with_reason(_, _, _), do: {:error, :jwt_validation_failed}
 
   defp key_profile("oidc"), do: :oidc
   defp key_profile(_), do: :strict
@@ -72,25 +92,33 @@ defmodule Mondek.GatewayAssertion do
          %{name: "cloudflare", audience: audience},
          _,
          %{"type" => "app", "aud" => [audience], "sub" => subject} = claims
-       ) do
-    if valid_subject?(subject) and not Map.has_key?(claims, "common_name"),
-      do: {:ok, %{subject: subject}}
+       )
+       when not is_map_key(claims, "common_name") do
+    if valid_subject?(subject), do: {:ok, %{subject: subject}}, else: :error
   end
 
   defp identity(
-         %{name: "cloudflare"},
+         %{name: "cloudflare", audience: operator_audience},
          _,
-         %{"type" => "app", "aud" => [audience], "sub" => "", "common_name" => id}
+         %{"type" => "app", "aud" => [audience], "common_name" => id} = claims
        )
-       when is_binary(audience) and is_binary(id),
-       do: {:ok, %{service_identity: {audience, id}}}
+       when is_binary(audience) and is_binary(id) do
+    case Map.fetch(claims, "sub") do
+      :error -> {:error, :service_sub_missing}
+      {:ok, ""} when audience != operator_audience -> {:ok, %{service_identity: {audience, id}}}
+      {:ok, ""} -> {:error, :service_identity_mismatch}
+      {:ok, sub} when is_binary(sub) -> {:error, :service_sub_nonempty}
+      _ -> {:error, :service_sub_invalid}
+    end
+  end
 
   defp identity(%{name: "cloudflare"}, _, _), do: :error
 
   defp identity(config, fields, %{"sub" => subject} = claims) do
     if valid_subject?(subject) and valid_audience?(config, claims) and
          valid_identity?(config.name, fields),
-       do: {:ok, %{subject: subject}}
+       do: {:ok, %{subject: subject}},
+       else: :error
   end
 
   defp identity(_, _, _), do: :error

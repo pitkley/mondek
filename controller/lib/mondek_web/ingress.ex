@@ -5,9 +5,16 @@ defmodule MondekWeb.Ingress do
   @behaviour Plug
   import Plug.Conn
   alias Mondek.GatewayAssertion
+  require Logger
 
   @header "x-mondek-ingress"
   @cloudflare_assertion "cf-access-jwt-assertion"
+  @service_denials [
+    :service_sub_missing,
+    :service_sub_nonempty,
+    :service_sub_invalid,
+    :service_identity_mismatch
+  ]
   @runner ~w(control inventory observations state)
   @policy_reads ~w(export values)
   @policy_writes ~w(plan apply)
@@ -44,17 +51,25 @@ defmodule MondekWeb.Ingress do
     path = "/" <> Enum.join(segments, "/")
     surface = surface(segments, conn.method)
 
+    cloudflare_read? =
+      config.mode == :cloudflare and conn.method == "GET" and
+        match?(["api", "v1" | _], segments) and surface in [:operator, :policy_or_operator]
+
     ingress =
       if config.mode == :cloudflare and surface == :public, do: nil, else: ingress(conn, config)
 
+    if cloudflare_read? and is_nil(ingress), do: log_cloudflare_denial(conn, :assertion_missing)
+
     case ingress do
-      {:error, status} ->
+      {:error, status, reason} ->
+        if cloudflare_read? or reason in @service_denials, do: log_cloudflare_denial(conn, reason)
         deny(conn, status)
 
       {:machine_api, name, operations} ->
         if conn.request_path == path and MondekWeb.MachineAPI.allowed?(conn, segments, operations) do
           conn |> delete_req_header(@cloudflare_assertion) |> admit({:machine_api, name})
         else
+          if config.mode == :cloudflare, do: log_cloudflare_denial(conn, :route_grant_missing)
           deny(conn, 403)
         end
 
@@ -212,19 +227,27 @@ defmodule MondekWeb.Ingress do
       {[_], []} ->
         cloudflare_ingress(conn, config)
 
+      {_, []} ->
+        {:error, 403, :jwt_validation_failed}
+
       _ ->
-        {:error, 403}
+        {:error, 403, :conflicting_credentials}
     end
   end
 
   defp ingress(conn, config), do: hop_ingress(conn, config.tokens)
 
   defp cloudflare_ingress(conn, config) do
-    case GatewayAssertion.from_request(conn, config.provider) do
+    case GatewayAssertion.from_request_with_reason(conn, config.provider) do
       {:ok, %{service_identity: identity, expires: expires}} ->
         if expires > System.system_time(:second),
-          do: Map.get(config.cloudflare_clients, identity, {:error, 403}),
-          else: {:error, 403}
+          do:
+            Map.get(
+              config.cloudflare_clients,
+              identity,
+              {:error, 403, :service_identity_mismatch}
+            ),
+          else: {:error, 403, :jwt_validation_failed}
 
       {:ok, assertion} ->
         {:operator, assertion}
@@ -232,6 +255,18 @@ defmodule MondekWeb.Ingress do
       error ->
         error
     end
+  end
+
+  defp log_cloudflare_denial(conn, reason) do
+    cf_ray =
+      with [ray] when byte_size(ray) in [16, 20] <- get_req_header(conn, "cf-ray"),
+           true <- Regex.match?(~r/\A[0-9a-fA-F]{16}(?:-[A-Z]{3})?\z/, ray) do
+        ray
+      else
+        _ -> nil
+      end
+
+    Logger.warning(%{event: :cloudflare_machine_auth_denied, cf_ray: cf_ray, reason: reason})
   end
 
   defp hop_ingress(conn, tokens) do
