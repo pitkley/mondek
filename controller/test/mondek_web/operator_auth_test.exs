@@ -3,6 +3,7 @@
 defmodule MondekWeb.OperatorAuthTest do
   use Mondek.DataCase, async: false
   import Bitwise
+  import ExUnit.CaptureLog
   alias Mondek.{OperatorSessions, Repo}
 
   @origin "http://localhost"
@@ -454,6 +455,72 @@ defmodule MondekWeb.OperatorAuthTest do
     assert {403, _, _} = http(gateway, "GET", "/api/v1/snapshot", headers)
     assert {403, _, _} = http(gateway, "POST", "/api/v1/runner/control", headers)
     assert {403, _, _} = http(gateway, "POST", "/%6dcp", headers)
+  end
+
+  test "Cloudflare machine denials log a fixed reason and a safe Ray ID", %{
+    origin: origin,
+    key: key
+  } do
+    config = Application.fetch_env!(:mondek, :access)
+    grant = {:machine_api, "synthetic-client", MapSet.new()}
+    clients = %{{@service_audience, @incident_client} => grant}
+    Application.put_env(:mondek, :access, %{config | cloudflare_clients: clients})
+
+    path = "/api/v1/incidents/health"
+    ray = "0123456789abcdef-TST"
+
+    test_cases = [
+      {nil, 401, :assertion_missing},
+      {"malformed", 403, :jwt_validation_failed},
+      {"service-wrong-signature", 403, :jwt_validation_failed},
+      {"service-expired", 403, :jwt_validation_failed},
+      {"service-missing-sub-wrong-signature", 403, :jwt_validation_failed},
+      {"service-missing-sub", 403, :service_sub_missing},
+      {"service-with-user", 403, :service_sub_nonempty},
+      {"service-null-sub", 403, :service_sub_invalid},
+      {"service-wrong-client", 403, :service_identity_mismatch},
+      {"incident-reader", 403, :route_grant_missing}
+    ]
+
+    for {identity, status, reason} <- test_cases do
+      token =
+        if identity == "malformed", do: "synthetic-invalid-token", else: signed(key, identity)
+
+      headers = ["Cf-Ray: #{ray}"]
+      headers = if identity, do: ["Cf-Access-Jwt-Assertion: #{token}" | headers], else: headers
+
+      {{^status, response_headers, ""}, log} =
+        with_log(fn -> http(origin, "GET", path, headers) end)
+
+      assert response_headers =~ "cache-control: no-store"
+      assert log =~ "cloudflare_machine_auth_denied"
+      assert log =~ Atom.to_string(reason)
+      assert log =~ ray
+      refute log =~ token
+      refute log =~ @incident_client
+      refute log =~ @service_audience
+      refute log =~ "synthetic-alice"
+    end
+
+    token = signed(key, "incident-reader")
+    assertion = "Cf-Access-Jwt-Assertion: #{token}"
+    hop = "X-Mondek-Ingress: #{@mcp_hop}"
+
+    {{403, _, ""}, log} =
+      with_log(fn -> http(origin, "GET", path, [assertion, hop, "Cf-Ray: #{ray}"]) end)
+
+    assert log =~ "conflicting_credentials"
+    refute log =~ @mcp_hop
+    refute log =~ token
+
+    for ray_headers <- [["Cf-Ray: synthetic-secret"], ["Cf-Ray: #{ray}", "Cf-Ray: #{ray}"]] do
+      {{403, _, ""}, log} =
+        with_log(fn -> http(origin, "GET", path, [assertion | ray_headers]) end)
+
+      assert log =~ "route_grant_missing"
+      refute log =~ "synthetic-secret"
+      refute log =~ ray
+    end
   end
 
   defp mcp(gateway, headers, method, params) do
@@ -967,6 +1034,9 @@ defmodule MondekWeb.OperatorAuthTest do
         "service-wrong-client" -> Map.put(service, "common_name", "unlisted.access")
         "service-wrong-issuer" -> Map.put(service, "iss", "https://unrelated.example.test")
         "service-with-user" -> Map.put(service, "sub", subject)
+        "service-missing-sub" -> Map.delete(service, "sub")
+        "service-missing-sub-wrong-signature" -> Map.delete(service, "sub")
+        "service-null-sub" -> Map.put(service, "sub", nil)
         "service-expired" -> Map.merge(service, %{"iat" => now - 60, "exp" => now})
         "service-multi-aud" -> Map.put(service, "aud", [@service_audience, @audience])
         "service-wrong-signature" -> service
@@ -979,9 +1049,13 @@ defmodule MondekWeb.OperatorAuthTest do
     message = header <> "." <> encode(claims)
 
     signature =
-      if identity in ["wrong-signature", "service-wrong-signature"],
-        do: <<0>>,
-        else: :public_key.sign(message, :sha256, key)
+      if identity in [
+           "wrong-signature",
+           "service-wrong-signature",
+           "service-missing-sub-wrong-signature"
+         ],
+         do: <<0>>,
+         else: :public_key.sign(message, :sha256, key)
 
     message <> "." <> Base.url_encode64(signature, padding: false)
   end
