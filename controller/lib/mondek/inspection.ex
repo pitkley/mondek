@@ -218,6 +218,8 @@ defmodule Mondek.Inspection do
     %{
       "monitoring_loss" => monitoring_loss,
       "open_alert_count" => open_count + monitoring_loss["open_count"],
+      "unacknowledged_alert_count" =>
+        open_count - acknowledged_count + monitoring_loss["unacknowledged_count"],
       "open_incident_count" => open_count,
       "unacknowledged_incident_count" => open_count - acknowledged_count,
       "acknowledged_incident_count" => acknowledged_count

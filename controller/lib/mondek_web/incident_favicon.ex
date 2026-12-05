@@ -20,7 +20,9 @@ defmodule MondekWeb.IncidentFavicon do
 
   defp publish(socket) do
     Process.send_after(self(), :refresh_incident_favicon, @refresh_interval)
-    count = Mondek.Inspection.navigation_counts(Mondek.Monitoring.now())["open_alert_count"]
+
+    count =
+      Mondek.Inspection.navigation_counts(Mondek.Monitoring.now())["unacknowledged_alert_count"]
 
     if socket.assigns[:incident_favicon_count] == count do
       socket
