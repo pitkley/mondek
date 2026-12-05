@@ -1,0 +1,39 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+server:
+  bindAddress: '-'
+  secureBindAddress: '0.0.0.0:18443'
+  tls:
+    cert:
+      fromFile: /tls/tls.pem
+    key:
+      fromFile: /tls/tls.key
+providers:
+  - id: local-oidc
+    provider: oidc
+    clientID: local-oidc-gateway
+    clientSecret: '@OIDC_SECRET@'
+    caFiles: [/tls/ca.pem]
+    code_challenge_method: S256
+    scope: openid email profile
+    oidcConfig:
+      issuerURL: https://idp.sso.test:18444
+      insecureSkipNonce: false
+upstreamConfig:
+  upstreams:
+    - id: mondek
+      path: /
+      uri: http://host.docker.internal:18500
+      passHostHeader: true
+      proxyWebSockets: true
+injectRequestHeaders:
+  - name: X-Mondek-OIDC-ID-Token
+    preserveRequestValue: false
+    values:
+      - claimSource:
+          claim: id_token
+  - name: X-Mondek-Ingress
+    preserveRequestValue: false
+    values:
+      - secretSource:
+          fromFile: /tls/operator-hop

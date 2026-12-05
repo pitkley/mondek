@@ -11,8 +11,8 @@ defmodule Mondek.GatewayKeys do
 
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
-  def fetch(url, kid) do
-    GenServer.call(__MODULE__, {:fetch, url, kid}, @timeout + 500)
+  def fetch(url, kid, profile \\ :strict) do
+    GenServer.call(__MODULE__, {:fetch, {url, profile}, kid}, @timeout + 500)
   catch
     :exit, _ -> :error
   end
@@ -21,9 +21,9 @@ defmodule Mondek.GatewayKeys do
   def init(nil), do: {:ok, nil}
 
   @impl true
-  def handle_call({:fetch, url, kid}, _from, state) do
+  def handle_call({:fetch, source, kid}, _from, state) do
     now = System.monotonic_time(:millisecond)
-    state = refresh(state, url, kid, now)
+    state = refresh(state, source, kid, now)
 
     result =
       with %{expires_at: expires, keys: keys} when now < expires <- state do
@@ -35,28 +35,28 @@ defmodule Mondek.GatewayKeys do
     {:reply, result, state}
   end
 
-  defp refresh(%{url: url, retry_at: retry_at} = state, url, _, now) when retry_at > now,
+  defp refresh(%{source: source, retry_at: retry_at} = state, source, _, now) when retry_at > now,
     do: state
 
-  defp refresh(%{url: url, expires_at: expires, keys: keys} = state, url, kid, now)
+  defp refresh(%{source: source, expires_at: expires, keys: keys} = state, source, kid, now)
        when expires > now and is_map_key(keys, kid),
        do: state
 
-  defp refresh(previous, url, _, now) do
+  defp refresh(previous, {url, profile} = source, _, now) do
     retry_at = now + @refresh_interval
 
-    case load(url) do
-      {:ok, keys} -> %{url: url, keys: keys, expires_at: now + @ttl, retry_at: retry_at}
-      _ when is_map(previous) and previous.url == url -> %{previous | retry_at: retry_at}
-      _ -> %{url: url, keys: %{}, expires_at: now, retry_at: retry_at}
+    case load(url, profile) do
+      {:ok, keys} -> %{source: source, keys: keys, expires_at: now + @ttl, retry_at: retry_at}
+      _ when is_map(previous) and previous.source == source -> %{previous | retry_at: retry_at}
+      _ -> %{source: source, keys: %{}, expires_at: now, retry_at: retry_at}
     end
   end
 
-  defp load(url) do
+  defp load(url, profile) do
     with {:ok, body} <- read_response(URI.parse(url)),
          {:ok, %{"keys" => keys}} when is_list(keys) and length(keys) in 1..16 <-
            Jason.decode(body),
-         decoded = Enum.flat_map(keys, &decode_key/1),
+         decoded = Enum.flat_map(keys, &decode_key(&1, profile)),
          result = Map.new(decoded),
          true <- map_size(result) == length(decoded) and map_size(result) > 0 do
       {:ok, result}
@@ -78,7 +78,13 @@ defmodule Mondek.GatewayKeys do
     with {:ok, conn} <- Mint.HTTP.connect(scheme, uri.host, uri.port, options) do
       try do
         with {:ok, conn, ref} <-
-               Mint.HTTP.request(conn, "GET", uri.path, [{"accept", "application/json"}], nil) do
+               Mint.HTTP.request(
+                 conn,
+                 "GET",
+                 uri.path || "/",
+                 [{"accept", "application/json"}],
+                 nil
+               ) do
           read_chunks(conn, ref, deadline, {[], 0})
         end
       after
@@ -113,16 +119,18 @@ defmodule Mondek.GatewayKeys do
 
   defp chunk(_, _, _), do: {:halt, :error}
 
-  defp decode_key(%{
-         "kty" => "RSA",
-         "alg" => "RS256",
-         "use" => "sig",
-         "kid" => kid,
-         "n" => n,
-         "e" => e
-       })
+  defp decode_key(
+         %{
+           "kty" => "RSA",
+           "kid" => kid,
+           "n" => n,
+           "e" => e
+         } = jwk,
+         profile
+       )
        when is_binary(kid) and byte_size(kid) in 1..256 and is_binary(n) and is_binary(e) do
-    with {:ok, modulus} when byte_size(modulus) in 256..512 <-
+    with true <- signing_key?(jwk, "RS256", profile),
+         {:ok, modulus} when byte_size(modulus) in 256..512 <-
            Base.url_decode64(n, padding: false),
          {:ok, exponent} when byte_size(exponent) in 1..4 <- Base.url_decode64(e, padding: false),
          m = :binary.decode_unsigned(modulus),
@@ -134,17 +142,19 @@ defmodule Mondek.GatewayKeys do
     end
   end
 
-  defp decode_key(%{
-         "kty" => "EC",
-         "alg" => "ES256",
-         "use" => "sig",
-         "crv" => "P-256",
-         "kid" => kid,
-         "x" => x,
-         "y" => y
-       })
+  defp decode_key(
+         %{
+           "kty" => "EC",
+           "crv" => "P-256",
+           "kid" => kid,
+           "x" => x,
+           "y" => y
+         } = jwk,
+         :strict
+       )
        when is_binary(kid) and byte_size(kid) in 1..256 and is_binary(x) and is_binary(y) do
-    with {:ok, <<x::binary-size(32)>>} <- Base.url_decode64(x, padding: false),
+    with true <- signing_key?(jwk, "ES256", :strict),
+         {:ok, <<x::binary-size(32)>>} <- Base.url_decode64(x, padding: false),
          {:ok, <<y::binary-size(32)>>} <- Base.url_decode64(y, padding: false) do
       [{kid, {:p256, <<4, x::binary, y::binary>>}}]
     else
@@ -152,5 +162,13 @@ defmodule Mondek.GatewayKeys do
     end
   end
 
-  defp decode_key(_), do: []
+  defp decode_key(_, _), do: []
+
+  defp signing_key?(jwk, algorithm, :strict),
+    do: jwk["alg"] == algorithm and jwk["use"] == "sig"
+
+  defp signing_key?(jwk, algorithm, :oidc) do
+    Map.get(jwk, "alg", algorithm) == algorithm and Map.get(jwk, "use", "sig") == "sig" and
+      Map.get(jwk, "key_ops", ["verify"]) == ["verify"]
+  end
 end

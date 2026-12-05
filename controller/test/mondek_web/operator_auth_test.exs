@@ -48,6 +48,11 @@ defmodule MondekWeb.OperatorAuthTest do
              "/cdn-cgi/access/certs" ->
                Plug.Conn.send_resp(conn, 200, jwks)
 
+             "/oidc/keys" ->
+               %{"keys" => [key]} = Jason.decode!(jwks)
+               jwks = Jason.encode!(%{keys: [Map.drop(key, ["alg", "use"])]})
+               Plug.Conn.send_resp(conn, 200, jwks)
+
              "/oversized" ->
                Plug.Conn.send_resp(conn, 200, String.duplicate("x", 70_000))
 
@@ -97,7 +102,7 @@ defmodule MondekWeb.OperatorAuthTest do
 
     origin = port(start_supervised!(spec))
     gateway = test_gateway(origin, key)
-    %{gateway: gateway, origin: origin, provider: config.provider, keys: keys}
+    %{gateway: gateway, origin: origin, provider: config.provider, keys: keys, key: key}
   end
 
   test "trusted browser navigation establishes a session and protects API and LiveView", %{
@@ -430,6 +435,88 @@ defmodule MondekWeb.OperatorAuthTest do
     assert {200, _, response} = http(gateway, "POST", "/mcp", headers, request)
     assert %{"result" => result} = Jason.decode!(response)
     result
+  end
+
+  test "OIDC ingress verifies a dedicated ID token and reserves the browser session", %{
+    origin: origin,
+    keys: keys,
+    key: key
+  } do
+    config = Application.fetch_env!(:mondek, :access)
+    issuer = @issuer <> "/realm/"
+
+    provider = %{
+      name: "oidc",
+      algorithm: "RS256",
+      issuer: issuer,
+      audience: "synthetic-client",
+      jwks_url: "http://127.0.0.1:#{keys}/oidc/keys"
+    }
+
+    Application.put_env(:mondek, :access, %{config | mode: :oidc_gateway, provider: provider})
+
+    now = System.system_time(:second)
+
+    claims = %{
+      "iss" => issuer,
+      "aud" => "synthetic-client",
+      "sub" => "synthetic-operator",
+      "iat" => now - 60,
+      "exp" => now + 60
+    }
+
+    header = %{"alg" => "RS256", "kid" => "synthetic-key", "typ" => "JWT"}
+    hop = ["X-Mondek-Ingress: #{@hop}"]
+
+    token_header = fn header, claims ->
+      message = encode(header) <> "." <> encode(claims)
+      signature = Base.url_encode64(:public_key.sign(message, :sha256, key), padding: false)
+      ["X-Mondek-OIDC-ID-Token: #{message}.#{signature}"]
+    end
+
+    proof = token_header.(header, claims)
+    assert {401, _, _} = http(origin, "GET", "/guide", proof ++ html())
+
+    assert {401, _, _} =
+             http(
+               origin,
+               "GET",
+               "/guide",
+               ["X-Forwarded-User: synthetic-operator"] ++ hop ++ html()
+             )
+
+    assert {403, _, _} = http(origin, "GET", "/guide", hop ++ proof ++ proof ++ html())
+    assert {401, _, _} = http(origin, "GET", "/api/v1/snapshot", hop ++ proof)
+    assert {200, _, _} = http(origin, "GET", "/guide", hop ++ proof ++ html())
+
+    array_aud = Map.merge(claims, %{"aud" => ["synthetic-client"], "azp" => "synthetic-client"})
+
+    assert {200, _, _} =
+             http(
+               origin,
+               "GET",
+               "/guide",
+               hop ++ token_header.(Map.delete(header, "typ"), array_aud) ++ html()
+             )
+
+    for {claim, value} <- [
+          {"iss", @issuer <> "/realm"},
+          {"aud", "another-client"},
+          {"aud", ["synthetic-client", "another-client"]},
+          {"azp", "another-client"},
+          {"azp", nil},
+          {"exp", now},
+          {"nbf", now + 30},
+          {"iat", now + 30},
+          {"sub", ""}
+        ] do
+      proof = token_header.(header, Map.put(claims, claim, value))
+      assert {403, _, _} = http(origin, "GET", "/guide", hop ++ proof ++ html())
+    end
+
+    proof = token_header.(Map.put(header, "typ", "at+jwt"), claims)
+    assert {403, _, _} = http(origin, "GET", "/guide", hop ++ proof ++ html())
+    assert :error = Mondek.GatewayKeys.fetch(provider.jwks_url, "synthetic-key")
   end
 
   test "remote MCP checks a Pomerium assertion's algorithm, issuer, audience and expiry", %{

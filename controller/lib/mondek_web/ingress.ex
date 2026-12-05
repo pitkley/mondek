@@ -26,8 +26,11 @@ defmodule MondekWeb.Ingress do
   def call(conn, {plug, options}) do
     conn =
       case Application.fetch_env!(:mondek, :access) do
-        :trusted_installation -> conn
-        %{mode: mode} = config when mode in [:cloudflare, :pomerium] -> authorize(conn, config)
+        :trusted_installation ->
+          conn
+
+        %{mode: mode} = config when mode in [:cloudflare, :pomerium, :oidc_gateway] ->
+          authorize(conn, config)
       end
 
     if conn.halted, do: conn, else: plug.call(conn, options)
