@@ -1,14 +1,19 @@
-# Mondek 0.0.11
+# Mondek 0.0.12
 
-Controller and SDK versions are both `0.0.11`, with Git tag `v0.0.11` and controller image tag `0.0.11`. Mondek remains experimental. Run matching controller and SDK versions.
+Controller and SDK versions are both `0.0.12`, with Git tag `v0.0.12` and controller image tag `0.0.12`. Mondek remains experimental. Run matching controller and SDK versions.
 
-## Incident correlation
+## Operator and service access
 
-- Declare typed dependencies on exact Conditions and targets in the SDK. Incident detail, HTTP and MCP show ranked upstream candidates and the opening evidence behind each match.
-- Review and save secondary relationships across dimensions, keeping primary case membership and notification policy independent.
-- Explicitly approve a deterministic rule to group two eligible standalone episodes with one matching parent. Operators can keep an episode standalone, and cases created by a rule start with batching off.
-- Request advice from a configured HTTPS decisions provider. Mondek preserves the request's evidence scope and expiry across retries. Applying a proposed grouping requires operator review. See [provider setup and contract](CORRELATION-DECISIONS.md).
+- Hosted browser SSO supports Cloudflare Access, Pomerium and compatible OIDC gateways. Mondek verifies operator identity, applies revocable sessions to HTTP and LiveView, and attributes operator actions to the verified subject.
+- Give named machine clients specific read-only API operations. Cloudflare Access can identify them directly from signed service assertions.
+- Pomerium supports delegated OAuth for read-only MCP on the operator hostname. Private read-only MCP remains available separately.
+- For an isolated private HTTP connection, runners can explicitly opt in to file-backed authentication headers. HTTPS remains the default. [Access and runner setup](CONTROLLER-AUTH.md)
+
+## Other changes
+
+- The favicon counts only unacknowledged incidents.
+- The controller updates `db_connection` to 2.10.3. [CVE-2026-133555](https://osv.dev/vulnerability/EEF-CVE-2026-133555)
 
 ## Upgrading
 
-Back up PostgreSQL and complete runner state directories before updating both components. Controller startup adds correlation policy, relationship and decision storage. See [upgrade guidance](UPGRADING.md#0011-incident-correlation-hints-relationships-and-decisions) and the [operator guide](RUNTIME-INCIDENT-CORRELATION.md).
+Back up PostgreSQL and complete runner state directories before updating both components. Controller startup adds operator session storage. Existing installations can keep using their trusted gateway setup and enable hosted SSO separately. [Upgrade guidance](UPGRADING.md#0012-operator-sso-and-gateway-access)
