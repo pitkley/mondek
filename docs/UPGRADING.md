@@ -100,6 +100,10 @@ Existing installations default to `trusted_installation` unless they select a ho
 
 To turn off hosted SSO, first restore the restricted origin and the external gateway's original authentication rules. Then remove hosted access settings and select `trusted_installation`. Keep the database and existing state volumes.
 
+## 0.0.13: Cloudflare Access compatibility and diagnostics
+
+Back up PostgreSQL and complete runner state directories, then update the controller and SDK together. This update adds no database migration. Keep the existing Cloudflare issuer, audiences, service token Client IDs and operation grants. Requests with a signed scalar audience can use the same grant as requests with a one-element audience array. If an API request is denied, use the Ray ID and reason code in the controller log to correlate it with the gateway. [Cloudflare diagnostics](CONTROLLER-AUTH.md#cloudflare-service-auth-for-machine-api-reads)
+
 ## Runtime cases
 
 The additive correlation migration runs at packaged startup. Existing evidence, controls, jobs and identities remain unchanged. Back up before upgrading. Correlation batching defaults off and case acknowledgements remain explicit; rollback to older code requires a reviewed database rollback and must not discard case history silently.
