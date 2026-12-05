@@ -459,7 +459,8 @@ defmodule MondekWeb.OperatorAuthTest do
 
   test "Cloudflare machine denials log a fixed reason and a safe Ray ID", %{
     origin: origin,
-    key: key
+    key: key,
+    keys: keys
   } do
     config = Application.fetch_env!(:mondek, :access)
     grant = {:machine_api, "synthetic-client", MapSet.new()}
@@ -471,13 +472,24 @@ defmodule MondekWeb.OperatorAuthTest do
 
     test_cases = [
       {nil, 401, :assertion_missing},
-      {"malformed", 403, :jwt_validation_failed},
-      {"service-wrong-signature", 403, :jwt_validation_failed},
-      {"service-expired", 403, :jwt_validation_failed},
-      {"service-missing-sub-wrong-signature", 403, :jwt_validation_failed},
+      {"malformed", 403, :jwt_format_invalid},
+      {"service-wrong-algorithm", 403, :jwt_header_invalid},
+      {"service-wrong-issuer", 403, :jwt_issuer_invalid},
+      {"service-wrong-type", 403, :cloudflare_type_invalid},
+      {"service-missing-aud", 403, :cloudflare_aud_invalid},
+      {"service-multi-aud", 403, :cloudflare_aud_invalid},
+      {"service-missing-common-name", 403, :cloudflare_common_name_invalid},
+      {"service-invalid-common-name", 403, :cloudflare_common_name_invalid},
+      {"service-expired", 403, :jwt_timestamps_invalid},
+      {"service-missing-exp", 403, :jwt_timestamps_invalid},
+      {"service-unknown-key", 403, :jwt_signing_key_not_found},
+      {"service-wrong-signature", 403, :jwt_signature_invalid},
+      {"service-missing-sub-wrong-signature", 403, :jwt_signature_invalid},
       {"service-missing-sub", 403, :service_sub_missing},
       {"service-with-user", 403, :service_sub_nonempty},
       {"service-null-sub", 403, :service_sub_invalid},
+      {"service-wrong-audience", 403, :service_audience_unconfigured},
+      {"service-unconfigured-audience", 403, :service_audience_unconfigured},
       {"service-wrong-client", 403, :service_identity_mismatch},
       {"incident-reader", 403, :route_grant_missing}
     ]
@@ -494,12 +506,16 @@ defmodule MondekWeb.OperatorAuthTest do
 
       assert response_headers =~ "cache-control: no-store"
       assert log =~ "cloudflare_machine_auth_denied"
-      assert log =~ Atom.to_string(reason)
+      assert log =~ "reason: :#{reason}"
       assert log =~ ray
       refute log =~ token
       refute log =~ @incident_client
       refute log =~ @service_audience
       refute log =~ "synthetic-alice"
+      refute log =~ "synthetic-unknown-key"
+      refute log =~ "synthetic-non-app"
+      refute log =~ "https://unrelated.example.test"
+      refute log =~ path
     end
 
     token = signed(key, "incident-reader")
@@ -513,6 +529,15 @@ defmodule MondekWeb.OperatorAuthTest do
     refute log =~ @mcp_hop
     refute log =~ token
 
+    for assertions <- [[assertion, assertion], ["#{assertion}, #{token}"]] do
+      {{403, _, ""}, log} =
+        with_log(fn -> http(origin, "GET", path, ["Cf-Ray: #{ray}" | assertions]) end)
+
+      assert log =~ "assertion_header_count_invalid"
+      assert log =~ ray
+      refute log =~ token
+    end
+
     for ray_headers <- [["Cf-Ray: synthetic-secret"], ["Cf-Ray: #{ray}", "Cf-Ray: #{ray}"]] do
       {{403, _, ""}, log} =
         with_log(fn -> http(origin, "GET", path, [assertion | ray_headers]) end)
@@ -521,6 +546,18 @@ defmodule MondekWeb.OperatorAuthTest do
       refute log =~ "synthetic-secret"
       refute log =~ ray
     end
+
+    offline_provider = %{config.provider | jwks_url: "http://127.0.0.1:#{keys}/non-success"}
+    access = Application.fetch_env!(:mondek, :access)
+    Application.put_env(:mondek, :access, %{access | provider: offline_provider})
+
+    {{403, _, ""}, log} =
+      with_log(fn -> http(origin, "GET", path, [assertion, "Cf-Ray: #{ray}"]) end)
+
+    assert log =~ "jwt_signing_keys_unavailable"
+    assert log =~ ray
+    refute log =~ token
+    refute log =~ offline_provider.jwks_url
   end
 
   defp mcp(gateway, headers, method, params) do
@@ -1033,6 +1070,14 @@ defmodule MondekWeb.OperatorAuthTest do
         "service-wrong-audience" -> Map.put(service, "aud", [@audience])
         "service-wrong-client" -> Map.put(service, "common_name", "unlisted.access")
         "service-wrong-issuer" -> Map.put(service, "iss", "https://unrelated.example.test")
+        "service-wrong-type" -> Map.put(service, "type", "synthetic-non-app")
+        "service-missing-aud" -> Map.delete(service, "aud")
+        "service-missing-common-name" -> Map.delete(service, "common_name")
+        "service-invalid-common-name" -> Map.put(service, "common_name", true)
+        "service-unconfigured-audience" -> Map.put(service, "aud", [String.duplicate("c", 64)])
+        "service-missing-exp" -> Map.delete(service, "exp")
+        "service-unknown-key" -> service
+        "service-wrong-algorithm" -> service
         "service-with-user" -> Map.put(service, "sub", subject)
         "service-missing-sub" -> Map.delete(service, "sub")
         "service-missing-sub-wrong-signature" -> Map.delete(service, "sub")
@@ -1045,7 +1090,9 @@ defmodule MondekWeb.OperatorAuthTest do
         _ -> base
       end
 
-    header = encode(%{"alg" => "RS256", "kid" => "synthetic-key"})
+    algorithm = if identity == "service-wrong-algorithm", do: "RS512", else: "RS256"
+    kid = if identity == "service-unknown-key", do: "synthetic-unknown-key", else: "synthetic-key"
+    header = encode(%{"alg" => algorithm, "kid" => kid})
     message = header <> "." <> encode(claims)
 
     signature =

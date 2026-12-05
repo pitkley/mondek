@@ -13,7 +13,8 @@ defmodule MondekWeb.Ingress do
     :service_sub_missing,
     :service_sub_nonempty,
     :service_sub_invalid,
-    :service_identity_mismatch
+    :service_identity_mismatch,
+    :service_audience_unconfigured
   ]
   @runner ~w(control inventory observations state)
   @policy_reads ~w(export values)
@@ -228,7 +229,7 @@ defmodule MondekWeb.Ingress do
         cloudflare_ingress(conn, config)
 
       {_, []} ->
-        {:error, 403, :jwt_validation_failed}
+        {:error, 403, :assertion_header_count_invalid}
 
       _ ->
         {:error, 403, :conflicting_credentials}
@@ -241,19 +242,26 @@ defmodule MondekWeb.Ingress do
     case GatewayAssertion.from_request_with_reason(conn, config.provider) do
       {:ok, %{service_identity: identity, expires: expires}} ->
         if expires > System.system_time(:second),
-          do:
-            Map.get(
-              config.cloudflare_clients,
-              identity,
-              {:error, 403, :service_identity_mismatch}
-            ),
-          else: {:error, 403, :jwt_validation_failed}
+          do: cloudflare_grant(config.cloudflare_clients, identity),
+          else: {:error, 403, :jwt_timestamps_invalid}
 
       {:ok, assertion} ->
         {:operator, assertion}
 
       error ->
         error
+    end
+  end
+
+  defp cloudflare_grant(clients, {audience, _} = identity) do
+    case Map.fetch(clients, identity) do
+      {:ok, grant} ->
+        grant
+
+      :error ->
+        if Enum.any?(clients, fn {{configured, _}, _} -> configured == audience end),
+          do: {:error, 403, :service_identity_mismatch},
+          else: {:error, 403, :service_audience_unconfigured}
     end
   end
 
