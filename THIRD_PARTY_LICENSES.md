@@ -248,11 +248,11 @@ Apache License
    limitations under the License.
 ```
 
-## hex:db_connection 2.10.2
+## hex:db_connection 2.10.3
 
 License: (Apache-2.0). Scope: controller.
 
-Source: https://repo.hex.pm/tarballs/db_connection-2.10.2.tar (sha256:510b14482330f1af6490a2fa0efd8d4f1435d1529b165647df22ac0f2df0fa93)
+Source: https://repo.hex.pm/tarballs/db_connection-2.10.3.tar (sha256:ff441940bfd9ef5cced632e0e36d4ac823abeb9cae2767203fb9b4ccd1bd83cb)
 
 ### README.md#license
 

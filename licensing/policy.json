@@ -9,7 +9,7 @@
     "PSF-2.0"
   ],
   "mix_supplements": {
-    "db_connection@2.10.2": {
+    "db_connection@2.10.3": {
       "readme_section": true,
       "license": "Apache-2.0",
       "reason": "Hex includes an explicit README License section and copyright but omits the full license file."
