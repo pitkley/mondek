@@ -1,0 +1,95 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+address: ':18443'
+authenticate_service_url: https://authenticate.sso.test:18443
+idp_provider: oidc
+idp_provider_url: https://idp.sso.test:18444
+idp_client_id: local-pomerium
+idp_client_secret: '@OIDC_SECRET@'
+idp_scopes: [openid, profile, email, offline_access]
+certificate_file: /tls/tls.pem
+certificate_key_file: /tls/tls.key
+certificate_authority_file: /tls/ca.pem
+signing_key_file: /tls/signing.pem
+shared_secret: '@PROXY_SECRET@'
+cookie_secret: '@COOKIE_SECRET@'
+log_level: warn
+access_log_fields: [method, authority, response-code]
+authorize_log_fields: [method, host]
+runtime_flags:
+  mcp_dynamic_client_registration: true
+policy:
+- from: https://mondek.sso.test:18443
+  to: http://host.docker.internal:18500
+  path: /mcp
+  name: Mondek MCP
+  mcp:
+    server:
+      path: /mcp
+      max_request_bytes: 16384
+  preserve_host_header: true
+  pass_identity_headers: true
+  set_request_headers:
+    X-Mondek-Ingress: '@REMOTE_MCP_TOKEN@'
+  sub_policies:
+  - name: mcp-credential-boundary
+    rego:
+    - |
+      package pomerium.policy
+
+      import rego.v1
+
+      default deny := false
+
+      deny if input.http.raw_path != "/mcp"
+      deny if input.http.raw_query != ""
+      deny if "Cookie" in object.keys(input.http.headers)
+      deny if "X-Pomerium-Authorization" in object.keys(input.http.headers)
+      deny if "X-Pomerium-Jwt-Assertion" in object.keys(input.http.headers)
+      deny if "X-Pomerium-Jwt-Assertion-For" in object.keys(input.http.headers)
+      deny if "X-Mondek-Ingress" in object.keys(input.http.headers)
+      deny if {
+          authorization := input.http.headers.Authorization
+          not regex.match(`(?i)^Bearer [A-Za-z0-9+/]+={0,2}$`, authorization)
+      }
+  policy:
+    allow:
+      and:
+        - email:
+            is: allowed@example.test
+- from: https://mondek.sso.test:18443
+  to: http://host.docker.internal:18500
+  name: Mondek browser
+  allow_websockets: true
+  preserve_host_header: true
+  pass_identity_headers: true
+  set_request_headers:
+    X-Mondek-Ingress: '@OPERATOR_TOKEN@'
+  sub_policies:
+  - name: browser-credential-boundary
+    rego:
+    - |
+      package pomerium.policy
+
+      import rego.v1
+
+      default deny := false
+
+      deny if "Authorization" in object.keys(input.http.headers)
+      deny if "X-Pomerium-Authorization" in object.keys(input.http.headers)
+      deny if "X-Pomerium-Jwt-Assertion" in object.keys(input.http.headers)
+      deny if "X-Pomerium-Jwt-Assertion-For" in object.keys(input.http.headers)
+      deny if "X-Mondek-Ingress" in object.keys(input.http.headers)
+      deny if {
+          input.http.raw_query != ""
+          not valid_browser_query
+      }
+      valid_browser_query if {
+          query := urlquery.decode_object(input.http.raw_query)
+          not "pomerium_session" in object.keys(query)
+      }
+  policy:
+    allow:
+      and:
+        - email:
+            is: allowed@example.test

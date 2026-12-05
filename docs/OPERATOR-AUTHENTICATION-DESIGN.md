@@ -1,6 +1,6 @@
 # Operator authentication design
 
-**Cloudflare implementation under local review.** The hosted operator interface uses SSO with one configured provider per installation. Mondek keeps no local user accounts or human credentials. Every admitted human gets the same operator permissions available today. See the [controller access guide](CONTROLLER-AUTH.md) for mode selection, gateway requirements and remaining rollout checks.
+**Cloudflare and Pomerium implementations under local review.** The hosted operator interface uses SSO with one configured provider per installation. Mondek keeps no local user accounts or human credentials. Every admitted human gets the same operator permissions available today. See the [controller access guide](CONTROLLER-AUTH.md) for mode selection, gateway requirements and remaining rollout checks.
 
 ## Deployment and request boundaries
 
@@ -17,7 +17,7 @@ Existing local development and private gateway installations keep their explicit
 
 ## Microsoft Entra ID
 
-For Entra-backed installations, evaluate self-hosted Pomerium as the identity-aware proxy. Pomerium authenticates through a tenant-specific Entra registration and passes a signed assertion to Mondek. Validate the proxy's issuer, signature, audience and timing, then use a stable verified subject for attribution. Require an explicit entry grant and confirm the verified claims that support it in a test tenant. The proxy also provides OAuth for MCP clients. Prove that the selected version supports the UI and MCP routes on one application hostname. Pomerium's custom identity provider setup requires a distinct browser-reachable URL for its Authenticate service. [Pomerium Entra integration](https://www.pomerium.com/docs/integrations/user-identity/azure) · [Pomerium assertion verification](https://www.pomerium.com/docs/capabilities/getting-users-identity) · [Pomerium MCP gateway](https://www.pomerium.com/docs/capabilities/mcp/protect-mcp-server)
+For Entra-backed installations, use the locally qualified [Pomerium integration](POMERIUM-OPERATOR-MCP.md) as the proxy candidate. Pomerium authenticates through a tenant-specific Entra registration and passes a signed assertion to Mondek. Validate the proxy's issuer, signature, audience and timing, then use a stable verified subject for attribution. Require an explicit entry grant and confirm the verified claims that support it in a test tenant. The proxy also provides OAuth for MCP clients. The local qualification covers browser and MCP routes on one application hostname with synthetic OIDC users. Pomerium can fall back to browser identity on an MCP data route, so the tested configuration also explicitly denies cookie, session header and query fallback on that route. Pomerium's custom identity provider setup requires a distinct browser-reachable URL for its Authenticate service. [Pomerium Entra integration](https://www.pomerium.com/docs/integrations/user-identity/azure) · [Pomerium assertion verification](https://www.pomerium.com/docs/capabilities/getting-users-identity) · [Pomerium MCP gateway](https://www.pomerium.com/docs/capabilities/mcp/protect-mcp-server)
 
 ### Direct Entra sign-in option
 

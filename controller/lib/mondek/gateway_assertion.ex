@@ -3,36 +3,54 @@
 defmodule Mondek.GatewayAssertion do
   @moduledoc false
 
+  def header(%{name: "cloudflare"}), do: "cf-access-jwt-assertion"
+  def header(%{name: "pomerium"}), do: "x-pomerium-jwt-assertion"
+
+  def from_request(conn, provider) do
+    case Plug.Conn.get_req_header(conn, header(provider)) do
+      [] ->
+        {:error, 401}
+
+      [token] ->
+        case verify(token, provider) do
+          {:ok, _} = proof -> proof
+          :error -> {:error, 403}
+        end
+
+      _ ->
+        {:error, 403}
+    end
+  end
+
   def verify(token, config, now \\ System.system_time(:second))
 
-  def verify(token, %{issuer: issuer, audience: audience, jwks_url: url}, now)
-      when is_binary(token) and byte_size(token) <= 8192 do
+  def verify(token, config, now) when is_binary(token) and byte_size(token) <= 8192 do
+    %{name: name, issuer: issuer, jwks_url: url, algorithm: algorithm} = config
+
     with [header, payload, signature] <- :binary.split(token, ".", [:global]),
-         {:ok, %{"alg" => "RS256", "kid" => kid} = fields} <- decode_object(header),
+         {:ok, %{"alg" => ^algorithm, "kid" => kid} = fields} <- decode_object(header),
          false <- Map.has_key?(fields, "crit"),
          false <- Map.has_key?(fields, "b64"),
          true <- is_binary(kid) and byte_size(kid) in 1..256,
          {:ok, claims} <- decode_object(payload),
          %{
-           "type" => "app",
            "iss" => ^issuer,
            "sub" => subject,
-           "aud" => audiences,
+           "aud" => provided_audience,
            "iat" => issued,
            "exp" => expires
          } <- claims,
          true <-
            is_binary(subject) and byte_size(subject) in 1..512 and String.trim(subject) != "" and
              not String.contains?(subject, <<0>>),
-         false <- Map.has_key?(claims, "common_name"),
-         true <-
-           is_list(audiences) and audience in audiences and Enum.all?(audiences, &is_binary/1),
+         true <- valid_audience?(config, provided_audience),
+         true <- valid_identity?(name, claims),
          true <- is_integer(issued) and is_integer(expires) and issued <= now and now < expires,
          true <- valid_not_before?(claims, now),
          {:ok, signature} <- Base.url_decode64(signature, padding: false),
          {:ok, key} <- Mondek.GatewayKeys.fetch(url, kid),
-         true <- :public_key.verify(header <> "." <> payload, :sha256, signature, key) do
-      {:ok, %{provider: "cloudflare", issuer: issuer, subject: subject, expires: expires}}
+         true <- valid_signature?(algorithm, header <> "." <> payload, signature, key) do
+      {:ok, %{provider: name, issuer: issuer, subject: subject, expires: expires}}
     else
       _ -> :error
     end
@@ -52,6 +70,31 @@ defmodule Mondek.GatewayAssertion do
     end
   end
 
+  defp valid_audience?(%{name: "cloudflare", audience: audience}, audiences) do
+    is_list(audiences) and audience in audiences and Enum.all?(audiences, &is_binary/1)
+  end
+
+  defp valid_audience?(%{name: "pomerium", audience: audience}, provided),
+    do: provided == audience
+
+  defp valid_identity?("cloudflare", claims),
+    do: claims["type"] == "app" and not Map.has_key?(claims, "common_name")
+
+  defp valid_identity?("pomerium", _), do: true
+
   defp valid_not_before?(%{"nbf" => value}, now), do: is_integer(value) and value <= now
   defp valid_not_before?(_, _), do: true
+
+  defp valid_signature?("RS256", message, signature, {:RSAPublicKey, _, _} = key),
+    do: :public_key.verify(message, :sha256, signature, key)
+
+  defp valid_signature?("ES256", message, <<r::256, s::256>>, {:p256, point}) do
+    # Compact JWS carries fixed-width R/S while OTP verifies a DER signature.
+    signature = :public_key.der_encode(:"ECDSA-Sig-Value", {:"ECDSA-Sig-Value", r, s})
+    :crypto.verify(:ecdsa, :sha256, message, signature, [point, :secp256r1])
+  rescue
+    _ in [ArgumentError, ErlangError] -> false
+  end
+
+  defp valid_signature?(_, _, _, _), do: false
 end

@@ -65,6 +65,8 @@ defmodule MondekWeb.OperatorAuthTest do
       origin: @origin,
       version: :crypto.hash(:sha256, "synthetic-config"),
       provider: %{
+        name: "cloudflare",
+        algorithm: "RS256",
         issuer: @issuer,
         audience: @audience,
         jwks_url: "http://127.0.0.1:#{keys}/cdn-cgi/access/certs"
@@ -325,6 +327,82 @@ defmodule MondekWeb.OperatorAuthTest do
     assert {200, _, response} = http(gateway, "POST", "/mcp", headers, request)
     assert %{"result" => result} = Jason.decode!(response)
     result
+  end
+
+  test "remote MCP checks a Pomerium assertion's algorithm, issuer, audience and expiry", %{
+    origin: origin
+  } do
+    {<<4, x::binary-size(32), y::binary-size(32)>>, signing_key} =
+      :crypto.generate_key(:ecdh, :secp256r1)
+
+    jwks =
+      Jason.encode!(%{
+        keys: [
+          %{
+            kty: "EC",
+            alg: "ES256",
+            use: "sig",
+            kid: "synthetic-key",
+            crv: "P-256",
+            x: Base.url_encode64(x, padding: false),
+            y: Base.url_encode64(y, padding: false)
+          }
+        ]
+      })
+
+    port = listener({fn conn, _ -> Plug.Conn.send_resp(conn, 200, jwks) end, []})
+    config = Application.fetch_env!(:mondek, :access)
+
+    provider = %{
+      name: "pomerium",
+      algorithm: "ES256",
+      issuer: "localhost",
+      audience: "localhost",
+      jwks_url: "http://127.0.0.1:#{port}/.well-known/pomerium/jwks.json"
+    }
+
+    token = Base.url_encode64(:crypto.hash(:sha256, "synthetic-remote-ingress"), padding: false)
+
+    Application.put_env(:mondek, :access, %{
+      config
+      | mode: :pomerium,
+        provider: provider,
+        tokens: Map.put(config.tokens, :remote_mcp, token)
+    })
+
+    now = System.system_time(:second)
+
+    claims = %{
+      "iss" => "localhost",
+      "aud" => "localhost",
+      "sub" => "synthetic-oidc",
+      "iat" => now - 60,
+      "exp" => now + 60
+    }
+
+    assertion = fn claims, alg ->
+      message = encode(%{"alg" => alg, "kid" => "synthetic-key"}) <> "." <> encode(claims)
+      der = :crypto.sign(:ecdsa, :sha256, message, [signing_key, :secp256r1])
+      {:"ECDSA-Sig-Value", r, s} = :public_key.der_decode(:"ECDSA-Sig-Value", der)
+
+      [
+        "X-Mondek-Ingress: #{token}",
+        "X-Pomerium-Jwt-Assertion: #{message}.#{Base.url_encode64(<<r::256, s::256>>, padding: false)}"
+      ]
+    end
+
+    assert {415, _, _} = http(origin, "POST", "/mcp", assertion.(claims, "ES256"))
+    assert {403, _, _} = http(origin, "GET", "/guide", assertion.(claims, "ES256") ++ html())
+    assert {403, _, _} = http(origin, "POST", "/mcp", assertion.(claims, "RS256"))
+
+    for {claim, value} <- [
+          {"iss", "other.example.test"},
+          {"aud", "other.example.test"},
+          {"exp", now}
+        ] do
+      assert {403, _, _} =
+               http(origin, "POST", "/mcp", assertion.(Map.put(claims, claim, value), "ES256"))
+    end
   end
 
   test "signing keys reject non-200, partial, oversized and redirected responses", %{keys: keys} do

@@ -4,6 +4,7 @@ defmodule MondekWeb.Ingress do
   @moduledoc false
   @behaviour Plug
   import Plug.Conn
+  alias Mondek.GatewayAssertion
 
   @header "x-mondek-ingress"
   @runner ~w(control inventory observations state)
@@ -26,7 +27,7 @@ defmodule MondekWeb.Ingress do
     conn =
       case Application.fetch_env!(:mondek, :access) do
         :trusted_installation -> conn
-        %{mode: :cloudflare} = config -> authorize(conn, config)
+        %{mode: mode} = config when mode in [:cloudflare, :pomerium] -> authorize(conn, config)
       end
 
     if conn.halted, do: conn, else: plug.call(conn, options)
@@ -134,11 +135,36 @@ defmodule MondekWeb.Ingress do
     end
   end
 
+  defp authenticate(conn, config, :mcp) do
+    case ingress(conn, config) do
+      :mcp -> admit(conn, :mcp)
+      :remote_mcp when config.mode == :pomerium -> remote_mcp(conn, config)
+      nil -> deny(conn, 401)
+      _ -> deny(conn, 403)
+    end
+  end
+
   defp authenticate(conn, config, surface) do
     case ingress(conn, config) do
       ^surface -> admit(conn, surface)
       nil -> deny(conn, 401)
       _ -> deny(conn, 403)
+    end
+  end
+
+  defp remote_mcp(conn, config) do
+    case GatewayAssertion.from_request(conn, config.provider) do
+      {:ok, %{expires: expires}} ->
+        if expires > System.system_time(:second) do
+          conn
+          |> delete_req_header(GatewayAssertion.header(config.provider))
+          |> admit(:remote_mcp)
+        else
+          deny(conn, 403)
+        end
+
+      {:error, status} ->
+        deny(conn, status)
     end
   end
 

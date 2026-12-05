@@ -43,6 +43,8 @@ These are local connection recipes, not a published ChatGPT plugin or Claude dir
 
 In Cloudflare SSO mode, keep the read-only MCP route on a private transport. Have the private MCP gateway authenticate its clients, set the dedicated `X-Mondek-Ingress` hop secret from `MONDEK_MCP_INGRESS_TOKEN`, and forward the literal `/mcp` path over a private or encrypted link. The operator gateway must never issue that secret. Existing private processes can keep their Streamable HTTP clients and tools through the restricted gateway. See [controller request authentication](CONTROLLER-AUTH.md#cloudflare-access-browser-sign-in).
 
+For a remote OAuth-capable Streamable HTTP client, [configure Pomerium](POMERIUM-OPERATOR-MCP.md) and point the client at `https://monitoring.example.test/mcp`. Sign in when the client opens the OAuth browser flow. Browser cookies alone have no MCP access.
+
 ## Investigation contract
 
 All successful tool data includes `schema_version: 1` and `as_of`. The public contract is these explicit projections, not the controller's general inspection maps. Keep the adapter and server on the same Mondek release under the existing experimental compatibility policy.

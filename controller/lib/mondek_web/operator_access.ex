@@ -6,15 +6,14 @@ defmodule MondekWeb.OperatorAccess do
   alias Mondek.{GatewayAssertion, OperatorSessions}
   alias MondekWeb.{Endpoint, Router, RuntimeSession}
 
-  @header "cf-access-jwt-assertion"
   @session_key "operator_token"
 
   def call(conn, config) do
     with :ok <- check_origin(conn, config.origin),
          :ok <- check_session_cookie(conn),
-         {:ok, assertion} <- assertion(conn, config) do
+         {:ok, assertion} <- GatewayAssertion.from_request(conn, config.provider) do
       conn
-      |> delete_req_header(@header)
+      |> delete_req_header(GatewayAssertion.header(config.provider))
       |> Map.replace!(:secret_key_base, Endpoint.config(:secret_key_base))
       |> RuntimeSession.call(RuntimeSession.init(Endpoint.session_options()))
       |> fetch_session()
@@ -24,22 +23,6 @@ defmodule MondekWeb.OperatorAccess do
     end
   rescue
     _ in [DBConnection.ConnectionError, Postgrex.Error] -> deny(conn, 503)
-  end
-
-  defp assertion(conn, %{provider: provider}) do
-    case get_req_header(conn, @header) do
-      [] ->
-        {:error, 401}
-
-      [token] ->
-        case GatewayAssertion.verify(token, provider) do
-          {:ok, _} = proof -> proof
-          :error -> {:error, 403}
-        end
-
-      _ ->
-        {:error, 403}
-    end
   end
 
   defp admit(conn, assertion, config) do
