@@ -161,6 +161,49 @@ defmodule MondekWeb.IngressTest do
     end
   end
 
+  test "OIDC gateway settings require explicit HTTPS authorities and client audience" do
+    public = URI.parse("https://mondek.example.test")
+
+    settings = %{
+      "MONDEK_ACCESS_MODE" => "oidc_gateway",
+      "MONDEK_OPERATOR_INGRESS_TOKEN" => @tokens.operator,
+      "MONDEK_OIDC_ISSUER" => "https://identity.example.test/oidc/",
+      "MONDEK_OIDC_CLIENT_ID" => "mondek-browser",
+      "MONDEK_OIDC_JWKS_URL" => "https://identity.example.test/keys"
+    }
+
+    assert %{
+             provider: %{
+               issuer: "https://identity.example.test/oidc/",
+               audience: "mondek-browser"
+             }
+           } =
+             Mondek.AccessConfig.load!(settings, public)
+
+    for {name, invalid} <- [
+          {"MONDEK_OIDC_ISSUER", "http://identity.example.test/oidc"},
+          {"MONDEK_OIDC_ISSUER", "https://identity.example.test/oidc#realm"},
+          {"MONDEK_OIDC_JWKS_URL", "https://operator@identity.example.test/keys"},
+          {"MONDEK_OIDC_JWKS_URL", "https://identity.example.test/keys?query=key"},
+          {"MONDEK_OIDC_CLIENT_ID", ""}
+        ] do
+      assert_raise RuntimeError, Regex.compile!(name), fn ->
+        Mondek.AccessConfig.load!(Map.put(settings, name, invalid), public)
+      end
+    end
+
+    assert_raise RuntimeError, ~r/OIDC settings require/, fn ->
+      Mondek.AccessConfig.load!(Map.put(settings, "MONDEK_ACCESS_MODE", "pomerium"), public)
+    end
+
+    assert_raise RuntimeError, ~r/Remote MCP ingress requires/, fn ->
+      Mondek.AccessConfig.load!(
+        Map.put(settings, "MONDEK_REMOTE_MCP_INGRESS_TOKEN", @tokens.mcp),
+        public
+      )
+    end
+  end
+
   defp hop(surface), do: ["X-Mondek-Ingress: #{@tokens[surface]}"]
 
   defp websocket do

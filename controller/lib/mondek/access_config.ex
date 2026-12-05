@@ -10,26 +10,30 @@ defmodule Mondek.AccessConfig do
                   end)
 
   @machine_api_setting "MONDEK_MACHINE_API_CONFIG_FILE"
+  @modes %{"cloudflare" => :cloudflare, "pomerium" => :pomerium, "oidc_gateway" => :oidc_gateway}
   @cloudflare_settings ~w(MONDEK_CLOUDFLARE_ISSUER MONDEK_CLOUDFLARE_AUDIENCE)
+  @oidc_settings ~w(MONDEK_OIDC_ISSUER MONDEK_OIDC_CLIENT_ID MONDEK_OIDC_JWKS_URL)
 
   def load!(settings, public_uri) do
     case Map.get(settings, "MONDEK_ACCESS_MODE", "trusted_installation") do
       "trusted_installation" ->
         if Enum.any?(
-             Map.values(@token_settings) ++ @cloudflare_settings ++ [@machine_api_setting],
+             Map.values(@token_settings) ++
+               @cloudflare_settings ++ @oidc_settings ++ [@machine_api_setting],
              &Map.has_key?(settings, &1)
            ) do
-          raise "Hosted access settings require MONDEK_ACCESS_MODE=cloudflare or pomerium"
+          raise "Hosted access settings require MONDEK_ACCESS_MODE=cloudflare, pomerium or oidc_gateway"
         end
 
         :trusted_installation
 
-      mode when mode in ["cloudflare", "pomerium"] and is_struct(public_uri, URI) ->
-        mode = if mode == "cloudflare", do: :cloudflare, else: :pomerium
+      name when is_map_key(@modes, name) and is_struct(public_uri, URI) ->
+        mode = Map.fetch!(@modes, name)
+        validate_provider_settings!(settings, mode)
         tokens = tokens!(settings)
         provider = provider!(mode, settings, public_uri)
 
-        if mode == :cloudflare and Map.has_key?(tokens, :remote_mcp),
+        if mode != :pomerium and Map.has_key?(tokens, :remote_mcp),
           do: raise("Remote MCP ingress requires MONDEK_ACCESS_MODE=pomerium")
 
         %{
@@ -40,19 +44,25 @@ defmodule Mondek.AccessConfig do
           version: :crypto.hash(:sha256, :erlang.term_to_binary({provider, public_uri}))
         }
 
-      mode when mode in ["cloudflare", "pomerium"] ->
+      name when is_map_key(@modes, name) ->
         raise "Hosted access requires MONDEK_DEPLOYMENT_MODE=true"
 
       _ ->
-        raise "MONDEK_ACCESS_MODE must be trusted_installation, cloudflare or pomerium"
+        raise "MONDEK_ACCESS_MODE must be trusted_installation, cloudflare, pomerium or oidc_gateway"
     end
   end
 
-  defp provider!(:pomerium, settings, origin) do
-    if Enum.any?(@cloudflare_settings, &Map.has_key?(settings, &1)) do
+  defp validate_provider_settings!(settings, mode) do
+    if mode != :cloudflare and Enum.any?(@cloudflare_settings, &Map.has_key?(settings, &1)) do
       raise "Cloudflare settings require MONDEK_ACCESS_MODE=cloudflare"
     end
 
+    if mode != :oidc_gateway and Enum.any?(@oidc_settings, &Map.has_key?(settings, &1)) do
+      raise "OIDC settings require MONDEK_ACCESS_MODE=oidc_gateway"
+    end
+  end
+
+  defp provider!(:pomerium, _settings, origin) do
     %{
       name: "pomerium",
       algorithm: "ES256",
@@ -62,9 +72,19 @@ defmodule Mondek.AccessConfig do
     }
   end
 
-  defp provider!(:cloudflare, settings, _), do: cloudflare!(settings)
+  defp provider!(:oidc_gateway, settings, _) do
+    issuer = https_url!(settings, "MONDEK_OIDC_ISSUER")
+    jwks_url = https_url!(settings, "MONDEK_OIDC_JWKS_URL")
+    client_id = Map.get(settings, "MONDEK_OIDC_CLIENT_ID", "")
 
-  defp cloudflare!(settings) do
+    unless Regex.match?(~r/\A[!-~]{1,512}\z/, client_id) do
+      raise "MONDEK_OIDC_CLIENT_ID must be the gateway's OIDC client ID"
+    end
+
+    %{name: "oidc", algorithm: "RS256", issuer: issuer, audience: client_id, jwks_url: jwks_url}
+  end
+
+  defp provider!(:cloudflare, settings, _) do
     issuer = Map.get(settings, "MONDEK_CLOUDFLARE_ISSUER", "")
     audience = Map.get(settings, "MONDEK_CLOUDFLARE_AUDIENCE", "")
 
@@ -83,6 +103,20 @@ defmodule Mondek.AccessConfig do
       audience: audience,
       jwks_url: issuer <> "/cdn-cgi/access/certs"
     }
+  end
+
+  defp https_url!(settings, name) do
+    value = Map.get(settings, name, "")
+
+    case URI.new(value) do
+      {:ok,
+       %URI{scheme: "https", host: host, port: port, userinfo: nil, query: nil, fragment: nil}}
+      when is_binary(host) and host != "" and port in 1..65_535 ->
+        value
+
+      _ ->
+        raise "#{name} must be an HTTPS URL without credentials, query or fragment"
+    end
   end
 
   defp tokens!(settings) do

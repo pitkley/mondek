@@ -5,6 +5,7 @@ defmodule Mondek.GatewayAssertion do
 
   def header(%{name: "cloudflare"}), do: "cf-access-jwt-assertion"
   def header(%{name: "pomerium"}), do: "x-pomerium-jwt-assertion"
+  def header(%{name: "oidc"}), do: "x-mondek-oidc-id-token"
 
   def from_request(conn, provider) do
     case Plug.Conn.get_req_header(conn, header(provider)) do
@@ -36,19 +37,19 @@ defmodule Mondek.GatewayAssertion do
          %{
            "iss" => ^issuer,
            "sub" => subject,
-           "aud" => provided_audience,
+           "aud" => _,
            "iat" => issued,
            "exp" => expires
          } <- claims,
          true <-
            is_binary(subject) and byte_size(subject) in 1..512 and String.trim(subject) != "" and
              not String.contains?(subject, <<0>>),
-         true <- valid_audience?(config, provided_audience),
-         true <- valid_identity?(name, claims),
+         true <- valid_audience?(config, claims),
+         true <- valid_identity?(name, fields, claims),
          true <- is_integer(issued) and is_integer(expires) and issued <= now and now < expires,
          true <- valid_not_before?(claims, now),
          {:ok, signature} <- Base.url_decode64(signature, padding: false),
-         {:ok, key} <- Mondek.GatewayKeys.fetch(url, kid),
+         {:ok, key} <- Mondek.GatewayKeys.fetch(url, kid, key_profile(name)),
          true <- valid_signature?(algorithm, header <> "." <> payload, signature, key) do
       {:ok, %{provider: name, issuer: issuer, subject: subject, expires: expires}}
     else
@@ -57,6 +58,9 @@ defmodule Mondek.GatewayAssertion do
   end
 
   def verify(_, _, _), do: :error
+
+  defp key_profile("oidc"), do: :oidc
+  defp key_profile(_), do: :strict
 
   defp decode_object(encoded) do
     with {:ok, json} <- Base.url_decode64(encoded, padding: false),
@@ -70,17 +74,22 @@ defmodule Mondek.GatewayAssertion do
     end
   end
 
-  defp valid_audience?(%{name: "cloudflare", audience: audience}, audiences) do
+  defp valid_audience?(%{name: "cloudflare", audience: audience}, %{"aud" => audiences}) do
     is_list(audiences) and audience in audiences and Enum.all?(audiences, &is_binary/1)
   end
 
-  defp valid_audience?(%{name: "pomerium", audience: audience}, provided),
+  defp valid_audience?(%{name: "pomerium", audience: audience}, %{"aud" => provided}),
     do: provided == audience
 
-  defp valid_identity?("cloudflare", claims),
+  defp valid_audience?(%{name: "oidc", audience: client_id}, %{"aud" => provided} = claims) do
+    provided in [client_id, [client_id]] and Map.get(claims, "azp", client_id) == client_id
+  end
+
+  defp valid_identity?("cloudflare", _, claims),
     do: claims["type"] == "app" and not Map.has_key?(claims, "common_name")
 
-  defp valid_identity?("pomerium", _), do: true
+  defp valid_identity?("pomerium", _, _), do: true
+  defp valid_identity?("oidc", header, _), do: Map.get(header, "typ", "JWT") == "JWT"
 
   defp valid_not_before?(%{"nbf" => value}, now), do: is_integer(value) and value <= now
   defp valid_not_before?(_, _), do: true

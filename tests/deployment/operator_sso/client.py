@@ -25,6 +25,7 @@ from playwright.async_api import async_playwright
 
 ORIGIN = "https://mondek.sso.test:18443"
 RESOURCE = ORIGIN + "/mcp"
+MODE = os.environ["MONDEK_ACCESS_MODE"]
 CALLBACK = "http://127.0.0.1:18888/callback"
 HERE = Path(os.environ["MONDEK_SSO_WORK"])
 CA = ssl.create_default_context(cafile=str(HERE / "ca.pem"))
@@ -99,6 +100,49 @@ async def sign_in(page, url, email):
     return response
 
 
+async def oidc_bearer_checks(client, cookies, csrf):
+    token = await client.post(
+        "https://idp.sso.test:18444/token",
+        auth=("local-oidc-gateway", os.environ["MONDEK_SSO_OIDC_CLIENT_SECRET"]),
+        data={
+            "grant_type": "password",
+            "username": "allowed@example.test",
+            "password": os.environ["MONDEK_SYNTHETIC_PASSWORD"],
+            "scope": "openid email profile",
+        },
+    )
+    assert token.status_code == 200, (
+        f"synthetic OIDC token endpoint: {token.status_code}"
+    )
+    bearer = "Bearer " + token.json()["id_token"]
+    response = await client.get(ORIGIN + "/guide", headers={"Authorization": bearer})
+    assert (
+        response.status_code == 302
+        and urlsplit(response.headers["location"]).hostname == "idp.sso.test"
+    ), "bearer-only HTTP was admitted"
+
+    mondek_cookie = next(
+        cookie["value"] for cookie in cookies if cookie["name"] == "_mondek"
+    )
+    response = await client.get(
+        ORIGIN + "/live/websocket?" + urlencode({"vsn": "2.0.0", "_csrf_token": csrf}),
+        headers={
+            "Origin": ORIGIN,
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "Authorization": bearer,
+            "Cookie": f"_mondek={mondek_cookie}",
+        },
+    )
+    assert (
+        response.status_code == 302
+        and urlsplit(response.headers["location"]).hostname == "idp.sso.test"
+    ), "bearer and Mondek cookie were admitted to WebSocket"
+    print("browser: valid ID token as bearer denied on HTTP and WebSocket")
+
+
 async def browser_checks(browser, client):
     context = await browser.new_context()
     page = await context.new_page()
@@ -111,28 +155,31 @@ async def browser_checks(browser, client):
     await page.wait_for_selector("[data-phx-main].phx-connected", timeout=12_000)
     assert "/live/websocket" in sockets, "real LiveView websocket"
     csrf = await page.locator('meta[name="csrf-token"]').get_attribute("content")
+    cookies = await context.cookies(ORIGIN)
+    if MODE == "oidc_gateway":
+        await oidc_bearer_checks(client, cookies, csrf)
     browser_cookies = "; ".join(
-        f"{cookie['name']}={cookie['value']}"
-        for cookie in await context.cookies(ORIGIN)
+        f"{cookie['name']}={cookie['value']}" for cookie in cookies
     )
 
     incidents = await client.get(
         ORIGIN + "/api/v1/incidents/health", headers={"Cookie": browser_cookies}
     )
-    check = await client.get(
-        ORIGIN + "/api/v1/snapshot",
-        headers={"Cookie": browser_cookies, "Authorization": "Bearer invalid"},
-    )
-    assert operator_denied(check, browser_session=True), (
-        "browser route refuses bearer transport"
-    )
-    for query in ("pomerium_session=synthetic", "pomerium%5fsession=synthetic"):
-        result = await client.get(
-            ORIGIN + "/guide?" + query, headers={"Cookie": browser_cookies}
+    if MODE == "pomerium":
+        check = await client.get(
+            ORIGIN + "/api/v1/snapshot",
+            headers={"Cookie": browser_cookies, "Authorization": "Bearer invalid"},
         )
-        assert operator_denied(result, browser_session=True), (
-            "browser route refuses session handles in queries"
+        assert operator_denied(check, browser_session=True), (
+            "browser route refuses bearer transport"
         )
+        for query in ("pomerium_session=synthetic", "pomerium%5fsession=synthetic"):
+            result = await client.get(
+                ORIGIN + "/guide?" + query, headers={"Cookie": browser_cookies}
+            )
+            assert operator_denied(result, browser_session=True), (
+                "browser route refuses session handles in queries"
+            )
     filtered = await client.get(
         ORIGIN + "/guide?search=synthetic", headers={"Cookie": browser_cookies}
     )
@@ -147,11 +194,15 @@ async def browser_checks(browser, client):
         "mode": "until_incident_ends",
         "revision": incident["acknowledgement_revision"],
         "attention_revision": incident["attention_revision"],
-        "note": "Synthetic Pomerium acceptance",
+        "note": "Synthetic gateway acceptance",
     }
-    admitted = await client.post(
-        path, headers={"Cookie": browser_cookies, "X-CSRF-Token": csrf}, json=write
-    )
+    write_headers = {"Cookie": browser_cookies, "X-CSRF-Token": csrf}
+    if MODE == "oidc_gateway":
+        write_headers |= {
+            "X-Mondek-OIDC-ID-Token": "synthetic-client-supplied-token",
+            "X-Mondek-Ingress": "synthetic-client-supplied-hop",
+        }
+    admitted = await client.post(path, headers=write_headers, json=write)
     assert admitted.status_code == 200, (
         f"operator acknowledgement {admitted.status_code}"
     )
@@ -377,7 +428,8 @@ async def origin_checks():
 
 
 async def main():
-    await origin_checks()
+    if MODE == "pomerium":
+        await origin_checks()
     async with httpx.AsyncClient(verify=CA, trust_env=False, timeout=10) as client:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(
@@ -391,7 +443,8 @@ async def main():
                 ],
             )
             context, cookies, csrf = await browser_checks(browser, client)
-            await mcp_checks(browser, client, cookies, csrf)
+            if MODE == "pomerium":
+                await mcp_checks(browser, client, cookies, csrf)
             await context.close()
             await browser.close()
 

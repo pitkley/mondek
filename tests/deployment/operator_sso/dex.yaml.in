@@ -17,6 +17,11 @@ staticClients:
   secret: '@OIDC_SECRET@'
   redirectURIs:
   - https://authenticate.sso.test:18443/oauth2/callback
+- id: local-oidc-gateway
+  name: Mondek synthetic OIDC gateway
+  secret: '@OIDC_SECRET@'
+  redirectURIs:
+  - https://mondek.sso.test:18443/oauth2/callback
 staticPasswords:
 - email: allowed@example.test
   username: synthetic-allowed

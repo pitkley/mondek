@@ -108,3 +108,15 @@ After a verified full-page visit, Mondek issues a host-only Secure, HttpOnly, Sa
 ## Pomerium browser sign-in and remote MCP
 
 Use the [Pomerium integration](POMERIUM-OPERATOR-MCP.md) for a shared application hostname with browser SSO and delegated read-only MCP OAuth. The integration uses a private gateway hop and separate browser and MCP credentials.
+
+## OIDC browser sign-in through a gateway
+
+Set `MONDEK_DEPLOYMENT_MODE=true`, `MONDEK_ACCESS_MODE=oidc_gateway` and `MONDEK_PUBLIC_URL` to the external HTTPS origin. Give the gateway a dedicated OIDC browser client. Set `MONDEK_OIDC_ISSUER` to the exact issuer URL from the client's provider, `MONDEK_OIDC_CLIENT_ID` to that client ID and `MONDEK_OIDC_JWKS_URL` to the provider's signing-key URL. The issuer and JWKS URL must use HTTPS and cannot contain credentials, a query or a fragment. Preserve the issuer's path and trailing slash exactly. Mondek verifies RS256 ID tokens carrying the configured client ID as their sole audience and checks that any `azp` claim matches that client ID. [OIDC ID token validation](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation)
+
+The gateway owns interactive login, state and nonce validation, and the explicit operator admission policy. After authenticating a browser session, it replaces incoming `X-Mondek-OIDC-ID-Token` and `X-Mondek-Ingress` headers with the raw ID token from that gateway session and the private `MONDEK_OPERATOR_INGRESS_TOKEN` value. Keep the controller private to that gateway and preserve the external `Host` and HTTPS protocol. Apply the same rules to HTTP and the `/live/websocket` upgrade. Accept only the gateway's stored ID token as operator proof. Disable client bearer login on the browser route, and reserve the OIDC client audience for this integration. Mondek binds its revocable browser session and audit actor to the verified issuer and subject. The separate machine API grants and private MCP transport retain their own credentials.
+
+The [OAuth2 Proxy example](../tests/deployment/operator_sso/oauth2-proxy.yaml.in) uses the pinned 7.15.6 alpha configuration to inject the stored `id_token` and the private hop secret. It enables S256 and nonce validation. The fixture restricts access to an approved synthetic identity, then verifies attribution through real HTTP and LiveView connections. It uses local Dex and Chrome via the same disposable stack as the [Pomerium qualification](POMERIUM-OPERATOR-MCP.md#local-qualification). [OAuth2 Proxy header injection](https://oauth2-proxy.github.io/oauth2-proxy/configuration/alpha-config/#how-to-inject-custom-headers)
+
+```sh
+devenv shell -- bash tests/deployment/operator_sso/run.sh oauth2-proxy
+```

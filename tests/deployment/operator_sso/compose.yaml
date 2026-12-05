@@ -26,6 +26,7 @@ services:
       default:
         aliases: [idp.sso.test]
   pomerium:
+    profiles: [pomerium]
     image: pomerium/pomerium:v0.33.6@sha256:58354b2f45c01dbd8e34b54c1a8db2af07f834cb215f5e8b1cef60f871bce968
     command: ['--config', /tls/pomerium.yaml]
     environment:
@@ -41,5 +42,28 @@ services:
       default:
         aliases: [mondek.sso.test, authenticate.sso.test]
     depends_on: [dex]
+  oauth2-proxy:
+    profiles: [oauth2-proxy]
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+    command:
+      - --alpha-config=/tls/oauth2-proxy.yaml
+      - --redirect-url=https://mondek.sso.test:18443/oauth2/callback
+      - --authenticated-emails-file=/tls/authorized-emails
+      - --skip-provider-button=true
+      - --skip-jwt-bearer-tokens=false
+      - --request-logging=false
+      - --auth-logging=false
+    environment:
+      OAUTH2_PROXY_COOKIE_SECRET: ${MONDEK_SSO_PROXY_COOKIE_SECRET:-}
+    volumes:
+      - ${MONDEK_SSO_WORK:?}/oauth2-proxy.yaml:/tls/oauth2-proxy.yaml:ro
+      - ${MONDEK_SSO_WORK:?}/authorized-emails:/tls/authorized-emails:ro
+      - ${MONDEK_SSO_WORK:?}/operator-hop:/tls/operator-hop:ro
+      - ${MONDEK_SSO_WORK:?}/ca.pem:/tls/ca.pem:ro
+      - ${MONDEK_SSO_WORK:?}/tls.pem:/tls/tls.pem:ro
+      - ${MONDEK_SSO_WORK:?}/tls.key:/tls/tls.key:ro
+    ports: ['127.0.0.1:18443:18443']
+    depends_on: [dex]
+
 volumes:
   postgres_data:
