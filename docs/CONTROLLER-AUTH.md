@@ -119,7 +119,7 @@ After a verified full-page visit, Mondek issues a host-only Secure, HttpOnly, Sa
 
 Put the existing API paths under a more specific Access application with its own AUD and a Service Auth policy for the selected service token. Configure the exact collection and detail paths required by the client. The path policy takes precedence over the root browser policy. The client keeps its URL and authenticates to Access with its service token. The proxy forwards the Access assertion and can strip the original service credentials after Access has authenticated the request. [Cloudflare path precedence](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/) · [Cloudflare service tokens](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/)
 
-Use `MONDEK_MACHINE_API_CONFIG_FILE` to bind the machine application's AUD and service token Client ID to a named API grant. Mondek verifies the team signature and lifetime and matches the single audience and signed `common_name` against this entry. The browser AUD cannot be used in a machine grant. Keep the service token secret at the caller.
+Use `MONDEK_MACHINE_API_CONFIG_FILE` to bind the machine application's AUD and service token Client ID to a named API grant. Mondek verifies the team signature and lifetime and matches the single audience and signed `common_name` against this entry. Cloudflare assertions can express that single audience as a string or a one-element array. The browser AUD cannot be used in a machine grant. Keep the service token secret at the caller. [RFC 7519 §4.1.3](https://www.rfc-editor.org/rfc/rfc7519#section-4.1.3)
 
 ```json
 [

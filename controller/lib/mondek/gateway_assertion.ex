@@ -225,7 +225,12 @@ defmodule Mondek.GatewayAssertion do
 
   defp identity(%{name: "cloudflare", audience: operator_audience}, _, claims) do
     case claims do
-      %{"type" => "app", "aud" => [audience]} when is_binary(audience) ->
+      %{"type" => "app", "aud" => audience}
+      when is_binary(audience) and byte_size(audience) > 0 ->
+        cloudflare_identity(claims, audience, operator_audience)
+
+      %{"type" => "app", "aud" => [audience]}
+      when is_binary(audience) and byte_size(audience) > 0 ->
         cloudflare_identity(claims, audience, operator_audience)
 
       %{"type" => "app"} ->
