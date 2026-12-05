@@ -36,7 +36,7 @@ Start with [operations and bounds](OPERATIONS.md), [check inventory](CHECK-INVEN
 | Acknowledge incidents or plan notification windows | [Acknowledgements](ACKNOWLEDGEMENTS.md), [maintenance](MAINTENANCE.md) and [repeating maintenance](RECURRING-MAINTENANCE.md) |
 | Retire or replace an observer | [Observer lifecycle](OBSERVER-LIFECYCLE.md) |
 | Review configuration history or restore it | [Configuration Git](CONFIGURATION-GIT.md) |
-| Configure operator single sign-on | [Controller authentication](CONTROLLER-AUTH.md#cloudflare-access-browser-sign-in) |
+| Configure operator single sign-on | [Cloudflare Access](CONTROLLER-AUTH.md#cloudflare-access-browser-sign-in) or [Pomerium with remote MCP](POMERIUM-OPERATOR-MCP.md) |
 | Manage history and upgrades | [Retention](RETENTION.md) and [upgrade guide](UPGRADING.md) |
 
 ## Contribute and inspect the implementation

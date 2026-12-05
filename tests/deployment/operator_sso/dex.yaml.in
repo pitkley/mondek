@@ -1,0 +1,28 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+issuer: https://idp.sso.test:18444
+storage:
+  type: memory
+web:
+  https: 0.0.0.0:18444
+  tlsCert: /tls/tls.pem
+  tlsKey: /tls/tls.key
+oauth2:
+  skipApprovalScreen: true
+  passwordConnector: local
+enablePasswordDB: true
+staticClients:
+- id: local-pomerium
+  name: Mondek synthetic proxy
+  secret: '@OIDC_SECRET@'
+  redirectURIs:
+  - https://authenticate.sso.test:18443/oauth2/callback
+staticPasswords:
+- email: allowed@example.test
+  username: synthetic-allowed
+  userID: 8f4fd34e-dc74-4aeb-9869-3cf203c2e9fd
+  hash: '@PASSWORD_HASH@'
+- email: denied@example.test
+  username: synthetic-denied
+  userID: 6b0d7b91-5f94-4025-9d8b-1e4ce6ade5cc
+  hash: '@PASSWORD_HASH@'

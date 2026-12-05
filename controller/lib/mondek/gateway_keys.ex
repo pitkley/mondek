@@ -134,5 +134,23 @@ defmodule Mondek.GatewayKeys do
     end
   end
 
+  defp decode_key(%{
+         "kty" => "EC",
+         "alg" => "ES256",
+         "use" => "sig",
+         "crv" => "P-256",
+         "kid" => kid,
+         "x" => x,
+         "y" => y
+       })
+       when is_binary(kid) and byte_size(kid) in 1..256 and is_binary(x) and is_binary(y) do
+    with {:ok, <<x::binary-size(32)>>} <- Base.url_decode64(x, padding: false),
+         {:ok, <<y::binary-size(32)>>} <- Base.url_decode64(y, padding: false) do
+      [{kid, {:p256, <<4, x::binary, y::binary>>}}]
+    else
+      _ -> []
+    end
+  end
+
   defp decode_key(_), do: []
 end
