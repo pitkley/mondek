@@ -39,11 +39,11 @@
       "scope": "controller",
       "sources": [
         {
-          "integrity": "sha256:510b14482330f1af6490a2fa0efd8d4f1435d1529b165647df22ac0f2df0fa93",
-          "url": "https://repo.hex.pm/tarballs/db_connection-2.10.2.tar"
+          "integrity": "sha256:ff441940bfd9ef5cced632e0e36d4ac823abeb9cae2767203fb9b4ccd1bd83cb",
+          "url": "https://repo.hex.pm/tarballs/db_connection-2.10.3.tar"
         }
       ],
-      "version": "2.10.2"
+      "version": "2.10.3"
     },
     {
       "ecosystem": "hex",
