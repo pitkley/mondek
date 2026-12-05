@@ -1,0 +1,27 @@
+# Envoy Gateway operator sign-in and remote MCP
+
+Envoy Gateway can serve the Mondek operator UI, LiveView and a separate OAuth-protected `/mcp` route on the same HTTPS hostname. Envoy runs the operator browser login and validates MCP access tokens. An external authorization server issues the MCP tokens. The application gateway accepts inbound HTTPS and connects to the private controller origin. [Envoy OIDC authentication](https://gateway.envoyproxy.io/docs/tasks/security/oidc/) · [Envoy JWT authentication](https://gateway.envoyproxy.io/docs/tasks/security/jwt-authentication/)
+
+## Operator sign-in
+
+Use `MONDEK_ACCESS_MODE=oidc_gateway` and the [OIDC gateway settings](CONTROLLER-AUTH.md#oidc-browser-sign-in-through-a-gateway). In the operator route's `SecurityPolicy`, configure a dedicated OIDC browser client and set `oidc.forwardIDToken.header` to `X-Mondek-OIDC-ID-Token`. That feature requires Envoy Gateway 1.9 or later. Leave bearer passthrough disabled. Validate the forwarded ID token in the route policy against the issuer and browser client audience, and allow only approved identities, such as a verified subject or group. Envoy's authorization code flow binds the callback to the browser with signed state and S256 PKCE. Use a provider that enforces the PKCE verifier. [Envoy Gateway 1.9 release notes](https://gateway.envoyproxy.io/news/releases/v1.9/) · [OAuth 2.0 security best practices](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.1.1)
+
+Have the operator route overwrite `X-Mondek-Ingress` from the Secret matching `MONDEK_OPERATOR_INGRESS_TOKEN`. Preserve the external `Host` and HTTPS protocol, and apply the same policy to `/live/websocket`. The example also rejects client `Authorization` headers on operator routes. Mondek independently verifies the ID token and keeps its revocable operator sessions, CSRF checks and verified audit attribution. [Envoy credential injection](https://gateway.envoyproxy.io/docs/tasks/security/credential-injection/)
+
+## Delegated remote MCP
+
+Use an exact `/mcp` route with its own `SecurityPolicy`. Require a bearer access token from the configured authorization server. Pin its issuer and the external `/mcp` resource URI as the audience, and enforce the intended user or scope grant. Extract tokens only from `Authorization`. Serve protected-resource metadata on the application hostname and include its URL in the unauthenticated `401` challenge. The metadata names the authorization server, which can run on a different hostname, and lists the scopes the MCP client should request. Use an OAuth client registration method the intended MCP client supports. [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+
+After successful admission, Envoy overwrites `X-Mondek-Ingress` from a separate Secret matching `MONDEK_MCP_INGRESS_TOKEN` and removes the client bearer and cookies before contacting Mondek. Preserve `Origin` so the transport can reject browser-origin calls. Mondek's existing private MCP ingress accepts that hop secret and serves only read-only tools. Envoy is responsible for MCP user admission. The controller does not receive or verify the MCP user's identity on this ingress. Keep the controller private to the configured gateways and protect the private hop from observers. Reserve separate credentials for runner, machine, policy and Git routes. Keep authorization headers, assertion headers, cookies and login query strings out of proxy and origin logs.
+
+The example uses a dedicated Gateway for Mondek. Install its default-deny `SecurityPolicy` before attaching backend routes. An MCP route without its bearer policy must inherit the deny policy because the injected hop credential is sufficient at the controller. Restrict changes to Gateway and route policies to gateway administrators. Before exposing the listener, verify policy acceptance and confirm that a request without a bearer gets the `401` discovery challenge. The metadata route is explicitly public and returns a fixed response without using a controller backend.
+
+## Local qualification
+
+The [Envoy Gateway fixture](../tests/deployment/operator_sso/envoy.yaml.in) uses Envoy Gateway 1.10.0, Dex for operator SSO and Keycloak 26.8.1 for MCP OAuth. Its two local providers make the browser and MCP roles explicit. The synthetic Keycloak realm uses a pre-registered public MCP client, a loopback callback, S256 PKCE, and an access-token audience mapped to this one `/mcp` URL. Qualify the issuer, entitlement claims and registration method with the target client before deploying. The disposable fixture uses Docker Desktop's `host.docker.internal`, kind 0.33.0, kubectl and Chrome, and starts its own cluster and database. Have `kind` and `kubectl` on the shell path before running it. [Keycloak MCP authorization-server guide](https://www.keycloak.org/securing-apps/mcp-authz-server)
+
+```sh
+devenv shell -- bash tests/deployment/operator_sso/run.sh envoy
+```
+
+The fixture checks approved and denied operator sign-in, a real LiveView join, and the persisted actor of an incident acknowledgement. The MCP SDK follows the `401` challenge, discovers the authorization server, signs in and calls the read-only `list_cases` tool. Requests with operator cookies alone, an unapproved MCP identity, or an MCP bearer on an operator route are denied. Removing the MCP route policy leaves the route attached and the Gateway denies requests before the hop credential is sent.

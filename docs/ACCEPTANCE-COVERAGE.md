@@ -74,6 +74,8 @@ Persistent `start`, `demo`, `parity`, `placement`, `rules`, `grouped`, `coverage
 
 Operator SSO native coverage in `ingress_test.exs` and `operator_auth_test.exs` starts the configured Bandit listener with a local test gateway and signing-key endpoint. The [Pomerium qualification](POMERIUM-OPERATOR-MCP.md#local-qualification) runs a separate local Docker and Chrome workflow against an actual OIDC proxy, identity provider, Mondek listener and OAuth-capable MCP client. Live Cloudflare and Entra checks remain separate rollout gates.
 
+The [Envoy Gateway qualification](ENVOY-OPERATOR-MCP.md#local-qualification) runs in a disposable kind cluster with real browser and MCP clients. It exercises the generic OIDC operator ingress and a separate delegated OAuth route backed by Mondek's existing read-only MCP ingress.
+
 ## Runtime, resources and evidence
 
 An earlier CI qualification run measured a 247-second cold seven-image build and 90–98 seconds with restored caches. Smoke passes in 10m07s including setup, native checks and packaged verification. The full native job passes in 7m26s. All fifteen service acceptance suites pass in 42m01s, but the complete packaged job reaches its 90-minute limit (90m54s including evidence upload/cleanup). Ten browser suites pass; monitoring-loss, parity, bulk, acknowledgements and inventory fail, coverage is interrupted and publishers does not start. Evidence survives cancellation. This is partial hosted qualification, not a passing full run. The saved failures prompted the selected qualification recorded below; do not increase deadlines to conceal contention. These are individual hosted measurements, not guaranteed budgets.

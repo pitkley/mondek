@@ -20,12 +20,14 @@ from cryptography.hazmat.primitives import serialization
 from mcp import ClientSession
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.auth import OAuthClientMetadata
+from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
 from playwright.async_api import async_playwright
 
 ORIGIN = "https://mondek.sso.test:18443"
 RESOURCE = ORIGIN + "/mcp"
 MODE = os.environ["MONDEK_ACCESS_MODE"]
+ENVOY = os.environ.get("MONDEK_SSO_ENVOY") == "1"
+MCP_ISSUER = "https://oauth.sso.test:18445/realms/mondek"
 CALLBACK = "http://127.0.0.1:18888/callback"
 HERE = Path(os.environ["MONDEK_SSO_WORK"])
 CA = ssl.create_default_context(cafile=str(HERE / "ca.pem"))
@@ -46,7 +48,12 @@ cached_resolve = socket.getaddrinfo
 
 def local_resolve(host, *args, **kwargs):
     name = host.decode("ascii") if isinstance(host, bytes) else host
-    if name in {"mondek.sso.test", "authenticate.sso.test", "idp.sso.test"}:
+    if name in {
+        "mondek.sso.test",
+        "authenticate.sso.test",
+        "idp.sso.test",
+        "oauth.sso.test",
+    }:
         host = "127.0.0.1"
     return cached_resolve(host, *args, **kwargs)
 
@@ -81,15 +88,17 @@ def certificate_pin() -> str:
 
 async def sign_in(page, url, email):
     response = await page.goto(url, wait_until="domcontentloaded", timeout=15_000)
-    if urlsplit(page.url).hostname == "idp.sso.test":
-        await page.locator('input[name="login"]').fill(email, timeout=5_000)
+    hostname = urlsplit(page.url).hostname
+    if hostname in {"idp.sso.test", "oauth.sso.test"}:
+        login = "login" if hostname == "idp.sso.test" else "username"
+        await page.locator(f'input[name="{login}"]').fill(email, timeout=5_000)
         await page.locator('input[name="password"]').fill(
             os.environ["MONDEK_SYNTHETIC_PASSWORD"]
         )
         async with page.expect_navigation(
             wait_until="domcontentloaded", timeout=15_000
         ) as nav:
-            await page.locator('button[type="submit"]').click()
+            await page.locator('[type="submit"]').click()
         response = await nav.value
     print(
         "navigation",
@@ -116,10 +125,7 @@ async def oidc_bearer_checks(client, cookies, csrf):
     )
     bearer = "Bearer " + token.json()["id_token"]
     response = await client.get(ORIGIN + "/guide", headers={"Authorization": bearer})
-    assert (
-        response.status_code == 302
-        and urlsplit(response.headers["location"]).hostname == "idp.sso.test"
-    ), "bearer-only HTTP was admitted"
+    assert oidc_bearer_denied(response), "bearer-only HTTP was admitted"
 
     mondek_cookie = next(
         cookie["value"] for cookie in cookies if cookie["name"] == "_mondek"
@@ -136,14 +142,40 @@ async def oidc_bearer_checks(client, cookies, csrf):
             "Cookie": f"_mondek={mondek_cookie}",
         },
     )
-    assert (
-        response.status_code == 302
-        and urlsplit(response.headers["location"]).hostname == "idp.sso.test"
-    ), "bearer and Mondek cookie were admitted to WebSocket"
+    assert oidc_bearer_denied(response), (
+        "bearer and Mondek cookie were admitted to WebSocket"
+    )
+    if ENVOY:
+        forged_headers = {
+            "X-Mondek-OIDC-ID-Token": token.json()["id_token"],
+            "X-Mondek-Ingress": "synthetic-client-supplied-hop",
+        }
+        response = await client.get(ORIGIN + "/guide", headers=forged_headers)
+        assert (
+            response.status_code == 302
+            and urlsplit(response.headers["location"]).hostname == "idp.sso.test"
+        )
     print("browser: valid ID token as bearer denied on HTTP and WebSocket")
 
 
+def oidc_bearer_denied(response):
+    if ENVOY:
+        return response.status_code == 403
+    return (
+        response.status_code == 302
+        and urlsplit(response.headers["location"]).hostname == "idp.sso.test"
+    )
+
+
 async def browser_checks(browser, client):
+    if ENVOY:
+        response = await client.get(ORIGIN + "/guide")
+        assert response.status_code == 302, "Envoy starts browser sign-in"
+        location = urlsplit(response.headers["location"])
+        params = parse_qs(location.query)
+        assert location.hostname == "idp.sso.test" and location.path == "/auth"
+        assert params.get("code_challenge_method") == ["S256"] and params.get("state")
+
     context = await browser.new_context()
     page = await context.new_page()
     sockets = []
@@ -250,8 +282,22 @@ async def with_oauth(browser, email, use_client):
         try:
             line = await reader.readline()
             query = parse_qs(urlsplit(line.decode().split()[1]).query)
-            if not state.done() and "code" in query and "state" in query:
-                state.set_result((query["code"][0], query["state"][0]))
+            if not state.done():
+                if "code" in query and "state" in query:
+                    state.set_result((query["code"][0], query["state"][0]))
+                elif "error" in query:
+                    error = query["error"][0]
+                    known = {
+                        "access_denied",
+                        "invalid_request",
+                        "invalid_scope",
+                        "invalid_target",
+                    }
+                    state.set_exception(
+                        RuntimeError(
+                            f"OAuth callback: {error if error in known else 'authorization error'}"
+                        )
+                    )
             writer.write(
                 b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 15\r\n\r\nLocal OAuth OK."
             )
@@ -263,7 +309,16 @@ async def with_oauth(browser, email, use_client):
     oauth_context = await browser.new_context()
 
     async def redirect(url):
-        assert url.startswith(ORIGIN + "/.pomerium/mcp/authorize?")
+        endpoint = (
+            MCP_ISSUER + "/protocol/openid-connect/auth"
+            if ENVOY
+            else ORIGIN + "/.pomerium/mcp/authorize"
+        )
+        assert url.startswith(endpoint + "?")
+        if ENVOY:
+            params = parse_qs(urlsplit(url).query)
+            assert params["code_challenge_method"] == ["S256"]
+            assert params["resource"] == [RESOURCE]
         response = await sign_in(await oauth_context.new_page(), url, email)
         if response.status == 403:
             raise AuthorizationDenied
@@ -272,6 +327,12 @@ async def with_oauth(browser, email, use_client):
         return await asyncio.wait_for(state, 15)
 
     storage = Storage()
+    if ENVOY:
+        storage.registration = OAuthClientInformationFull(
+            client_id="local-mcp-client",
+            redirect_uris=[CALLBACK],
+            token_endpoint_auth_method="none",
+        )
     auth = OAuthClientProvider(
         RESOURCE,
         OAuthClientMetadata(
@@ -285,10 +346,25 @@ async def with_oauth(browser, email, use_client):
         timeout=30,
     )
 
+    async def trace_request(request):
+        # Leave the query string, the headers and all bodies out of the fixture log.
+        print(
+            "MCP HTTP",
+            request.method,
+            request.url.host,
+            request.url.port,
+            request.url.path,
+            flush=True,
+        )
+
     try:
         async with await asyncio.start_server(read_callback, "127.0.0.1", 18888):
             async with httpx.AsyncClient(
-                verify=CA, trust_env=False, auth=auth, timeout=30
+                verify=CA,
+                trust_env=False,
+                auth=auth,
+                timeout=30,
+                event_hooks={"request": [trace_request]} if ENVOY else None,
             ) as oauth_http:
                 result = await use_client(oauth_http)
     finally:
@@ -312,6 +388,87 @@ async def inspect_mcp(oauth_http):
 
 async def initialize_mcp(oauth_http):
     return await oauth_http.post(RESOURCE, json=INIT, headers=HEADERS)
+
+
+async def envoy_mcp_checks(browser, client, browser_cookies, csrf):
+    challenge = await initialize_mcp(client)
+    metadata_url = ORIGIN + "/.well-known/oauth-protected-resource/mcp"
+    assert challenge.status_code == 401, "Envoy MCP discovery status"
+    assert (
+        challenge.headers["www-authenticate"]
+        == f'Bearer resource_metadata="{metadata_url}"'
+    )
+    assert (await client.get(metadata_url)).json() == {
+        "resource": RESOURCE,
+        "authorization_servers": [MCP_ISSUER],
+        "scopes_supported": ["openid"],
+    }
+    for headers in (
+        {"Cookie": browser_cookies},
+        {"Cookie": browser_cookies, "Authorization": "Bearer invalid"},
+        {"X-Mondek-Ingress": "synthetic-client-supplied-hop"},
+    ):
+        assert (
+            await client.post(RESOURCE, json=INIT, headers=HEADERS | headers)
+        ).status_code == 401
+
+    storage, _ = await with_oauth(browser, "allowed@example.test", inspect_mcp)
+    assert storage.tokens, "delegated MCP authorization code exchange"
+    denied_storage, denied = await with_oauth(
+        browser, "denied@example.test", initialize_mcp
+    )
+    assert denied_storage.tokens and denied.status_code == 403, (
+        "unapproved MCP identity"
+    )
+    bearer = {"Authorization": "Bearer " + storage.tokens.access_token}
+    for extra in ({}, {"Cookie": browser_cookies}):
+        for path in ("/guide", "/api/v1/snapshot", "/mcp/"):
+            assert (
+                await client.get(ORIGIN + path, headers=bearer | extra)
+            ).status_code == 403
+        upgrade = {
+            "Origin": ORIGIN,
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        }
+        query = urlencode({"vsn": "2.0.0", "_csrf_token": csrf})
+        response = await client.get(
+            ORIGIN + "/live/websocket?" + query, headers=bearer | extra | upgrade
+        )
+        assert response.status_code == 403, "MCP bearer on LiveView"
+    response = await client.post(
+        RESOURCE, json=INIT, headers=HEADERS | bearer | {"Origin": ORIGIN}
+    )
+    assert response.status_code == 403, (
+        "MCP rejects browser origins after bearer validation"
+    )
+    response = await client.post(
+        RESOURCE,
+        json=INIT,
+        headers=[
+            *HEADERS.items(),
+            *bearer.items(),
+            ("Authorization", "Bearer invalid"),
+        ],
+    )
+    assert mcp_denied(response), "MCP refuses an ambiguous Authorization header"
+    response = await client.post(
+        RESOURCE + "?" + urlencode({"access_token": storage.tokens.access_token}),
+        json=INIT,
+        headers=HEADERS,
+    )
+    assert response.status_code == 401, "MCP refuses query tokens"
+    controller = "http://127.0.0.1:18500/mcp"
+    direct = await client.post(controller, json=INIT, headers=HEADERS | bearer)
+    assert direct.status_code == 401, "controller refuses the external bearer directly"
+    operator_hop = {"X-Mondek-Ingress": os.environ["MONDEK_OPERATOR_INGRESS_TOKEN"]}
+    direct = await client.post(controller, json=INIT, headers=HEADERS | operator_hop)
+    assert direct.status_code == 403, "controller refuses operator hop on MCP"
+    print(
+        "MCP: OAuth discovery, PKCE sign-in, read-only list_cases and credential isolation"
+    )
 
 
 async def mcp_checks(browser, client, browser_cookies, csrf):
@@ -445,6 +602,8 @@ async def main():
             context, cookies, csrf = await browser_checks(browser, client)
             if MODE == "pomerium":
                 await mcp_checks(browser, client, cookies, csrf)
+            elif ENVOY:
+                await envoy_mcp_checks(browser, client, cookies, csrf)
             await context.close()
             await browser.close()
 
