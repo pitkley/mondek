@@ -32,6 +32,7 @@ defmodule Mondek.MixProject do
       {:ecto_sql, "~> 3.13"},
       {:postgrex, ">= 0.0.0"},
       {:oban, "~> 2.19"},
+      {:mint, "~> 1.7"},
       {:bandit, "~> 1.14.1"},
       {:jason, "~> 1.4"},
       {:decimal, "~> 3.1.2"},

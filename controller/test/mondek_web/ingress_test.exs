@@ -76,16 +76,19 @@ defmodule MondekWeb.IngressTest do
     config = %{"MONDEK_OPERATOR_INGRESS_TOKEN" => @tokens.operator}
     assert Mondek.AccessConfig.load!(%{}, false) == :trusted_installation
 
-    assert_raise RuntimeError, ~r/Ingress tokens require/, fn ->
-      Mondek.AccessConfig.load!(config, true)
+    assert_raise RuntimeError, ~r/Hosted access settings require/, fn ->
+      Mondek.AccessConfig.load!(config, URI.parse("https://mondek.example.test"))
     end
 
     assert_raise RuntimeError, ~r/must be trusted_installation/, fn ->
-      Mondek.AccessConfig.load!(Map.put(config, "MONDEK_ACCESS_MODE", "clouflare"), true)
+      Mondek.AccessConfig.load!(Map.put(config, "MONDEK_ACCESS_MODE", "clouflare"), nil)
     end
 
     assert_raise RuntimeError, ~r/OPERATOR_INGRESS_TOKEN is required/, fn ->
-      Mondek.AccessConfig.load!(%{"MONDEK_ACCESS_MODE" => "cloudflare"}, true)
+      Mondek.AccessConfig.load!(
+        %{"MONDEK_ACCESS_MODE" => "cloudflare"},
+        URI.parse("https://mondek.example.test")
+      )
     end
 
     config = Map.put(config, "MONDEK_ACCESS_MODE", "cloudflare")
@@ -93,7 +96,7 @@ defmodule MondekWeb.IngressTest do
     assert_raise RuntimeError, ~r/Ingress tokens must be distinct/, fn ->
       Mondek.AccessConfig.load!(
         Map.put(config, "MONDEK_MCP_INGRESS_TOKEN", @tokens.operator),
-        true
+        URI.parse("https://mondek.example.test")
       )
     end
   end

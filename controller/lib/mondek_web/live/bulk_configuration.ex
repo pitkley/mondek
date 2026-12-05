@@ -14,33 +14,16 @@ defmodule MondekWeb.BulkConfiguration do
   @impl true
   def mount(socket) do
     {:ok,
-     assign(socket,
+     socket
+     |> MondekWeb.OperatorLive.component()
+     |> assign(
        rows: [],
        enabled: true,
-       selected_rows: %{},
        filters: %{},
        return_to: "/configuration",
-       now: nil,
-       phase: :selection,
-       selection: %{},
-       compatibility: nil,
-       parameter_schema: nil,
-       schema_fingerprint: nil,
-       prepare_token: nil,
-       review_token: nil,
-       draft: %{},
-       draft_error: nil,
-       mixed_fields: [],
-       resolved_fields: [],
-       prepared: nil,
-       preview: nil,
-       receipts: [],
-       progress: nil,
-       page: 1,
-       error: nil,
-       stale_ids: [],
-       notice: nil
-     )}
+       now: nil
+     )
+     |> reset_selection()}
   end
 
   @impl true
@@ -124,12 +107,7 @@ defmodule MondekWeb.BulkConfiguration do
     end
   end
 
-  def handle_event("clear", _params, socket) do
-    {:ok, fresh} = mount(socket)
-
-    {:noreply,
-     assign(fresh, Map.take(socket.assigns, [:id, :rows, :filters, :return_to, :now, :enabled]))}
-  end
+  def handle_event("clear", _params, socket), do: {:noreply, reset_selection(socket)}
 
   def handle_event("remove_affected", _params, socket) do
     selection = Map.drop(socket.assigns.selection, socket.assigns.stale_ids)
@@ -193,7 +171,11 @@ defmodule MondekWeb.BulkConfiguration do
     with true <- form["_review_token"] == socket.assigns.review_token,
          {:ok, typed} <- typed_draft(socket),
          {:ok, saved} <-
-           Monitoring.apply_bulk_configuration(socket.assigns.review_token, typed) do
+           Monitoring.apply_bulk_configuration(
+             socket.assigns.review_token,
+             typed,
+             MondekWeb.OperatorAccess.operator_actor(socket)
+           ) do
       socket =
         assign(socket,
           phase: :saved,
@@ -747,6 +729,31 @@ defmodule MondekWeb.BulkConfiguration do
       prepared: prepared,
       draft: Map.merge(prepared["common_params"], socket.assigns.draft),
       mixed_fields: prepared["mixed_fields"]
+    )
+  end
+
+  defp reset_selection(socket) do
+    assign(socket,
+      selected_rows: %{},
+      phase: :selection,
+      selection: %{},
+      compatibility: nil,
+      parameter_schema: nil,
+      schema_fingerprint: nil,
+      prepare_token: nil,
+      review_token: nil,
+      draft: %{},
+      draft_error: nil,
+      mixed_fields: [],
+      resolved_fields: [],
+      prepared: nil,
+      preview: nil,
+      receipts: [],
+      progress: nil,
+      page: 1,
+      error: nil,
+      stale_ids: [],
+      notice: nil
     )
   end
 

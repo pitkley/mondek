@@ -268,7 +268,10 @@ defmodule MondekWeb.ConfigurationLive do
   defp handle_editor_event("confirm_instance_save", _, socket) do
     review = socket.assigns.instance_review
 
-    case ConfigurationRules.apply_instance(review["review_token"]) do
+    case ConfigurationRules.apply_instance(
+           review["review_token"],
+           MondekWeb.OperatorAccess.operator_actor(socket)
+         ) do
       {:ok, saved} ->
         {:noreply,
          socket
@@ -363,7 +366,11 @@ defmodule MondekWeb.ConfigurationLive do
 
     result =
       if preview && preview["review_token"] == token,
-        do: ConfigurationRules.reset_exception(token),
+        do:
+          ConfigurationRules.reset_exception(
+            token,
+            MondekWeb.OperatorAccess.operator_actor(socket)
+          ),
         else: {:error, :review_required}
 
     case result do

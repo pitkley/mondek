@@ -92,12 +92,14 @@ defmodule Mondek.Correlations do
     end)
   end
 
-  def apply(token, at \\ Monitoring.now()), do: apply_with(token, at, @salt)
+  def apply(token, at \\ Monitoring.now(), actor \\ "Local operator"),
+    do: apply_with(token, at, @salt, actor)
 
   @doc false
-  def apply_provider(token, at), do: apply_with(token, at, @provider_salt)
+  def apply_provider(token, at, actor \\ "Local operator"),
+    do: apply_with(token, at, @provider_salt, actor)
 
-  defp apply_with(token, at, salt) do
+  defp apply_with(token, at, salt, actor) do
     with {:ok, {p, expected}} <- verify(token, salt) do
       transact(fn ->
         hash = fingerprint(p)
@@ -112,7 +114,7 @@ defmodule Mondek.Correlations do
           nil ->
             state = state!(p)
             if state_fingerprint(state) != expected, do: Repo.rollback(:review_changed)
-            id = execute!(p, state, at)
+            id = execute!(p, state, at, actor, nil)
 
             Repo.insert!(%CorrelationReceipt{
               id: p["request_id"],
@@ -367,10 +369,10 @@ defmodule Mondek.Correlations do
       "reason" => "One eligible upstream episode matched an approved dependency."
     }
 
-    execute!(proposal, state!(proposal), at, evidence)
+    execute!(proposal, state!(proposal), at, "Mondek correlation rule", evidence)
   end
 
-  defp execute!(p, s, at, rule_evidence \\ nil) do
+  defp execute!(p, s, at, actor, rule_evidence) do
     destination =
       if p["action"] in ~w(create split) do
         Repo.insert!(%CorrelationCase{
@@ -461,7 +463,7 @@ defmodule Mondek.Correlations do
         case_id: c.id,
         action: p["action"],
         provenance: if(rule_evidence, do: "deterministic_rule", else: "operator"),
-        actor: if(rule_evidence, do: "Mondek correlation rule", else: "Local operator"),
+        actor: actor,
         reason: p["reason"],
         inserted_at: at,
         change:

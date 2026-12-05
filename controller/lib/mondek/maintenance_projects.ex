@@ -72,7 +72,7 @@ defmodule Mondek.MaintenanceProjects do
     end)
   end
 
-  def apply(token, manifest, at \\ nil) do
+  def apply(token, manifest, at \\ nil, actor \\ "Local operator") do
     result =
       Repo.transaction(fn ->
         Maintenance.lock!()
@@ -94,7 +94,7 @@ defmodule Mondek.MaintenanceProjects do
             Maintenance.series_lock_assignments!(rows)
             context = prepare!(manifest, project, review["base"], at)
             if review["state"] != digest(context.public), do: Repo.rollback(:review_changed)
-            persist!(manifest, project, context, token_digest, at)
+            persist!(manifest, project, context, token_digest, at, actor)
         end
       end)
 
@@ -247,10 +247,10 @@ defmodule Mondek.MaintenanceProjects do
     end)
   end
 
-  defp persist!(_manifest, _project, %{changed?: false} = context, _token, _at),
+  defp persist!(_manifest, _project, %{changed?: false} = context, _token, _at, _actor),
     do: context.public
 
-  defp persist!(manifest, project, context, token_digest, at) do
+  defp persist!(manifest, project, context, token_digest, at, actor) do
     id = manifest["project"]
     project = project || Repo.insert!(%Project{id: id, revision: 0})
 
@@ -267,11 +267,12 @@ defmodule Mondek.MaintenanceProjects do
               change.retirement,
               "Updated by maintenance project #{id}",
               owner,
-              at
+              at,
+              actor
             )
 
         if change.prepared do
-          series = MaintenanceSchedules.managed_create!(change.prepared, owner, at)
+          series = MaintenanceSchedules.managed_create!(change.prepared, owner, at, actor)
           attrs = %{series_id: series.id, proposal: wanted[change.key], active: true}
 
           if change.item do

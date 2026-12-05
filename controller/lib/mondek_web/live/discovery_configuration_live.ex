@@ -221,7 +221,8 @@ defmodule MondekWeb.DiscoveryConfigurationLive do
           socket.assigns.reviewed_context,
           socket.assigns.scope,
           socket.assigns.review,
-          socket.assigns.proposal
+          socket.assigns.proposal,
+          MondekWeb.OperatorAccess.operator_actor(socket)
         )
       else
         {:error, :stale}

@@ -14,6 +14,8 @@ defmodule MondekWeb.RuntimeSession do
   end
 
   @impl true
+  def call(%{private: %{plug_session_fetch: _}} = conn, _options), do: conn
+
   def call(conn, options) do
     if Application.get_env(:mondek, :deployment_mode, false) do
       # The deployment profile exposes HTTP only to its private Docker networks.

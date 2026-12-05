@@ -451,7 +451,7 @@ defmodule Mondek.MonitoringLoss do
       )
 
     if incident.acknowledgement_mode do
-      control!(incident, "acknowledgement_ended", "Incident ended: " <> reason, at, %{
+      control!(incident, "acknowledgement_ended", "Incident ended: " <> reason, at, "Mondek", %{
         acknowledgement_mode: "ended",
         acknowledgement_revision: incident.acknowledgement_revision + 1
       })
@@ -612,7 +612,7 @@ defmodule Mondek.MonitoringLoss do
     end
   end
 
-  def acknowledge(id, options, note, at \\ Monitoring.now()) do
+  def acknowledge(id, options, note, at \\ Monitoring.now(), actor \\ "Local operator") do
     with {:ok, _} <- Ecto.UUID.cast(id),
          :ok <- Monitoring.validate_acknowledgement_note(note),
          {:ok, mode, until, revisions} <- Monitoring.acknowledgement_options(options, at) do
@@ -636,6 +636,7 @@ defmodule Mondek.MonitoringLoss do
             if(ended?, do: "acknowledgement_ended", else: "acknowledgement"),
             note,
             at,
+            actor,
             %{
               acknowledgement_mode: if(ended?, do: "ended", else: mode),
               acknowledgement_revision: revision,
@@ -649,7 +650,7 @@ defmodule Mondek.MonitoringLoss do
               acknowledged_until: if(ended?, do: nil, else: until),
               acknowledgement_revision: revision,
               acknowledgement_note: note,
-              acknowledged_by: "Local operator"
+              acknowledged_by: actor
             })
 
           wake!(id)
@@ -664,7 +665,7 @@ defmodule Mondek.MonitoringLoss do
     end
   end
 
-  defp control!(incident, kind, reason, at, attrs) do
+  defp control!(incident, kind, reason, at, actor, attrs) do
     struct(
       Control,
       Map.merge(
@@ -672,7 +673,7 @@ defmodule Mondek.MonitoringLoss do
           monitoring_incident_id: incident.id,
           kind: kind,
           reason: reason,
-          actor: "Local operator",
+          actor: actor,
           inserted_at: at
         },
         attrs

@@ -616,7 +616,12 @@ defmodule MondekWeb.MaintenanceLive do
   def handle_event("save", form, socket) do
     with token when is_binary(token) <- socket.assigns.review_token,
          true <- token == form["_review_token"],
-         {:ok, window} <- apply_proposal(token, socket.assigns.proposal) do
+         {:ok, window} <-
+           apply_proposal(
+             token,
+             socket.assigns.proposal,
+             MondekWeb.OperatorAccess.operator_actor(socket)
+           ) do
       {:noreply,
        socket
        |> put_flash(
@@ -763,7 +768,9 @@ defmodule MondekWeb.MaintenanceLive do
            MaintenanceSchedules.cancel(
              socket.assigns.series["id"],
              preview["review_token"],
-             socket.assigns.cancel_reason
+             socket.assigns.cancel_reason,
+             nil,
+             MondekWeb.OperatorAccess.operator_actor(socket)
            ) do
       series =
         case MaintenanceSchedules.get(series["id"], socket.assigns.series_params) do
@@ -849,7 +856,9 @@ defmodule MondekWeb.MaintenanceLive do
           Maintenance.cancel(
             socket.assigns.window["id"],
             integer(socket.assigns.cancel_revision),
-            socket.assigns.cancel_reason
+            socket.assigns.cancel_reason,
+            nil,
+            MondekWeb.OperatorAccess.operator_actor(socket)
           )
 
     case result do
@@ -1810,10 +1819,10 @@ defmodule MondekWeb.MaintenanceLive do
     end
   end
 
-  defp apply_proposal(token, proposal) do
+  defp apply_proposal(token, proposal, actor) do
     if repeating?(proposal),
-      do: MaintenanceSchedules.apply(token, proposal),
-      else: Maintenance.apply(token, proposal)
+      do: MaintenanceSchedules.apply(token, proposal, nil, actor),
+      else: Maintenance.apply(token, proposal, nil, actor)
   end
 
   defp series_error_message(reason) when reason in [:stale, :review_changed],

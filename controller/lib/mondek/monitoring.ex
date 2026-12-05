@@ -47,8 +47,8 @@ defmodule Mondek.Monitoring do
   def preview_bulk_configuration(token, params, page \\ 1),
     do: Mondek.BulkConfiguration.preview(token, params, page)
 
-  def apply_bulk_configuration(token, params),
-    do: Mondek.BulkConfiguration.apply(token, params)
+  def apply_bulk_configuration(token, params, actor \\ "Local operator"),
+    do: Mondek.BulkConfiguration.apply(token, params, actor)
 
   def bulk_configuration_status(receipts, page \\ 1),
     do: Mondek.BulkConfiguration.status(receipts, page)
@@ -90,13 +90,13 @@ defmodule Mondek.Monitoring do
     do: retire_locked_assignment!(a, reason, "source_removed", "Runner source", at, options)
 
   @doc false
-  def retire_publisher_assignment!(a, reason, at, action \\ "retire"),
+  def retire_publisher_assignment!(a, reason, at, action \\ "retire", actor \\ "Local operator"),
     do:
       retire_locked_assignment!(
         a,
         reason,
         if(action == "replace", do: "publisher_replaced", else: "publisher_retired"),
-        "Local operator",
+        actor,
         at,
         reduce: false
       )
@@ -273,7 +273,7 @@ defmodule Mondek.Monitoring do
     Conditions.lock_keys!(identities ++ extra)
   end
 
-  def retry_notification(id, reason, at \\ now()) do
+  def retry_notification(id, reason, at \\ now(), actor \\ "Local operator") do
     with :ok <- validate_reason(reason), :ok <- validate_notification_id(id) do
       result =
         Repo.transaction(fn ->
@@ -319,7 +319,7 @@ defmodule Mondek.Monitoring do
             monitoring_incident_id: if(context.kind == :monitoring, do: context.incident.id),
             occurrence_id: id,
             kind: "notification_retry",
-            actor: "Local operator",
+            actor: actor,
             reason: String.trim(reason),
             until: at,
             inserted_at: at
@@ -387,9 +387,9 @@ defmodule Mondek.Monitoring do
 
   defp validate_reason(_), do: {:error, {:invalid, "Supply a reason of 1 to 500 bytes."}}
 
-  def save_assignment(id, revision, params, review_token \\ nil) do
+  def save_assignment(id, revision, params, review_token \\ nil, actor \\ "Local operator") do
     result =
-      Mondek.ConfigurationRepository.transaction("ui", fn ->
+      Mondek.ConfigurationRepository.transaction("ui", actor, fn ->
         a = lock_configuration_assignment(id)
 
         cond do
@@ -1228,13 +1228,13 @@ defmodule Mondek.Monitoring do
 
   @last_acknowledgement ~U[9999-12-31 23:59:59.999999Z]
 
-  def acknowledge(id, options, note, at \\ now()) do
+  def acknowledge(id, options, note, at \\ now(), actor \\ "Local operator") do
     if validate_incident_id(id) == :ok and Repo.get(Mondek.ConditionIncident, id),
-      do: Conditions.acknowledge(id, options, note, at),
-      else: acknowledge_result(id, options, note, at)
+      do: Conditions.acknowledge(id, options, note, at, actor),
+      else: acknowledge_result(id, options, note, at, actor)
   end
 
-  defp acknowledge_result(id, options, note, at) do
+  defp acknowledge_result(id, options, note, at, actor) do
     with :ok <- validate_acknowledgement_note(note),
          :ok <- validate_incident_id(id),
          {:ok, mode, until, revisions} <- acknowledgement_options(options, at) do
@@ -1273,7 +1273,7 @@ defmodule Mondek.Monitoring do
                 do: incident.acknowledgement_impacts,
                 else: Enum.map(incident.impacts, & &1["key"])
               ),
-            actor: "Local operator",
+            actor: actor,
             reason: note,
             until: if(ended?, do: at, else: until),
             inserted_at: at
@@ -1286,7 +1286,7 @@ defmodule Mondek.Monitoring do
             acknowledgement_mode: if(ended?, do: nil, else: mode),
             acknowledgement_revision: revision,
             acknowledged_until: if(ended?, do: nil, else: until),
-            acknowledged_by: "Local operator",
+            acknowledged_by: actor,
             acknowledgement_note: note,
             acknowledgement_ceiling: if(ended?, do: nil, else: incident.health),
             acknowledgement_impacts:

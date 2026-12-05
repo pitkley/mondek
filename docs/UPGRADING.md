@@ -6,6 +6,8 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+Operator SSO adds an additive startup migration for revocable browser sessions and actor attribution on new configuration revisions. It does not change runner, evidence or configuration data. For rollback, first restore a restricted trusted-installation ingress and its existing gateway authentication, then remove the hosted SSO settings and select `trusted_installation`. Keep the database and existing state volumes. See [controller request authentication](CONTROLLER-AUTH.md#cloudflare-access-browser-sign-in).
+
 ## Fresh database baseline
 
 The initial database migration creates the current application schema and the pinned Oban schema. It requires a fresh database and refuses a database containing other migration versions. Historical pre-publication installations require a separately reviewed private transition; replacing migration records or pointing a fresh Compose project at an old volume is not an upgrade procedure. The baseline cannot be rolled back destructively through `ecto.rollback`.

@@ -19,7 +19,7 @@ defmodule Mondek.Inventory do
       p = canonical_sustain_inventory(p)
 
       result =
-        Mondek.ConfigurationRepository.transaction("inventory", fn ->
+        Mondek.ConfigurationRepository.transaction("inventory", "Runner source", fn ->
           Mondek.Correlations.lock!(:shared)
           Mondek.ConfigurationRules.lock_source!(p["source_id"])
           rules = Mondek.ConfigurationRules.rules_for(p["source_id"])

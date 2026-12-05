@@ -7,6 +7,7 @@ defmodule Mondek.Application do
     children =
       [
         Mondek.Repo,
+        Mondek.GatewayKeys,
         Mondek.ConfigurationRepositoryBootstrap,
         {Phoenix.PubSub, name: Mondek.PubSub}
       ] ++

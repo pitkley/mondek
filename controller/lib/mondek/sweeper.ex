@@ -26,6 +26,8 @@ defmodule Mondek.Sweeper do
 
     next_count =
       if rem(count, 60) == 0 do
+        Mondek.OperatorSessions.cleanup()
+
         case sweep(Monitoring.now()) do
           {:ok, %{more?: true}} -> 0
           _ -> count + 1

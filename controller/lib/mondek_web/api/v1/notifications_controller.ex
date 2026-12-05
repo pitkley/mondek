@@ -24,5 +24,9 @@ defmodule MondekWeb.API.V1.NotificationsController do
   end
 
   def retry_notification(conn, %{"id" => id} = p),
-    do: respond(conn, Monitoring.retry_notification(id, p["reason"]))
+    do:
+      respond(
+        conn,
+        Monitoring.retry_notification(id, p["reason"], Monitoring.now(), operator_actor(conn))
+      )
 end

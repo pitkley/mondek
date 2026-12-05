@@ -202,7 +202,13 @@ defmodule MondekWeb.PublisherLive do
     with token when is_binary(token) <- socket.assigns.review_token,
          true <- not socket.assigns.review_stale,
          true <- token == form["_review_token"] and proposal == socket.assigns.proposal,
-         {:ok, receipt} <- PublisherLifecycle.apply(token, proposal) do
+         {:ok, receipt} <-
+           PublisherLifecycle.apply(
+             token,
+             proposal,
+             nil,
+             MondekWeb.OperatorAccess.operator_actor(socket)
+           ) do
       socket =
         socket
         |> clear_review()

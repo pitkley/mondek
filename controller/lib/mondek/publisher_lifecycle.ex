@@ -102,7 +102,7 @@ defmodule Mondek.PublisherLifecycle do
     end)
   end
 
-  def apply(token, proposal, at \\ nil) do
+  def apply(token, proposal, at \\ nil, actor \\ "Local operator") do
     result =
       Repo.transaction(fn ->
         Mondek.Correlations.lock!(:shared)
@@ -145,7 +145,8 @@ defmodule Mondek.PublisherLifecycle do
                         assignment,
                         p["reason"],
                         at,
-                        p["action"]
+                        p["action"],
+                        actor
                       )
 
                 Conditions.reduce!(Enum.map(state.groups, & &1.id), at)
@@ -186,7 +187,7 @@ defmodule Mondek.PublisherLifecycle do
                 lifecycle_revision: changed.lifecycle_revision,
                 action: p["action"],
                 reason: p["reason"],
-                actor: "Local operator",
+                actor: actor,
                 successor_id: successor && successor.id,
                 review_digest: digest,
                 proposal: p,

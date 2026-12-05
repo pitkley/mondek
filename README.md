@@ -5,7 +5,7 @@ Mondek is code-driven monitoring: write Python checks that describe what matters
 > [!WARNING]
 > Mondek is experimental software that has seen only limited testing so far. It was implemented almost entirely by modern AI coding agents. Evaluate it alongside your existing monitoring before relying on it.
 
-Mondek has no built-in user authentication or permission management. Use it on loopback or behind an [authenticated gateway with direct origin access blocked](docs/CONTROLLER-AUTH.md); admitted operators share full access. The experimental alpha assumes trusted operators and runners.
+Run Mondek on loopback or behind an [authenticated gateway with direct origin access blocked](docs/CONTROLLER-AUTH.md). Reviewed builds from the current source can verify Cloudflare Access browser sign-in. The published 0.0.11 image relies on its outer gateway for authentication. Admitted operators share full access.
 
 A **Mondek server** stores results, tracks incidents and delivers notifications. **Runners** load your monitoring project and execute its checks independently near the systems they observe. A check can produce several results, and your project can use ordinary Python libraries and abstractions. See [how the pieces fit together](docs/CONCEPTS.md).
 

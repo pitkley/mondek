@@ -121,15 +121,20 @@ defmodule Mondek.Maintenance do
   def series_state(rows, windows), do: state(rows, windows, nil)
 
   @doc false
-  def insert_series_window!(p, resolved, series_id, at) do
+  def insert_series_window!(p, resolved, series_id, at, actor \\ "Mondek") do
     p = Map.merge(p, Map.take(resolved, ~w(starts_local ends_local)))
 
     window =
       candidate!(p, nil, at, resolved)
-      |> Map.merge(%{id: resolved["id"], series_id: series_id, series_index: resolved["index"]})
+      |> Map.merge(%{
+        id: resolved["id"],
+        series_id: series_id,
+        series_index: resolved["index"],
+        actor: actor
+      })
       |> Repo.insert!()
 
-    event!(window, "created", window.reason, at)
+    event!(window, "created", window.reason, at, actor)
     window
   end
 
@@ -149,19 +154,19 @@ defmodule Mondek.Maintenance do
   def series_lock_scope!(window), do: lock_scope!(scope(window))
 
   @doc false
-  def cancel_series_window!(window, reason, at) do
+  def cancel_series_window!(window, reason, at, actor \\ "Local operator") do
     window = Repo.get!(MaintenanceWindow, window.id)
 
     window =
       Monitoring.change(window, %{
         revision: window.revision + 1,
         cancelled_at: at,
-        cancelled_by: "Local operator",
+        cancelled_by: actor,
         cancellation_reason: reason,
         updated_at: at
       })
 
-    event!(window, "cancelled", reason, at)
+    event!(window, "cancelled", reason, at, actor)
     window
   end
 
@@ -372,7 +377,7 @@ defmodule Mondek.Maintenance do
     end)
   end
 
-  def apply(token, proposal, at \\ nil) do
+  def apply(token, proposal, at \\ nil, actor \\ "Local operator") do
     with {:ok, review} <- verify(token) do
       result =
         Repo.transaction(fn ->
@@ -392,7 +397,7 @@ defmodule Mondek.Maintenance do
           validate_scope!(p, current)
           lock_assignments!(review_rows!(struct(MaintenanceWindow, atom_scope(p))))
           at = at || Monitoring.now()
-          candidate = candidate!(p, current, at, review["resolved"])
+          candidate = %{candidate!(p, current, at, review["resolved"]) | actor: actor}
           rows = review_rows!(candidate)
           lock_assignments!(rows)
           rows = review_rows!(candidate)
@@ -411,13 +416,14 @@ defmodule Mondek.Maintenance do
               do: Monitoring.change(current, attrs),
               else: Repo.insert!(%{candidate | id: review["window_id"]})
 
-          event!(window, if(current, do: "updated", else: "created"), window.reason, at)
+          event!(window, if(current, do: "updated", else: "created"), window.reason, at, actor)
 
           Mondek.MaintenanceSchedules.child_changed!(
             window,
             "occurrence_updated",
             window.reason,
-            at
+            at,
+            actor
           )
 
           wake!(window)
@@ -429,7 +435,7 @@ defmodule Mondek.Maintenance do
     end
   end
 
-  def cancel(id, revision, reason, at \\ nil) do
+  def cancel(id, revision, reason, at \\ nil, actor \\ "Local operator") do
     with :ok <- note(reason) do
       result =
         Repo.transaction(fn ->
@@ -449,18 +455,19 @@ defmodule Mondek.Maintenance do
             Monitoring.change(window, %{
               revision: window.revision + 1,
               cancelled_at: at,
-              cancelled_by: "Local operator",
+              cancelled_by: actor,
               cancellation_reason: reason,
               updated_at: at
             })
 
-          event!(window, "cancelled", reason, at)
+          event!(window, "cancelled", reason, at, actor)
 
           Mondek.MaintenanceSchedules.child_changed!(
             window,
             "occurrence_cancelled",
             reason,
-            at
+            at,
+            actor
           )
 
           wake!(window)
@@ -1297,13 +1304,13 @@ defmodule Mondek.Maintenance do
     )
   end
 
-  defp event!(w, kind, reason, at),
+  defp event!(w, kind, reason, at, actor),
     do:
       Repo.insert!(%MaintenanceEvent{
         window_id: w.id,
         revision: w.revision,
         kind: kind,
-        actor: "Local operator",
+        actor: actor,
         reason: reason,
         snapshot: Monitoring.public(w),
         inserted_at: at

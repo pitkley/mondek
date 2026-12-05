@@ -700,7 +700,7 @@ defmodule Mondek.Conditions do
     :ok
   end
 
-  def acknowledge(id, options, note, at \\ Monitoring.now()) do
+  def acknowledge(id, options, note, at \\ Monitoring.now(), actor \\ "Local operator") do
     with {:ok, _} <- Ecto.UUID.cast(id),
          :ok <- Monitoring.validate_acknowledgement_note(note),
          {:ok, mode, until, revisions} <- Monitoring.acknowledgement_options(options, at) do
@@ -736,7 +736,7 @@ defmodule Mondek.Conditions do
               if(ended?, do: group.acknowledgement_ceiling, else: group.health),
             acknowledgement_impacts:
               if(ended?, do: group.acknowledgement_impacts, else: impact_keys(group.impacts)),
-            actor: "Local operator",
+            actor: actor,
             reason: note,
             until: if(ended?, do: at, else: until),
             inserted_at: at
@@ -747,7 +747,7 @@ defmodule Mondek.Conditions do
               acknowledgement_mode: if(ended?, do: nil, else: mode),
               acknowledgement_revision: revision,
               acknowledged_until: if(ended?, do: nil, else: until),
-              acknowledged_by: "Local operator",
+              acknowledged_by: actor,
               acknowledgement_note: note,
               acknowledgement_ceiling: if(ended?, do: nil, else: group.health),
               acknowledgement_impacts: if(ended?, do: [], else: impact_keys(group.impacts))

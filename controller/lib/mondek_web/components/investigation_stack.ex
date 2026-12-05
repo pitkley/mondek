@@ -45,9 +45,12 @@ defmodule MondekWeb.InvestigationStack do
   ]
 
   @impl true
-  def mount(socket),
-    do:
-      {:ok, assign(socket, states: %{}, trail: [], root: nil, context: nil, limit_reached: false)}
+  def mount(socket) do
+    {:ok,
+     socket
+     |> MondekWeb.OperatorLive.component()
+     |> assign(states: %{}, trail: [], root: nil, context: nil, limit_reached: false)}
+  end
 
   @impl true
   def update(assigns, socket) do
@@ -238,7 +241,11 @@ defmodule MondekWeb.InvestigationStack do
          %{"request" => request_id}
        ) do
     message =
-      case CorrelationProviderDecisions.apply(token) do
+      case CorrelationProviderDecisions.apply(
+             token,
+             nil,
+             MondekWeb.OperatorAccess.operator_actor(socket)
+           ) do
         {:ok, _} -> "Reviewed grouping applied."
         {:error, reason} -> provider_error(reason)
       end
@@ -357,7 +364,11 @@ defmodule MondekWeb.InvestigationStack do
          %{"request" => request}
        ) do
     {state, message} =
-      case CorrelationRelationships.apply(token) do
+      case CorrelationRelationships.apply(
+             token,
+             Monitoring.now(),
+             MondekWeb.OperatorAccess.operator_actor(socket)
+           ) do
         {:ok, _} ->
           {InvestigationEntity.refresh(state, socket.assigns.now, socket.assigns.params),
            "Relationship updated."}
@@ -397,7 +408,13 @@ defmodule MondekWeb.InvestigationStack do
     apply_result(
       socket,
       state,
-      PreviewIncidentControls.retry(detail, state.retry_drafts, id, reason)
+      PreviewIncidentControls.retry(
+        detail,
+        state.retry_drafts,
+        id,
+        reason,
+        MondekWeb.OperatorAccess.operator_actor(socket)
+      )
     )
   end
 
@@ -458,7 +475,18 @@ defmodule MondekWeb.InvestigationStack do
          params
        )
        when is_map(review),
-       do: apply_result(socket, state, PreviewIncidentControls.save(kind, id, review, params))
+       do:
+         apply_result(
+           socket,
+           state,
+           PreviewIncidentControls.save(
+             kind,
+             id,
+             review,
+             params,
+             MondekWeb.OperatorAccess.operator_actor(socket)
+           )
+         )
 
   defp operate(socket, %{review: review, identity: {kind, id}} = state, "end_acknowledgement", _)
        when is_map(review),
@@ -466,7 +494,13 @@ defmodule MondekWeb.InvestigationStack do
          apply_result(
            socket,
            state,
-           PreviewIncidentControls.finish(kind, id, review, state.data.incident)
+           PreviewIncidentControls.finish(
+             kind,
+             id,
+             review,
+             state.data.incident,
+             MondekWeb.OperatorAccess.operator_actor(socket)
+           )
          )
 
   defp operate(socket, state, "edit_retry_delivery", %{"_id" => id, "reason" => reason}) do
@@ -486,7 +520,13 @@ defmodule MondekWeb.InvestigationStack do
       apply_result(
         socket,
         state,
-        PreviewIncidentControls.retry(state.data.detail, state.retry_drafts, id, reason)
+        PreviewIncidentControls.retry(
+          state.data.detail,
+          state.retry_drafts,
+          id,
+          reason,
+          MondekWeb.OperatorAccess.operator_actor(socket)
+        )
       )
 
   defp operate(socket, _state, _event, _params), do: socket

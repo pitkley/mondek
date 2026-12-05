@@ -9,8 +9,12 @@ defmodule MondekWeb.Endpoint do
     signing_salt: "local-slice",
     same_site: "Lax"
   ]
-  socket "/live", Phoenix.LiveView.Socket,
-    websocket: [connect_info: [session: @session_options]],
+  def session_options, do: @session_options
+
+  def socket_session_options, do: Keyword.put(@session_options, :store, MondekWeb.SocketSession)
+
+  socket "/live", MondekWeb.OperatorSocket,
+    websocket: [connect_info: [session: {__MODULE__, :socket_session_options, []}]],
     longpoll: false
 
   plug Plug.Static, at: "/", from: :mondek, gzip: false, only: ~w(assets images favicon.ico)

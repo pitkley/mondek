@@ -10,7 +10,7 @@ The order is a partial order, not a requirement to acquire every lock for every 
 
 | Lock/domain | Rule when used together | Implementation |
 | --- | --- | --- |
-| Configuration repository, advisory `774020` | Outermost for configuration writers, inventory reconciliation and policy planning. Before catalogue/source/runner/assignment locks. Never enter a journalled writer while already holding a lower lock. Unrelated measurement ingestion does not take it. | `ConfigurationRepository.transaction/2`, `accept_push/2`, `lock!/0` |
+| Configuration repository, advisory `774020` | Outermost for configuration writers, inventory reconciliation and policy planning. Before catalogue/source/runner/assignment locks. Never enter a journalled writer while already holding a lower lock. Unrelated measurement ingestion does not take it. | `ConfigurationRepository.transaction/3`, `accept_push/2`, `lock!/0` |
 | Maintenance gate, advisory `774009` | First for maintenance edits, dispatch admission, monitoring sweeps and retention. Edits take exclusive; readers of a delivery gate take shared. Do not acquire it after assignment/condition/loss locks. | `Maintenance.lock!/1` |
 | Correlation topology, advisory `774021` | After any configuration repository or maintenance gate, before any source/runner/assignment/condition locks. Measurement ingestion, inventory, publisher retirement, retention and delivery take shared. Topology edits, rule/override mutations and automatic grouping take exclusive. | `Correlations.lock!/1`, `CorrelationGrouping.evaluate/2` |
 | Configuration catalog, advisory `774008` | Rule/policy catalog mutations take it before source locks. Other mutations do not require the catalog lock. | `ConfigurationRules`, `ConfigurationPolicy` |

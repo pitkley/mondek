@@ -46,7 +46,11 @@ defmodule MondekWeb.API.V1.ConfigurationController do
     do: respond(conn, Mondek.SchemaMigrationPreview.preview(conn.body_params, p["page"] || 1))
 
   def policy_apply(conn, p),
-    do: respond(conn, Mondek.ConfigurationPolicy.apply(p["review_token"], p["manifest"]))
+    do:
+      respond(
+        conn,
+        Mondek.ConfigurationPolicy.apply(p["review_token"], p["manifest"], operator_actor(conn))
+      )
 
   def policy_export(conn, p),
     do: respond(conn, Mondek.ConfigurationPolicy.export(p["project"]))
@@ -63,13 +67,21 @@ defmodule MondekWeb.API.V1.ConfigurationController do
     do: respond(conn, Mondek.ConfigurationRules.preview(p["proposal"], p["page"] || 1))
 
   def rule_apply(conn, p),
-    do: respond(conn, Mondek.ConfigurationRules.apply(p["review_token"], p["proposal"]))
+    do:
+      respond(
+        conn,
+        Mondek.ConfigurationRules.apply(p["review_token"], p["proposal"], operator_actor(conn))
+      )
 
   def exception_preview(conn, %{"id" => id} = p),
     do: respond(conn, Mondek.ConfigurationRules.preview_reset(id, integer(p["revision"])))
 
   def exception_reset(conn, p),
-    do: respond(conn, Mondek.ConfigurationRules.reset_exception(p["review_token"]))
+    do:
+      respond(
+        conn,
+        Mondek.ConfigurationRules.reset_exception(p["review_token"], operator_actor(conn))
+      )
 
   def bulk_select(conn, p),
     do: respond(conn, Monitoring.select_bulk_configuration(p["filters"] || %{}))
@@ -85,7 +97,11 @@ defmodule MondekWeb.API.V1.ConfigurationController do
       )
 
   def bulk_apply(conn, p),
-    do: respond(conn, Monitoring.apply_bulk_configuration(p["review_token"], p["params"]))
+    do:
+      respond(
+        conn,
+        Monitoring.apply_bulk_configuration(p["review_token"], p["params"], operator_actor(conn))
+      )
 
   def bulk_status(conn, p),
     do: respond(conn, Monitoring.bulk_configuration_status(p["receipts"], p["page"] || 1))
