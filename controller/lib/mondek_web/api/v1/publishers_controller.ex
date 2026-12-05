@@ -46,5 +46,14 @@ defmodule MondekWeb.API.V1.PublishersController do
       )
 
   def publisher_apply(conn, p),
-    do: respond(conn, Mondek.PublisherLifecycle.apply(p["review_token"], p["proposal"]))
+    do:
+      respond(
+        conn,
+        Mondek.PublisherLifecycle.apply(
+          p["review_token"],
+          p["proposal"],
+          nil,
+          operator_actor(conn)
+        )
+      )
 end

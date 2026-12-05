@@ -80,7 +80,7 @@ defmodule Mondek.MaintenanceSchedules do
     end)
   end
 
-  def apply(token, proposal, at \\ nil) do
+  def apply(token, proposal, at \\ nil, actor \\ "Local operator") do
     result =
       Repo.transaction(fn ->
         review = verify!(token, "create")
@@ -97,7 +97,7 @@ defmodule Mondek.MaintenanceSchedules do
 
         verify!(token, "create")
 
-        series = create!(review["id"], p, windows, expanded["timezone_version"], at)
+        series = create!(review["id"], p, windows, expanded["timezone_version"], at, %{}, actor)
         Maintenance.series_wake!(scope)
         detail(series, %{}, at)
       end)
@@ -130,9 +130,9 @@ defmodule Mondek.MaintenanceSchedules do
   end
 
   @doc false
-  def managed_create!(prepared, owner, at) do
+  def managed_create!(prepared, owner, at, actor \\ "Policy automation") do
     windows = Enum.map(prepared.windows, &Map.put(&1, "id", Ecto.UUID.generate()))
-    create!(Ecto.UUID.generate(), prepared.proposal, windows, prepared.version, at, owner)
+    create!(Ecto.UUID.generate(), prepared.proposal, windows, prepared.version, at, owner, actor)
   end
 
   @doc false
@@ -227,9 +227,9 @@ defmodule Mondek.MaintenanceSchedules do
   end
 
   @doc false
-  def managed_retire!(plan, reason, owner, at) do
+  def managed_retire!(plan, reason, owner, at, actor \\ "Policy automation") do
     series = plan.series
-    cancelled = Enum.map(plan.upcoming, &Maintenance.cancel_series_window!(&1, reason, at))
+    cancelled = Enum.map(plan.upcoming, &Maintenance.cancel_series_window!(&1, reason, at, actor))
     attrs = %{revision: series.revision + 1, updated_at: at}
 
     attrs =
@@ -247,18 +247,19 @@ defmodule Mondek.MaintenanceSchedules do
         "window_ids" => Enum.map(cancelled, & &1.id),
         "count" => length(cancelled)
       }),
-      at
+      at,
+      actor
     )
   end
 
-  defp create!(id, proposal, windows, version, at, owner \\ %{}) do
+  defp create!(id, proposal, windows, version, at, owner, actor) do
     series =
       %MaintenanceSeries{
         id: id,
         revision: 1,
         name: proposal["name"],
         reason: proposal["reason"],
-        actor: "Local operator",
+        actor: actor,
         proposal: proposal,
         resolved_windows: windows,
         tzdata_version: version,
@@ -269,14 +270,17 @@ defmodule Mondek.MaintenanceSchedules do
       |> Repo.insert!()
 
     ordinary = Map.delete(proposal, "recurrence")
-    children = Enum.map(windows, &Maintenance.insert_series_window!(ordinary, &1, series.id, at))
+
+    children =
+      Enum.map(windows, &Maintenance.insert_series_window!(ordinary, &1, series.id, at, actor))
 
     event!(
       series,
       "created",
       series.reason,
       Map.merge(owner, %{"window_ids" => Enum.map(children, & &1.id), "count" => length(children)}),
-      at
+      at,
+      actor
     )
 
     series
@@ -417,7 +421,7 @@ defmodule Mondek.MaintenanceSchedules do
     end)
   end
 
-  def cancel(id, token, reason, at \\ nil) do
+  def cancel(id, token, reason, at \\ nil, actor \\ "Local operator") do
     result =
       Repo.transaction(fn ->
         review = verify!(token, "cancel")
@@ -432,7 +436,7 @@ defmodule Mondek.MaintenanceSchedules do
           do: Repo.rollback(:review_changed)
 
         verify!(token, "cancel")
-        cancelled = Enum.map(upcoming, &Maintenance.cancel_series_window!(&1, reason, at))
+        cancelled = Enum.map(upcoming, &Maintenance.cancel_series_window!(&1, reason, at, actor))
         attrs = %{revision: series.revision + 1, updated_at: at}
 
         attrs =
@@ -447,7 +451,8 @@ defmodule Mondek.MaintenanceSchedules do
           "upcoming_cancelled",
           reason,
           %{"window_ids" => Enum.map(cancelled, & &1.id), "count" => length(cancelled)},
-          at
+          at,
+          actor
         )
 
         # Every member has the same immutable scope; one wake preserves existing
@@ -461,9 +466,9 @@ defmodule Mondek.MaintenanceSchedules do
   end
 
   @doc false
-  def child_changed!(%{series_id: nil}, _, _, _), do: :ok
+  def child_changed!(%{series_id: nil}, _, _, _, _), do: :ok
 
-  def child_changed!(window, kind, reason, at) do
+  def child_changed!(window, kind, reason, at, actor) do
     # Ordinary window mutations already hold the exclusive maintenance gate.
     series = find!(window.series_id)
     series = Monitoring.change(series, %{revision: series.revision + 1, updated_at: at})
@@ -480,7 +485,8 @@ defmodule Mondek.MaintenanceSchedules do
         "ends_at" => Monitoring.iso(window.ends_at),
         "cancelled_at" => Monitoring.iso(window.cancelled_at)
       },
-      at
+      at,
+      actor
     )
   end
 
@@ -1009,13 +1015,13 @@ defmodule Mondek.MaintenanceSchedules do
         do: Repo.get(MaintenanceSeries, id)
       ) || Repo.rollback(:not_found)
 
-  defp event!(series, kind, reason, snapshot, at),
+  defp event!(series, kind, reason, snapshot, at, actor),
     do:
       Repo.insert!(%MaintenanceSeriesEvent{
         series_id: series.id,
         revision: series.revision,
         kind: kind,
-        actor: "Local operator",
+        actor: actor,
         reason: reason,
         snapshot: snapshot,
         inserted_at: at

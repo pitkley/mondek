@@ -289,7 +289,10 @@ defmodule MondekWeb.ConfigurationRepositoryLive do
                   {Enum.join(entry.names, ", ")}{if entry.changed_count > 3, do: ", …"}
                 </div>
               </td>
-              <td data-label="Channel">{channel(entry.channel)}</td><td
+              <td data-label="Channel">
+                {channel(entry.channel)}
+                <small :if={entry.actor} title={entry.actor}>{entry.actor}</small>
+              </td><td
                 data-label="Saved"
                 class="repository-time"
               >

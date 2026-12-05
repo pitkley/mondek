@@ -56,7 +56,8 @@ defmodule MondekWeb.API.V1.IncidentsController do
              id,
              Map.drop(p, ["id", "note"]),
              p["note"] || "Acknowledged locally",
-             at
+             at,
+             operator_actor(conn)
            ) do
         {:ok, incident} ->
           {:ok,

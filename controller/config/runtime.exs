@@ -170,7 +170,7 @@ else
     do: config(:mondek, MondekWeb.Endpoint, check_origin: false)
 end
 
-config :mondek, :access, Mondek.AccessConfig.load!(settings, deployment?)
+config :mondek, :access, Mondek.AccessConfig.load!(settings, public_uri)
 
 notification_adapter =
   case env.(

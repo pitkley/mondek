@@ -47,7 +47,6 @@ defmodule Mondek.CorrelationRelationships do
   @salt "secondary-relationship-review-v1"
   @page_size 20
   @limit 16
-  @actor "Local operator"
 
   def preview(proposal, at \\ Monitoring.now()) do
     transaction(fn ->
@@ -66,9 +65,9 @@ defmodule Mondek.CorrelationRelationships do
     end)
   end
 
-  def apply(token, at \\ Monitoring.now())
+  def apply(token, at \\ Monitoring.now(), actor \\ "Local operator")
 
-  def apply(token, at) when is_binary(token) do
+  def apply(token, at, actor) when is_binary(token) do
     case Phoenix.Token.verify(MondekWeb.Endpoint, @salt, token, max_age: 900) do
       {:ok, {p, expected}} ->
         transaction(fn ->
@@ -81,7 +80,7 @@ defmodule Mondek.CorrelationRelationships do
             nil ->
               {matches, history, _relationship} = review!(p, :apply)
               if fingerprint({matches, history}) != expected, do: Repo.rollback(:review_changed)
-              row = execute!(p, matches, at)
+              row = execute!(p, matches, at, actor)
 
               Repo.insert!(%CorrelationRelationshipReceipt{
                 id: p["request_id"],
@@ -108,7 +107,7 @@ defmodule Mondek.CorrelationRelationships do
     end
   end
 
-  def apply(_, _), do: {:error, :invalid_review}
+  def apply(_, _, _), do: {:error, :invalid_review}
 
   defp transaction(fun),
     do:
@@ -268,12 +267,12 @@ defmodule Mondek.CorrelationRelationships do
     {row.matches, row.id, item({row, "open", "open"})}
   end
 
-  defp execute!(%{"action" => "add", "subject" => s, "target" => t} = p, matches, at) do
+  defp execute!(%{"action" => "add", "subject" => s, "target" => t} = p, matches, at, actor) do
     struct!(CorrelationRelationship, %{
       endpoint_field(:subject, s["type"]) => s["id"],
       endpoint_field(:target, t["type"]) => t["id"],
       dimension: p["dimension"],
-      actor: @actor,
+      actor: actor,
       reason: p["reason"],
       inserted_at: at,
       matches: matches
@@ -281,13 +280,13 @@ defmodule Mondek.CorrelationRelationships do
     |> Repo.insert!()
   end
 
-  defp execute!(p, _, at) do
+  defp execute!(p, _, at, actor) do
     row = Repo.get!(CorrelationRelationship, p["relationship_id"])
     removed_at = if DateTime.before?(at, row.inserted_at), do: row.inserted_at, else: at
 
     Ecto.Changeset.change(row,
       removed_at: removed_at,
-      removed_by: @actor,
+      removed_by: actor,
       removal_reason: p["reason"]
     )
     |> Repo.update!()

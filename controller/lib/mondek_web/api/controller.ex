@@ -9,6 +9,8 @@ defmodule MondekWeb.API.Controller do
       import MondekWeb.API.Response
       plug OpenApiSpex.Plug.PutApiSpec, module: MondekWeb.API.ApiSpec
       plug MondekWeb.API.Validate
+
+      import MondekWeb.OperatorAccess, only: [operator_actor: 1]
     end
   end
 end

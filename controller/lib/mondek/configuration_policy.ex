@@ -59,9 +59,9 @@ defmodule Mondek.ConfigurationPolicy do
     end)
   end
 
-  def apply(token, manifest) do
+  def apply(token, manifest, actor \\ "Policy automation") do
     result =
-      Mondek.ConfigurationRepository.transaction("policy", fn ->
+      Mondek.ConfigurationRepository.transaction("policy", actor, fn ->
         manifest = validate_manifest!(manifest)
         if not is_binary(token) or byte_size(token) > 131_072, do: Repo.rollback(:invalid_review)
         # The catalog lock also serializes competing project applies and rule creation.

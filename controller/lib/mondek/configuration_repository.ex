@@ -15,7 +15,12 @@ defmodule Mondek.ConfigurationRepository do
   @lock 774_020
   @rule_fields ~w(name source_id parameter_contract environment target_kind target_key priority enabled parameter_schema params managed_project managed_key)a
 
-  def transaction(channel, fun) do
+  def transaction("ui", fun), do: transaction("ui", "Local operator", fun)
+  def transaction("policy", fun), do: transaction("policy", "Policy automation", fun)
+  def transaction("inventory", fun), do: transaction("inventory", "Runner source", fun)
+  def transaction(channel, fun), do: transaction(channel, "Mondek", fun)
+
+  def transaction(channel, actor, fun) do
     if Process.get(__MODULE__) do
       Repo.transaction(fun)
     else
@@ -31,7 +36,7 @@ defmodule Mondek.ConfigurationRepository do
 
           if before != after_files do
             if channel != "policy", do: advance_projects!(before, after_files)
-            record!(after_files, channel, "#{channel}: update configuration")
+            record!(after_files, channel, "#{channel}: update configuration", actor)
           end
 
           result
@@ -74,7 +79,9 @@ defmodule Mondek.ConfigurationRepository do
           candidate.objects,
           candidate.files,
           "git",
-          "Accept Git configuration push"
+          "Accept Git configuration push",
+          DateTime.utc_now(),
+          "Shared Git credential"
         )
 
         %{head: candidate.head}
@@ -124,11 +131,18 @@ defmodule Mondek.ConfigurationRepository do
 
   def history(limit \\ 25) do
     Repo.query!(
-      "SELECT head,parent,channel,message,inserted_at FROM configuration_revisions ORDER BY id DESC LIMIT $1",
+      "SELECT head,parent,channel,message,inserted_at,actor FROM configuration_revisions ORDER BY id DESC LIMIT $1",
       [min(max(limit, 1), 100)]
     ).rows
-    |> Enum.map(fn [head, parent, channel, message, at] ->
-      %{head: head, parent: parent, channel: channel, message: message, inserted_at: at}
+    |> Enum.map(fn [head, parent, channel, message, at, actor] ->
+      %{
+        head: head,
+        parent: parent,
+        channel: channel,
+        message: message,
+        inserted_at: at,
+        actor: actor
+      }
     end)
   end
 
@@ -148,7 +162,7 @@ defmodule Mondek.ConfigurationRepository do
         [Ecto.UUID.dump!(Ecto.UUID.generate())]
       )
 
-      record!(snapshot!(), "migration", "Import existing controller configuration")
+      record!(snapshot!(), "migration", "Import existing controller configuration", "Mondek")
     end
   end
 
@@ -202,15 +216,15 @@ defmodule Mondek.ConfigurationRepository do
     |> Map.put("mondek.json", ConfigurationObjects.json(%{"version" => 1}))
   end
 
-  def record!(files, channel, message) do
+  defp record!(files, channel, message, actor) do
     parent = head!()
     at = DateTime.utc_now()
     {head, objects} = ConfigurationObjects.commit(files, parent, message, at)
-    persist!(head, parent, objects, files, channel, message, at)
+    persist!(head, parent, objects, files, channel, message, at, actor)
     head
   end
 
-  def persist!(head, parent, objects, files, channel, message, at \\ DateTime.utc_now()) do
+  defp persist!(head, parent, objects, files, channel, message, at, actor) do
     Enum.each(objects, fn {oid, {kind, body}} ->
       Repo.insert_all("configuration_git_objects", [%{oid: oid, kind: kind, body: body}],
         on_conflict: :nothing,
@@ -225,6 +239,7 @@ defmodule Mondek.ConfigurationRepository do
         files: files,
         channel: channel,
         message: message,
+        actor: actor,
         inserted_at: at
       }
     ])

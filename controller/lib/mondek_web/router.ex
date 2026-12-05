@@ -52,7 +52,14 @@ defmodule MondekWeb.Router do
        MondekWeb.ConfigurationGitController,
        :receive_pack
 
-  live_session :operator_ui, on_mount: MondekWeb.IncidentFavicon do
+  scope "/auth", MondekWeb do
+    pipe_through :browser
+    post "/logout", OperatorSessionController, :logout
+  end
+
+  live_session :operator_ui,
+    session: {MondekWeb.OperatorLive, :page_session, []},
+    on_mount: [MondekWeb.OperatorLive, MondekWeb.IncidentFavicon] do
     scope "/", MondekWeb do
       pipe_through :browser
       live "/", NextOverviewLive, :index

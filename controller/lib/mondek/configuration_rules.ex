@@ -347,10 +347,10 @@ defmodule Mondek.ConfigurationRules do
     end)
   end
 
-  def apply(token, proposal) do
+  def apply(token, proposal, actor \\ "Local operator") do
     with {:ok, reviewed} <- verify("rule", token) do
       result =
-        Mondek.ConfigurationRepository.transaction("ui", fn ->
+        Mondek.ConfigurationRepository.transaction("ui", actor, fn ->
           proposal = validate_proposal!(proposal)
           if fingerprint(proposal) != reviewed["proposal"], do: Repo.rollback(:review_changed)
           lock_catalog!(proposal)
@@ -439,9 +439,15 @@ defmodule Mondek.ConfigurationRules do
     end)
   end
 
-  def apply_instance(token) do
+  def apply_instance(token, actor \\ "Local operator") do
     with {:ok, reviewed} <- verify("instance", token) do
-      Monitoring.save_assignment(reviewed["id"], reviewed["revision"], reviewed["params"], token)
+      Monitoring.save_assignment(
+        reviewed["id"],
+        reviewed["revision"],
+        reviewed["params"],
+        token,
+        actor
+      )
     end
   end
 
@@ -497,10 +503,10 @@ defmodule Mondek.ConfigurationRules do
     end)
   end
 
-  def reset_exception(token) do
+  def reset_exception(token, actor \\ "Local operator") do
     with {:ok, reviewed} <- verify("reset", token) do
       result =
-        Mondek.ConfigurationRepository.transaction("ui", fn ->
+        Mondek.ConfigurationRepository.transaction("ui", actor, fn ->
           row = lock_instance!(reviewed["id"], reviewed["revision"])
 
           if state_fingerprint(row.source_id, [row]) != reviewed["state"],

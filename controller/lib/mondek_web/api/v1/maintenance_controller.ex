@@ -48,7 +48,16 @@ defmodule MondekWeb.API.V1.MaintenanceController do
     do: respond(conn, MaintenanceProjects.plan(params["manifest"], params["base_revision"]))
 
   def maintenance_project_apply(conn, params),
-    do: respond(conn, MaintenanceProjects.apply(params["review_token"], params["manifest"]))
+    do:
+      respond(
+        conn,
+        MaintenanceProjects.apply(
+          params["review_token"],
+          params["manifest"],
+          nil,
+          operator_actor(conn)
+        )
+      )
 
   def maintenance_windows(conn, p), do: reply(conn, Mondek.Maintenance.list(p))
 
@@ -70,10 +79,24 @@ defmodule MondekWeb.API.V1.MaintenanceController do
       )
 
   def maintenance_apply(conn, p),
-    do: respond(conn, Mondek.Maintenance.apply(p["review_token"], p["proposal"]))
+    do:
+      respond(
+        conn,
+        Mondek.Maintenance.apply(p["review_token"], p["proposal"], nil, operator_actor(conn))
+      )
 
   def maintenance_cancel(conn, %{"id" => id} = p),
-    do: respond(conn, Mondek.Maintenance.cancel(id, integer(p["revision"]), p["reason"]))
+    do:
+      respond(
+        conn,
+        Mondek.Maintenance.cancel(
+          id,
+          integer(p["revision"]),
+          p["reason"],
+          nil,
+          operator_actor(conn)
+        )
+      )
 
   def maintenance_series(conn, %{"id" => id} = p),
     do: respond(conn, Mondek.MaintenanceSchedules.get(id, p))
@@ -92,7 +115,16 @@ defmodule MondekWeb.API.V1.MaintenanceController do
       )
 
   def maintenance_series_apply(conn, p),
-    do: respond(conn, Mondek.MaintenanceSchedules.apply(p["review_token"], p["proposal"]))
+    do:
+      respond(
+        conn,
+        Mondek.MaintenanceSchedules.apply(
+          p["review_token"],
+          p["proposal"],
+          nil,
+          operator_actor(conn)
+        )
+      )
 
   def maintenance_series_cancel_preview(conn, %{"id" => id} = p),
     do:
@@ -109,5 +141,15 @@ defmodule MondekWeb.API.V1.MaintenanceController do
       )
 
   def maintenance_series_cancel(conn, %{"id" => id} = p),
-    do: respond(conn, Mondek.MaintenanceSchedules.cancel(id, p["review_token"], p["reason"]))
+    do:
+      respond(
+        conn,
+        Mondek.MaintenanceSchedules.cancel(
+          id,
+          p["review_token"],
+          p["reason"],
+          nil,
+          operator_actor(conn)
+        )
+      )
 end

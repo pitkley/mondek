@@ -40,15 +40,30 @@ defmodule MondekWeb.Ingress do
     method = conn.method
 
     case surface(segments, method) do
-      :public when conn.request_path == path -> public(conn)
-      :public -> deny(conn, 403)
-      :operator -> operator(conn, config)
-      :denied -> deny(conn, 403)
-      surface when conn.request_path == path -> authenticate(conn, config, surface)
-      _ -> deny(conn, 403)
+      :public when conn.request_path == path ->
+        public(conn)
+
+      :public ->
+        deny(conn, 403)
+
+      :operator when segments == ["live", "websocket"] and conn.request_path != path ->
+        deny(conn, 403)
+
+      :operator ->
+        operator(conn, config)
+
+      :denied ->
+        deny(conn, 403)
+
+      surface when conn.request_path == path ->
+        authenticate(conn, config, surface)
+
+      _ ->
+        deny(conn, 403)
     end
   end
 
+  defp surface(["auth", "signed-out"], "GET"), do: :public
   defp surface(["health"], method) when method in ["GET", "HEAD"], do: :public
   defp surface(["favicon.ico"], method) when method in ["GET", "HEAD"], do: :public
 
@@ -89,6 +104,9 @@ defmodule MondekWeb.Ingress do
   defp surface(["__plug__" | _], _), do: :denied
   defp surface(_, _), do: :operator
 
+  defp public(%{request_path: "/auth/signed-out"} = conn),
+    do: MondekWeb.OperatorSessionController.signed_out(conn)
+
   defp public(%{request_path: "/health"} = conn) do
     body = if conn.method == "HEAD", do: "", else: ~s({"status":"ok"})
     conn |> put_resp_content_type("application/json") |> send_resp(200, body) |> halt()
@@ -125,7 +143,12 @@ defmodule MondekWeb.Ingress do
   end
 
   defp operator(conn, config), do: operator(conn, config, ingress(conn, config))
-  defp operator(conn, _config, ingress) when ingress in [nil, :operator], do: deny(conn, 401)
+  defp operator(conn, _config, nil), do: deny(conn, 401)
+
+  defp operator(conn, config, :operator) do
+    conn |> admit(:operator) |> MondekWeb.OperatorAccess.call(config)
+  end
+
   defp operator(conn, _config, _ingress), do: deny(conn, 403)
 
   defp ingress(conn, %{tokens: tokens}) do

@@ -83,7 +83,11 @@ defmodule MondekWeb.CorrelationLive do
   end
 
   def handle_event("apply", _, %{assigns: %{review: %{"review_token" => token}}} = socket) do
-    case Correlations.apply(token) do
+    case Correlations.apply(
+           token,
+           Mondek.Monitoring.now(),
+           MondekWeb.OperatorAccess.operator_actor(socket)
+         ) do
       {:ok, receipt} ->
         {:noreply, push_navigate(socket, to: "/incidents/cases/#{receipt["case_id"]}")}
 
@@ -130,7 +134,11 @@ defmodule MondekWeb.CorrelationLive do
         _,
         %{assigns: %{control_review: %{"review_token" => token}}} = socket
       ) do
-    case Mondek.CaseControls.apply(token) do
+    case Mondek.CaseControls.apply(
+           token,
+           Mondek.Monitoring.now(),
+           MondekWeb.OperatorAccess.operator_actor(socket)
+         ) do
       {:ok, _} -> {:noreply, push_navigate(socket, to: socket.assigns.current_path)}
       {:error, reason} -> {:noreply, assign(socket, error: message(reason), control_review: nil)}
     end

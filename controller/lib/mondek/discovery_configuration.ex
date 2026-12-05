@@ -158,7 +158,7 @@ defmodule Mondek.DiscoveryConfiguration do
       end)
   end
 
-  def save(context, scope, preview, proposal \\ nil) do
+  def save(context, scope, preview, proposal \\ nil, actor \\ "Local operator") do
     result =
       Repo.transaction(fn ->
         if scope == "host" and host_shadowed?(preview, proposal),
@@ -170,8 +170,8 @@ defmodule Mondek.DiscoveryConfiguration do
 
         result =
           if scope == "host",
-            do: ConfigurationRules.apply(preview["review_token"], proposal),
-            else: ConfigurationRules.apply_instance(preview["review_token"])
+            do: ConfigurationRules.apply(preview["review_token"], proposal, actor),
+            else: ConfigurationRules.apply_instance(preview["review_token"], actor)
 
         saved =
           case result do

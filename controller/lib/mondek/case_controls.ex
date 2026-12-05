@@ -93,7 +93,7 @@ defmodule Mondek.CaseControls do
     }
   end
 
-  def apply(token, at \\ Monitoring.now()) do
+  def apply(token, at \\ Monitoring.now(), actor \\ "Local operator") do
     case Phoenix.Token.verify(MondekWeb.Endpoint, @salt, token, max_age: 900) do
       {:ok, {p, id, expected}} ->
         transaction(id, fn c, ms ->
@@ -105,7 +105,7 @@ defmodule Mondek.CaseControls do
 
             nil ->
               if fingerprint(c, ms, at) != expected, do: Repo.rollback(:review_changed)
-              apply!(c, ms, p, at)
+              apply!(c, ms, p, at, actor)
 
               Repo.insert!(%CorrelationReceipt{
                 id: p["request_id"],
@@ -183,7 +183,7 @@ defmodule Mondek.CaseControls do
     end
   end
 
-  defp apply!(c, ms, p, at) do
+  defp apply!(c, ms, p, at, actor) do
     reconcile!(c.id, at)
 
     if p["action"] in ~w(enable acknowledge) and
@@ -215,7 +215,7 @@ defmodule Mondek.CaseControls do
             until: if(p["seconds"], do: DateTime.add(at, p["seconds"], :second)),
             ceiling: ceiling,
             note: p["note"],
-            actor: "Local operator",
+            actor: actor,
             inserted_at: at
           })
 
@@ -235,17 +235,17 @@ defmodule Mondek.CaseControls do
         :ok
     end
 
-    audit!(c.id, p["action"], p["note"], at)
+    audit!(c.id, p["action"], p["note"], at, actor)
     wake!(c.id)
   end
 
-  defp audit!(id, action, note, at),
+  defp audit!(id, action, note, at, actor),
     do:
       Repo.insert!(%CorrelationDecision{
         case_id: id,
         action: action,
         provenance: "operator",
-        actor: "Local operator",
+        actor: actor,
         reason: note,
         inserted_at: at,
         change: %{"case_control" => action}

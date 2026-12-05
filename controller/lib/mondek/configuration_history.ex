@@ -6,7 +6,7 @@ defmodule Mondek.ConfigurationHistory do
 
   def recent do
     Repo.query!("""
-    SELECT r.head, r.channel, r.inserted_at, changes.total, changes.path,
+    SELECT r.head, r.channel, r.actor, r.inserted_at, changes.total, changes.path,
       COALESCE((r.files->>changes.path)::jsonb->>'name',
         (r.files->>changes.path)::jsonb->'scope'->>'check_key',
         (p.files->>changes.path)::jsonb->>'name',
@@ -22,13 +22,14 @@ defmodule Mondek.ConfigurationHistory do
     ORDER BY r.id DESC, changes.path
     """).rows
     |> Enum.chunk_by(&hd/1)
-    |> Enum.map(fn [[head, channel, at, total, _, _] | _] = rows ->
+    |> Enum.map(fn [[head, channel, actor, at, total, _, _] | _] = rows ->
       %{
         head: head,
         channel: channel,
+        actor: actor,
         inserted_at: at,
         changed_count: total || 0,
-        names: for([_, _, _, _, path, name] <- rows, path, do: name)
+        names: for([_, _, _, _, _, path, name] <- rows, path, do: name)
       }
     end)
   end

@@ -126,10 +126,10 @@ defmodule Mondek.BulkConfiguration do
     end
   end
 
-  def apply(token, params) do
+  def apply(token, params, actor \\ "Local operator") do
     with {:ok, reviewed} <- verify("review", token) do
       result =
-        Mondek.ConfigurationRepository.transaction("ui", fn ->
+        Mondek.ConfigurationRepository.transaction("ui", actor, fn ->
           if reviewed["params_fingerprint"] != fingerprint(params),
             do: Repo.rollback(:review_changed)
 

@@ -35,5 +35,15 @@ defmodule MondekWeb.API.V1.AssignmentsController do
     do: MondekWeb.API.Read.run(conn, &Monitoring.assignment_detail(id, &1))
 
   def save(conn, %{"id" => id} = p),
-    do: respond(conn, Monitoring.save_assignment(id, integer(p["revision"]), p["params"]))
+    do:
+      respond(
+        conn,
+        Monitoring.save_assignment(
+          id,
+          integer(p["revision"]),
+          p["params"],
+          nil,
+          operator_actor(conn)
+        )
+      )
 end

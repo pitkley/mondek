@@ -22,7 +22,13 @@ defmodule MondekWeb.PreviewLayouts do
         <script defer type="module" src={MondekWeb.Endpoint.static_path("/assets/preview.js")}>
         </script>
       </head>
-      <body>{@inner_content}</body>
+      <body>
+        <form :if={assigns[:operator_actor]} method="post" action="/auth/logout">
+          <input type="hidden" name="_csrf_token" value={Plug.CSRFProtection.get_csrf_token()} />
+          <button type="submit" class="pf-v6-c-button pf-m-link">Sign out of Mondek</button>
+        </form>
+        {@inner_content}
+      </body>
     </html>
     """
   end

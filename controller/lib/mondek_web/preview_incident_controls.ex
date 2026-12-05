@@ -5,7 +5,7 @@ defmodule MondekWeb.PreviewIncidentControls do
   alias Mondek.{Monitoring, MonitoringLoss}
   alias MondekWeb.NotificationRetry
 
-  def save(kind, id, review, params) do
+  def save(kind, id, review, params, actor) do
     draft = draft(params)
     note = Map.get(params, "note", "")
 
@@ -16,27 +16,27 @@ defmodule MondekWeb.PreviewIncidentControls do
 
     result =
       with {:ok, options} <- options(review, draft),
-           do: apply_acknowledgement(kind, id, options, note)
+           do: apply_acknowledgement(kind, id, options, note, actor)
 
     {changes, refresh?} = acknowledgement_result(result, "Acknowledgement saved.")
     {Map.put_new(changes, :control_draft, draft), refresh?}
   end
 
-  def finish(kind, id, review, incident) do
+  def finish(kind, id, review, incident, actor) do
     if Monitoring.acknowledgement_active?(incident) do
-      apply_acknowledgement(kind, id, Map.put(review, "mode", "end"), "Ended by operator.")
+      apply_acknowledgement(kind, id, Map.put(review, "mode", "end"), "Ended by operator.", actor)
       |> acknowledgement_result("Acknowledgement ended.")
     else
       {%{}, false}
     end
   end
 
-  def retry(detail, previous_drafts, id, reason) do
+  def retry(detail, previous_drafts, id, reason, actor) do
     occurrences = detail["occurrences"] || []
     drafts = NotificationRetry.keep_draft(previous_drafts, occurrences, id, reason)
 
     if Enum.any?(occurrences, &(&1["id"] == id && &1["can_retry"])) do
-      case Monitoring.retry_notification(id, reason) do
+      case Monitoring.retry_notification(id, reason, Monitoring.now(), actor) do
         {:ok, _} ->
           {%{
              retry_drafts: Map.delete(drafts, id),
@@ -55,11 +55,11 @@ defmodule MondekWeb.PreviewIncidentControls do
     end
   end
 
-  defp apply_acknowledgement("health", id, options, note),
-    do: Monitoring.acknowledge(id, options, note)
+  defp apply_acknowledgement("health", id, options, note, actor),
+    do: Monitoring.acknowledge(id, options, note, Monitoring.now(), actor)
 
-  defp apply_acknowledgement("loss", id, options, note),
-    do: MonitoringLoss.acknowledge(id, options, note)
+  defp apply_acknowledgement("loss", id, options, note, actor),
+    do: MonitoringLoss.acknowledge(id, options, note, Monitoring.now(), actor)
 
   defp acknowledgement_result({:ok, _}, message),
     do:

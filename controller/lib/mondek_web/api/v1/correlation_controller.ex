@@ -8,7 +8,11 @@ defmodule MondekWeb.API.V1.CorrelationController do
     do: respond(conn, Mondek.CaseControls.preview(id, Map.delete(p, "id")))
 
   def case_control_apply(conn, %{"review_token" => token}),
-    do: respond(conn, Mondek.CaseControls.apply(token))
+    do:
+      respond(
+        conn,
+        Mondek.CaseControls.apply(token, Mondek.Monitoring.now(), operator_actor(conn))
+      )
 
   def correlation_candidates(conn, params),
     do: MondekWeb.API.Read.run(conn, &Mondek.Correlations.candidates(params, &1))
@@ -22,7 +26,11 @@ defmodule MondekWeb.API.V1.CorrelationController do
   def correlation_preview(conn, params), do: respond(conn, Mondek.Correlations.preview(params))
 
   def correlation_apply(conn, %{"review_token" => token}),
-    do: respond(conn, Mondek.Correlations.apply(token))
+    do:
+      respond(
+        conn,
+        Mondek.Correlations.apply(token, Mondek.Monitoring.now(), operator_actor(conn))
+      )
 
   def correlation_rules(conn, _params),
     do: MondekWeb.API.Read.run(conn, fn _ -> Mondek.CorrelationAutomationPolicy.rules() end)
@@ -40,7 +48,15 @@ defmodule MondekWeb.API.V1.CorrelationController do
     do: respond(conn, Mondek.CorrelationRelationships.preview(params))
 
   def correlation_relationship_apply(conn, %{"review_token" => token}),
-    do: respond(conn, Mondek.CorrelationRelationships.apply(token))
+    do:
+      respond(
+        conn,
+        Mondek.CorrelationRelationships.apply(
+          token,
+          Mondek.Monitoring.now(),
+          operator_actor(conn)
+        )
+      )
 
   def correlation_decision_request(conn, params),
     do: respond(conn, Mondek.CorrelationProviderDecisions.request(params))
@@ -49,5 +65,5 @@ defmodule MondekWeb.API.V1.CorrelationController do
     do: respond(conn, Mondek.CorrelationProviderDecisions.preview(id))
 
   def correlation_decision_apply(conn, %{"review_token" => token}),
-    do: respond(conn, Mondek.CorrelationProviderDecisions.apply(token))
+    do: respond(conn, Mondek.CorrelationProviderDecisions.apply(token, nil, operator_actor(conn)))
 end

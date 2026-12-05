@@ -1,0 +1,612 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule MondekWeb.OperatorAuthTest do
+  use Mondek.DataCase, async: false
+  import Bitwise
+  alias Mondek.{OperatorSessions, Repo}
+
+  @origin "http://localhost"
+  @issuer "https://identity.example.test"
+  @audience "synthetic-audience"
+  @hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-operator-ingress"), padding: false)
+  @policy_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-policy-ingress"), padding: false)
+  @mcp_hop Base.url_encode64(:crypto.hash(:sha256, "synthetic-mcp-ingress"), padding: false)
+
+  setup_all do
+    key = :public_key.generate_key({:rsa, 2048, 65_537})
+    {:RSAPrivateKey, _, modulus, public_exponent, _, _, _, _, _, _, _} = key
+
+    jwks =
+      Jason.encode!(%{
+        keys: [
+          %{
+            kty: "RSA",
+            alg: "RS256",
+            use: "sig",
+            kid: "synthetic-key",
+            n: Base.url_encode64(:binary.encode_unsigned(modulus), padding: false),
+            e: Base.url_encode64(:binary.encode_unsigned(public_exponent), padding: false)
+          }
+        ]
+      })
+
+    %{key: key, jwks: jwks}
+  end
+
+  setup %{jwks: jwks, key: key} do
+    Repo.delete_all(OperatorSessions)
+
+    keys =
+      listener(
+        {fn conn, _ ->
+           case conn.request_path do
+             "/cdn-cgi/access/certs" ->
+               Plug.Conn.send_resp(conn, 200, jwks)
+
+             "/oversized" ->
+               Plug.Conn.send_resp(conn, 200, String.duplicate("x", 70_000))
+
+             "/partial" ->
+               Plug.Conn.send_resp(conn, 206, jwks)
+
+             "/non-success" ->
+               Plug.Conn.send_resp(conn, 500, jwks)
+
+             "/redirect" ->
+               conn
+               |> Plug.Conn.put_resp_header("location", "/cdn-cgi/access/certs")
+               |> Plug.Conn.send_resp(302, "")
+           end
+         end, []}
+      )
+
+    config = %{
+      mode: :cloudflare,
+      origin: @origin,
+      version: :crypto.hash(:sha256, "synthetic-config"),
+      provider: %{
+        issuer: @issuer,
+        audience: @audience,
+        jwks_url: "http://127.0.0.1:#{keys}/cdn-cgi/access/certs"
+      },
+      tokens: %{operator: @hop, mcp: @mcp_hop, policy: @policy_hop}
+    }
+
+    previous = Application.fetch_env!(:mondek, :access)
+    deployment = Application.fetch_env!(:mondek, :deployment_mode)
+    Application.put_env(:mondek, :access, config)
+    Application.put_env(:mondek, :deployment_mode, true)
+
+    on_exit(fn ->
+      Application.put_env(:mondek, :access, previous)
+      Application.put_env(:mondek, :deployment_mode, deployment)
+    end)
+
+    [spec] =
+      MondekWeb.Endpoint.config(:adapter).child_specs(MondekWeb.Endpoint,
+        otp_app: :mondek,
+        http: [ip: {127, 0, 0, 1}, port: 0, startup_log: false]
+      )
+
+    origin = port(start_supervised!(spec))
+    gateway = test_gateway(origin, key)
+    %{gateway: gateway, origin: origin, provider: config.provider, keys: keys}
+  end
+
+  test "trusted browser navigation establishes a session and protects API and LiveView", %{
+    gateway: gateway,
+    origin: origin
+  } do
+    assert {401, _, _} = http(gateway, "GET", "/guide", [])
+    assert {401, _, _} = http(gateway, "GET", "/api/v1/snapshot", alice())
+    assert {401, _, _} = http(origin, "GET", "/guide", alice() ++ html())
+    assert {403, _, _} = http(gateway, "GET", "/guide", synthetic("wrong-audience") ++ html())
+    assert {403, _, _} = http(gateway, "GET", "/guide", synthetic("wrong-signature") ++ html())
+    assert {403, _, _} = http(gateway, "GET", "/guide", synthetic("service") ++ html())
+    assert {403, _, _} = http(gateway, "GET", "/guide", synthetic("expired") ++ html())
+    assert {403, _, _} = http(gateway, "GET", "/guide", synthetic("future") ++ html())
+    assert {403, _, _} = http(gateway, "GET", "/guide", synthetic("repeated") ++ html())
+
+    assert {401, _, _} =
+             http(
+               gateway,
+               "GET",
+               "/guide",
+               html() ++ ["X-Mondek-Ingress: #{@hop}", "Cf-Access-Jwt-Assertion: forged"]
+             )
+
+    browser = sign_in(gateway)
+    assert {200, _, _} = http(gateway, "GET", "/api/v1/snapshot", alice() ++ cookies(browser))
+
+    assert {403, _, _} =
+             http(gateway, "GET", "/api/v1/snapshot", synthetic("bob") ++ cookies(browser))
+
+    assert {403, _, _} =
+             http(
+               gateway,
+               "GET",
+               "/api/v1/snapshot",
+               alice() ++ cookies(browser) ++ cookies(browser)
+             )
+
+    assert {403, _, _} =
+             http(
+               gateway,
+               "GET",
+               "/api/v1/snapshot",
+               alice() ++ ["Cookie: #{browser.cookie}; #{browser.cookie}"]
+             )
+
+    assert {403, _, _} =
+             http(
+               gateway,
+               "GET",
+               "/api/v1/snapshot",
+               alice() ++ cookies(browser) ++ ["Origin: https://unrelated.example.test"]
+             )
+
+    assert {401, _, _} = http(gateway, "GET", "/api/v1/snapshot", cookies(browser))
+    assert {403, _, _} = http(gateway, "POST", "/mcp", alice() ++ cookies(browser))
+
+    assert {401, _} = upgrade(gateway, browser, [])
+    assert {403, _} = upgrade(gateway, browser, synthetic("bob"))
+    assert {403, _} = upgrade(gateway, %{browser | csrf: "invalid"}, alice())
+    assert {101, live} = upgrade(gateway, browser, alice())
+    assert ["1", "1", _, "phx_reply", %{"status" => "ok"}] = join(live, browser)
+
+    replacement = sign_in(gateway, synthetic("bob") ++ cookies(browser))
+    assert replacement.cookie != browser.cookie
+    assert_closed(live)
+    assert {401, _} = upgrade(gateway, browser, alice())
+    assert {101, mismatched} = upgrade(gateway, replacement, synthetic("bob"))
+    assert ["1", "1", _, "phx_reply", %{"status" => "error"}] = join(mismatched, browser)
+    :gen_tcp.close(mismatched)
+  end
+
+  test "real listener attributes mutations, requires CSRF and disconnects on logout", %{
+    gateway: gateway
+  } do
+    connect()
+    ingest(measurement("CRIT"))
+    incident = Repo.one!(Incident)
+    path = "/api/v1/incidents/health/#{incident.id}/acknowledge"
+
+    browser = sign_in(gateway)
+    headers = alice() ++ cookies(browser) ++ ["Content-Type: application/json"]
+
+    body =
+      Jason.encode!(%{
+        mode: "until_incident_ends",
+        revision: 0,
+        attention_revision: incident.attention_revision,
+        note: "Synthetic review"
+      })
+
+    assert {403, _, _} = http(gateway, "POST", path, headers, body)
+
+    assert {403, _, _} =
+             http(gateway, "POST", String.replace_prefix(path, "/api", "/%61pi"), headers, body)
+
+    assert {200, _, _} =
+             http(
+               gateway,
+               "POST",
+               path,
+               headers ++ ["X-CSRF-Token: #{browser.csrf}", "X-Operator-Actor: untrusted"],
+               body
+             )
+
+    assert Repo.get!(Incident, incident.id).acknowledged_by == alice_actor()
+
+    assert {101, one} = upgrade(gateway, browser, alice())
+    assert {101, two} = upgrade(gateway, browser, alice())
+    assert [_, _, _, "phx_reply", %{"status" => "ok"}] = join(one, browser)
+
+    assert {403, _, _} =
+             http(
+               gateway,
+               "POST",
+               "/auth/logout",
+               alice() ++ cookies(browser) ++ ["Content-Type: application/x-www-form-urlencoded"],
+               ""
+             )
+
+    assert {302, _, _} =
+             http(
+               gateway,
+               "POST",
+               "/auth/logout",
+               alice() ++ cookies(browser) ++ ["Content-Type: application/x-www-form-urlencoded"],
+               URI.encode_query(%{"_csrf_token" => browser.csrf})
+             )
+
+    assert_closed(one)
+    assert_closed(two)
+    assert Repo.aggregate(OperatorSessions, :count) == 0
+    assert {401, _} = upgrade(gateway, browser, alice())
+    assert {401, _, _} = http(gateway, "GET", "/api/v1/snapshot", alice() ++ cookies(browser))
+  end
+
+  test "shared policy routes record the verified operator or private automation actor", %{
+    gateway: gateway
+  } do
+    browser = sign_in(gateway)
+
+    fixture = Repo.get!(Assignment, "10000000-0000-4000-8000-000000000001")
+
+    assignment =
+      fixture
+      |> Ecto.Changeset.change(
+        parameter_contract: "synthetic.capacity.v1",
+        parameter_schema_fingerprint:
+          Mondek.Parameters.schema_fingerprint(fixture.parameter_schema)
+      )
+      |> Repo.update!()
+
+    manifest = %{
+      "version" => 1,
+      "project" => "synthetic-policy",
+      "rules" => [
+        %{
+          "key" => "capacity",
+          "name" => "Synthetic policy rule",
+          "source_id" => assignment.source_id,
+          "parameter_contract" => assignment.parameter_contract,
+          "params" => Map.put(assignment.params, "warn_percent", 75)
+        }
+      ]
+    }
+
+    content = ["Content-Type: application/json"]
+    browser_headers = alice() ++ cookies(browser) ++ content ++ ["X-CSRF-Token: #{browser.csrf}"]
+
+    for {headers, threshold, actor} <- [
+          {browser_headers, 75, alice_actor()},
+          {synthetic("policy-agent") ++ content, 76, "Policy automation"}
+        ] do
+      [rule] = manifest["rules"]
+      proposal = %{manifest | "rules" => [put_in(rule, ["params", "warn_percent"], threshold)]}
+      {:ok, %{head: head}} = Mondek.ConfigurationRepository.read_state()
+      {:ok, plan} = Mondek.ConfigurationPolicy.plan(proposal, head)
+      request = Jason.encode!(%{manifest: plan["manifest"], review_token: plan["review_token"]})
+
+      assert {200, _, _} =
+               http(gateway, "POST", "/api/v1/configuration/policy/apply", headers, request)
+
+      assert [%{channel: "policy", actor: ^actor} | _] = Mondek.ConfigurationRepository.history()
+    end
+  end
+
+  test "upgrade proof expires independently of the browser session", %{gateway: gateway} do
+    browser = sign_in(gateway)
+    assert {101, short} = upgrade(gateway, browser, synthetic("short"))
+    assert {101, long} = upgrade(gateway, browser, alice())
+    assert [_, _, _, "phx_reply", %{"status" => "ok"}] = join(short, browser)
+    assert_closed(short, 4_000)
+    assert [_, _, _, "phx_reply", %{"status" => "ok"}] = join(long, browser)
+
+    Repo.update_all(from(s in OperatorSessions), set: [expires: System.system_time(:second)])
+    assert {401, _} = upgrade(gateway, browser, alice())
+    assert_closed(long, 6_000)
+  end
+
+  test "signing keys reject non-200, partial, oversized and redirected responses", %{keys: keys} do
+    for path <- ~w(oversized partial non-success redirect) do
+      refute match?(
+               {:ok, _},
+               Mondek.GatewayKeys.fetch("http://127.0.0.1:#{keys}/#{path}", "synthetic-key")
+             )
+    end
+  end
+
+  defp alice_actor do
+    digest = :crypto.hash(:sha256, [@issuer, <<0>>, "synthetic-alice"])
+    "cloudflare:" <> Base.url_encode64(digest, padding: false)
+  end
+
+  defp alice, do: synthetic("alice")
+  defp synthetic(identity), do: ["X-Synthetic-Identity: #{identity}"]
+  defp html, do: ["Accept: text/html", "Sec-Fetch-Mode: navigate"]
+  defp cookies(browser), do: ["Cookie: #{browser.cookie}"]
+
+  defp sign_in(port, headers \\ ["X-Synthetic-Identity: alice"]) do
+    assert {200, response, body} = http(port, "GET", "/guide", headers ++ html())
+
+    assert [cookie | _] =
+             Regex.run(
+               ~r/^set-cookie: (_mondek=[^;\r\n]+);.*secure.*HttpOnly.*SameSite=Lax/im,
+               response,
+               capture: :all_but_first
+             )
+
+    assert [csrf] =
+             Regex.run(~r/name="csrf-token" content="([^"]+)"/, body, capture: :all_but_first)
+
+    [view] =
+      body |> LazyHTML.from_document() |> LazyHTML.query("[data-phx-main]") |> Enum.to_list()
+
+    %{
+      cookie: cookie,
+      csrf: csrf,
+      view: attr(view, "id"),
+      session: attr(view, "data-phx-session"),
+      static: attr(view, "data-phx-static")
+    }
+  end
+
+  defp attr(node, name) do
+    [value] = LazyHTML.attribute(node, name)
+    value
+  end
+
+  defp upgrade(port, browser, headers) do
+    params = URI.encode_query(%{"_csrf_token" => browser.csrf, "vsn" => "2.0.0"})
+
+    socket =
+      open(
+        port,
+        "GET",
+        "/live/websocket?" <> params,
+        headers ++
+          cookies(browser) ++
+          [
+            "Origin: #{@origin}",
+            "Connection: Upgrade",
+            "Upgrade: websocket",
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+          ],
+        ""
+      )
+
+    {head, _} = read_head(socket)
+    status = status(head)
+    if status != 101, do: :gen_tcp.close(socket)
+    {status, socket}
+  end
+
+  defp join(socket, browser) do
+    event =
+      Jason.encode!([
+        "1",
+        "1",
+        "lv:" <> browser.view,
+        "phx_join",
+        %{
+          "url" => @origin <> "/guide",
+          "params" => %{"_mounts" => 0},
+          "session" => browser.session,
+          "static" => browser.static
+        }
+      ])
+
+    mask = <<5, 6, 7, 8>>
+
+    payload =
+      for <<byte <- event>>, reduce: {[], 0} do
+        {bytes, index} -> {[bxor(byte, :binary.at(mask, rem(index, 4))) | bytes], index + 1}
+      end
+
+    {reversed, _} = payload
+
+    :ok =
+      :gen_tcp.send(socket, [<<0x81, 0xFE, byte_size(event)::16>>, mask, Enum.reverse(reversed)])
+
+    receive_reply(socket)
+  end
+
+  defp receive_reply(socket) do
+    {1, payload} = frame(socket, 2_000)
+
+    case Jason.decode!(payload) do
+      [_, _, _, "phx_reply", _] = reply -> reply
+      _ -> receive_reply(socket)
+    end
+  end
+
+  defp assert_closed(socket, timeout \\ 2_000) do
+    case frame(socket, timeout) do
+      {8, _} -> :gen_tcp.close(socket)
+      {1, _} -> assert_closed(socket, timeout)
+      {:error, :closed} -> :ok
+    end
+  end
+
+  defp frame(socket, timeout) do
+    with {:ok, <<_::4, opcode::4, 0::1, len::7>>} <- :gen_tcp.recv(socket, 2, timeout) do
+      length =
+        case len do
+          126 ->
+            {:ok, <<n::16>>} = :gen_tcp.recv(socket, 2, timeout)
+            n
+
+          127 ->
+            {:ok, <<n::64>>} = :gen_tcp.recv(socket, 8, timeout)
+            n
+
+          n ->
+            n
+        end
+
+      {:ok, payload} = if length == 0, do: {:ok, ""}, else: :gen_tcp.recv(socket, length, timeout)
+      {opcode, payload}
+    end
+  end
+
+  defp http(port, method, path, headers, body \\ "") do
+    socket = open(port, method, path, ["Connection: close" | headers], body)
+    {head, rest} = read_head(socket)
+    {status(head), head, rest <> read_body(socket)}
+  end
+
+  defp open(port, method, path, headers, body) do
+    {:ok, socket} = dial(port)
+    headers = ["#{method} #{path} HTTP/1.1", "Host: localhost" | headers]
+
+    headers =
+      if body == "" and method != "POST",
+        do: headers,
+        else: headers ++ ["Content-Length: #{byte_size(body)}"]
+
+    :ok = :gen_tcp.send(socket, [Enum.join(headers, "\r\n"), "\r\n\r\n", body])
+    socket
+  end
+
+  defp status(<<"HTTP/1.1 ", status::binary-size(3), _::binary>>), do: String.to_integer(status)
+
+  defp read_head(socket, data \\ "") do
+    case :binary.split(data, "\r\n\r\n") do
+      [head, rest] ->
+        {head, rest}
+
+      _ ->
+        {:ok, bytes} = :gen_tcp.recv(socket, 0, 3_000)
+        read_head(socket, data <> bytes)
+    end
+  end
+
+  defp read_body(socket, data \\ []) do
+    case :gen_tcp.recv(socket, 0, 3_000) do
+      {:ok, bytes} -> read_body(socket, [bytes | data])
+      {:error, :closed} -> data |> Enum.reverse() |> IO.iodata_to_binary()
+    end
+  end
+
+  defp dial(port), do: :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 2_000)
+
+  defp listener(plug) do
+    port(start_supervised!({Bandit, plug: plug, port: 0, ip: {127, 0, 0, 1}, startup_log: false}))
+  end
+
+  defp port(pid) do
+    {:ok, {_, port}} = ThousandIsland.listener_info(pid)
+    port
+  end
+
+  defp test_gateway(upstream, key) do
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])
+
+    {:ok, {_, port}} = :inet.sockname(listener)
+    pid = spawn_link(fn -> accept(listener, upstream, key) end)
+
+    on_exit(fn ->
+      Process.unlink(pid)
+      Process.exit(pid, :shutdown)
+    end)
+
+    port
+  end
+
+  defp accept(listener, upstream, key) do
+    case :gen_tcp.accept(listener) do
+      {:ok, downstream} ->
+        worker =
+          spawn_link(fn ->
+            receive do
+              :proxy -> proxy(downstream, upstream, key)
+            end
+          end)
+
+        :ok = :gen_tcp.controlling_process(downstream, worker)
+        send(worker, :proxy)
+        accept(listener, upstream, key)
+
+      {:error, :closed} ->
+        :ok
+    end
+  end
+
+  defp proxy(downstream, upstream, key) do
+    {head, body} = read_head(downstream)
+    [request | fields] = String.split(head, "\r\n")
+
+    identity =
+      Enum.find_value(fields, fn
+        "X-Synthetic-Identity: " <> name -> name
+        _ -> nil
+      end)
+
+    forwarded =
+      Enum.reject(fields, fn line ->
+        name = line |> String.split(":", parts: 2) |> hd() |> String.downcase()
+        name in ["x-mondek-ingress", "cf-access-jwt-assertion", "x-synthetic-identity"]
+      end)
+
+    {:ok, socket} = dial(upstream)
+    hop = if identity == "policy-agent", do: @policy_hop, else: @hop
+    hops = ["X-Mondek-Ingress: #{hop}"]
+
+    assertions =
+      case identity do
+        name when name in [nil, "policy-agent"] -> []
+        "repeated" -> List.duplicate("Cf-Access-Jwt-Assertion: #{signed(key, "alice")}", 2)
+        name -> ["Cf-Access-Jwt-Assertion: #{signed(key, name)}"]
+      end
+
+    :ok =
+      :gen_tcp.send(socket, [
+        Enum.join([request | forwarded] ++ hops ++ assertions, "\r\n"),
+        "\r\n\r\n",
+        body
+      ])
+
+    :ok = :inet.setopts(socket, active: true)
+    :ok = :inet.setopts(downstream, active: true)
+    relay(socket, downstream)
+  end
+
+  defp relay(upstream, downstream) do
+    receive do
+      {:tcp, ^upstream, data} ->
+        :gen_tcp.send(downstream, data)
+        relay(upstream, downstream)
+
+      {:tcp, ^downstream, data} ->
+        :gen_tcp.send(upstream, data)
+        relay(upstream, downstream)
+
+      {:tcp_closed, _} ->
+        :ok
+
+      {:tcp_error, _, _} ->
+        :ok
+    after
+      15_000 -> :ok
+    end
+  end
+
+  defp signed(key, identity) do
+    now = System.system_time(:second)
+    subject = if identity == "bob", do: "synthetic-bob", else: "synthetic-alice"
+
+    base = %{
+      "iss" => @issuer,
+      "aud" => [@audience],
+      "type" => "app",
+      "sub" => subject,
+      "iat" => now,
+      "exp" => now + 60
+    }
+
+    claims =
+      case identity do
+        "short" -> Map.put(base, "exp", now + 2)
+        "expired" -> Map.merge(base, %{"iat" => now - 60, "exp" => now})
+        "future" -> Map.put(base, "nbf", now + 60)
+        "service" -> Map.put(base, "common_name", "synthetic-service")
+        "wrong-audience" -> Map.put(base, "aud", ["another-application"])
+        _ -> base
+      end
+
+    header = encode(%{"alg" => "RS256", "kid" => "synthetic-key"})
+    message = header <> "." <> encode(claims)
+
+    signature =
+      if identity == "wrong-signature", do: <<0>>, else: :public_key.sign(message, :sha256, key)
+
+    message <> "." <> Base.url_encode64(signature, padding: false)
+  end
+
+  defp encode(data), do: data |> Jason.encode!() |> Base.url_encode64(padding: false)
+end

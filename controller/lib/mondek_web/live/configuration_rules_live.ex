@@ -353,7 +353,12 @@ defmodule MondekWeb.ConfigurationRulesLive do
   def handle_event("save", form, socket) do
     with token when is_binary(token) <- socket.assigns.review_token,
          true <- token == form["_review_token"],
-         {:ok, saved} <- ConfigurationRules.apply(token, socket.assigns.proposal) do
+         {:ok, saved} <-
+           ConfigurationRules.apply(
+             token,
+             socket.assigns.proposal,
+             MondekWeb.OperatorAccess.operator_actor(socket)
+           ) do
       inspected_rule =
         case ConfigurationRules.get(saved["rule"]["id"]) do
           {:ok, rule} -> rule

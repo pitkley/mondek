@@ -486,16 +486,16 @@ defmodule Mondek.CorrelationProviderDecisions do
     end)
   end
 
-  def apply(token, at \\ nil)
+  def apply(token, at \\ nil, actor \\ "Local operator")
 
-  def apply(token, at) when is_binary(token) and byte_size(token) < 16384 do
+  def apply(token, at, actor) when is_binary(token) and byte_size(token) < 16384 do
     with {:ok, {id, native}} <-
            Phoenix.Token.verify(MondekWeb.Endpoint, @salt, token, max_age: @ttl) do
       with_review(
         id,
         at,
         fn row, at ->
-          result = unwrap!(Correlations.apply_provider(native, at))
+          result = unwrap!(Correlations.apply_provider(native, at, actor))
           Monitoring.change(row, %{status: "applied", case_id: result["case_id"]})
           result
         end,
@@ -504,7 +504,7 @@ defmodule Mondek.CorrelationProviderDecisions do
     end
   end
 
-  def apply(_, _), do: {:error, :invalid_review}
+  def apply(_, _, _), do: {:error, :invalid_review}
 
   defp with_review(id, clock, fun, replay? \\ false) do
     result =
