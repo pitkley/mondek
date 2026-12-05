@@ -1,19 +1,12 @@
-# Mondek 0.0.12
+# Mondek 0.0.13
 
-Controller and SDK versions are both `0.0.12`, with Git tag `v0.0.12` and controller image tag `0.0.12`. Mondek remains experimental. Run matching controller and SDK versions.
+Controller and SDK versions are both `0.0.13`, with Git tag `v0.0.13` and controller image tag `0.0.13`. Mondek remains experimental. Run matching controller and SDK versions.
 
-## Operator and service access
+## Cloudflare Access
 
-- Hosted browser SSO supports Cloudflare Access, Pomerium and compatible OIDC gateways. Mondek verifies operator identity, applies revocable sessions to HTTP and LiveView, and attributes operator actions to the verified subject.
-- Give named machine clients specific read-only API operations. Cloudflare Access can identify them directly from signed service assertions.
-- Pomerium supports delegated OAuth for read-only MCP on the operator hostname. Private read-only MCP remains available separately.
-- For an isolated private HTTP connection, runners can explicitly opt in to file-backed authentication headers. HTTPS remains the default. [Access and runner setup](CONTROLLER-AUTH.md)
-
-## Other changes
-
-- The favicon counts only unacknowledged incidents.
-- The controller updates `db_connection` to 2.10.3. [CVE-2026-133555](https://osv.dev/vulnerability/EEF-CVE-2026-133555)
+- Accept a string or a one-element string array as the sole audience in a signed Access assertion. Service requests still require an exact audience and Client ID match and an explicit GET operation grant.
+- Correlate machine API denials with Cloudflare using the Ray ID, controller build and fixed reason code. The log shows verification and grant checks and the received audience shape. It includes up to four well-formed audience values after signature and issuer verification and omits the JWT and credentials. [Cloudflare diagnostics](CONTROLLER-AUTH.md#cloudflare-service-auth-for-machine-api-reads)
 
 ## Upgrading
 
-Back up PostgreSQL and complete runner state directories before updating both components. Controller startup adds operator session storage. Existing installations can keep using their trusted gateway setup and enable hosted SSO separately. [Upgrade guidance](UPGRADING.md#0012-operator-sso-and-gateway-access)
+Back up PostgreSQL and complete runner state directories before updating both components. This release adds no database migration or required configuration change. [Upgrade guidance](UPGRADING.md#0013-cloudflare-access-compatibility-and-diagnostics)
