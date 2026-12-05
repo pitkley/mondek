@@ -31,8 +31,8 @@ test('LiveView overview preserves independent evidence and missing declarations 
   await expect(favicon).toHaveAttribute('data-open-alerts', /^[1-9]\d*$/);
   await expect(favicon).toHaveAttribute('href', /^data:image\/png/);
   await expect.poll(async () => {
-    const total = (await page.locator('#overview-open-alert-count').textContent()).trim();
-    return total === `${await favicon.getAttribute('data-open-alerts')} open`;
+    const total = await page.locator('#overview-unacknowledged-incidents > .preview-section-heading .pf-v6-c-badge').textContent();
+    return total.trim().split(' ')[0] === await favicon.getAttribute('data-open-alerts');
   }).toBe(true);
   await expect(page.locator('#preview-healthy-results')).toContainText('Healthy');
   await expect(page.locator('#preview-unobserved')).toContainText('No selected runner');
@@ -462,6 +462,11 @@ test('Overview reaches mixed incidents past each source cutoff and clamps the em
   await connected(page);
   const acknowledged = page.locator('#overview-acknowledged-incidents');
   const ackPager = acknowledged.getByRole('navigation', {name: 'Acknowledged incident pages'});
+  await expect(acknowledged.locator(':scope > .preview-section-heading .pf-v6-c-badge')).toHaveText('11 incidents');
+  await expect.poll(async () => {
+    const total = await primary.locator(':scope > .preview-section-heading .pf-v6-c-badge').textContent();
+    return total.trim().split(' ')[0] === await page.locator('#mondek-favicon').getAttribute('data-open-alerts');
+  }).toBe(true);
   await ackPager.getByRole('link', {name: 'Next', exact: true}).click();
   await expect(acknowledged.locator('tbody tr')).toHaveCount(1);
   await expect(ackPager.locator('.preview-page-range > span:not([aria-hidden])')).toHaveText('11–11 of 11');

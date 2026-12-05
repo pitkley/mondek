@@ -6,6 +6,8 @@ An individual acknowledgement covers one result's incident. Checks declaring the
 
 The Overview’s **Incidents** card shows separate, always-visible **Unacknowledged** and **Acknowledged** sections, each with its own count, using the same section style as Results. Each group shows up to four incidents; the Incidents page provides the full listing. The Incidents page also separates unacknowledged, acknowledged and closed incidents into named tables. Counts above those tables describe rows shown on the current page; the shared pagination and filters still apply to the whole listing. Acknowledged rows retain their measured severity and explicit acknowledgement label. Incident pages and fly-overs show the acknowledgement lifetime and note near the heading. Expiry or invalidation returns an open incident to the unacknowledged group on refresh.
 
+The browser tab’s favicon badge counts open, unacknowledged incidents, including monitoring-loss incidents. The badge disappears when that count reaches zero.
+
 ## Choose its lifetime
 
 - **This incident ends**

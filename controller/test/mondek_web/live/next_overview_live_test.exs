@@ -51,7 +51,7 @@ defmodule MondekWeb.NextOverviewLiveTest do
 
     assert has_element?(view, "#overview-incidents-heading", "Incidents")
     assert has_element?(view, "#overview-open-alert-count", "6 open")
-    assert_push_event(view, "open-alert-count", %{count: 6})
+    assert_push_event(view, "open-alert-count", %{count: 1})
     assert has_element?(view, "#overview-unacknowledged-incidents h3", "Unacknowledged")
     assert has_element?(view, "#overview-acknowledged-incidents h3", "Acknowledged")
     refute has_element?(view, "#preview-open-incidents details")
@@ -647,6 +647,18 @@ defmodule MondekWeb.NextOverviewLiveTest do
       assert has_element?(view, root <> " #preview-history-heading", "Incident history")
       assert has_element?(view, root <> " #preview-delivery-heading", "Notification delivery")
     end
+
+    assert {:ok, _} =
+             reviewed_monitoring_acknowledgement_fixture(incident.id, 3600, "Investigating", now)
+
+    send(overview.pid, :refresh_incident_favicon)
+    assert_push_event(overview, "open-alert-count", %{count: 0})
+
+    assert {:ok, _} =
+             reviewed_monitoring_acknowledgement_fixture(incident.id, 0, "Reviewed", now)
+
+    send(overview.pid, :refresh_incident_favicon)
+    assert_push_event(overview, "open-alert-count", %{count: 1})
 
     Monitoring.change(incident, %{
       status: "closed",
