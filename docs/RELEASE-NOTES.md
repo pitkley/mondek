@@ -1,12 +1,16 @@
-# Mondek 0.0.13
+# Mondek 0.0.14
 
-Controller and SDK versions are both `0.0.13`, with Git tag `v0.0.13` and controller image tag `0.0.13`. Mondek remains experimental. Run matching controller and SDK versions.
+Controller and SDK versions are both `0.0.14`, with Git tag `v0.0.14` and controller image tag `0.0.14`. Mondek remains experimental. Run matching controller and SDK versions.
 
-## Cloudflare Access
+## Retention reliability
 
-- Accept a string or a one-element string array as the sole audience in a signed Access assertion. Service requests still require an exact audience and Client ID match and an explicit GET operation grant.
-- Correlate machine API denials with Cloudflare using the Ray ID, controller build and fixed reason code. The log shows verification and grant checks and the received audience shape. It includes up to four well-formed audience values after signature and issuer verification and omits the JWT and credentials. [Cloudflare diagnostics](CONTROLLER-AUTH.md#cloudflare-service-auth-for-machine-api-reads)
+- Retention runs independently of the monitoring and notification tick. A timed-out cleanup step rolls back and retries with backoff. Committed steps stay durable, and terminal parents and their dependent history still expire together.
+- Observation cleanup uses the receipt-time and ID index and checks protected evidence again before each delete. Smaller write transactions reduce contention with runner control, consumer state and observation requests during catch-up. [Retention policy and measurements](RETENTION.md)
+
+## Gateway documentation
+
+- A disposable Envoy Gateway example exercises browser SSO and delegated OAuth for read-only MCP. [Envoy Gateway setup](ENVOY-OPERATOR-MCP.md)
 
 ## Upgrading
 
-Back up PostgreSQL and complete runner state directories before updating both components. This release adds no database migration or required configuration change. [Upgrade guidance](UPGRADING.md#0013-cloudflare-access-compatibility-and-diagnostics)
+Back up PostgreSQL and the complete runner state directories before updating both components. Existing retention settings still apply. The schema and configuration requirements are unchanged from 0.0.13. [Upgrade guidance](UPGRADING.md#0014-retention-reliability)
