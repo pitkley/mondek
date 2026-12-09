@@ -55,20 +55,7 @@ defmodule Mondek.RetentionLimitsTest do
       set: [received_at: DateTime.add(at(), -8 * 86_400)]
     )
 
-    parent = self()
-    handler = {__MODULE__, make_ref()}
-
-    :ok =
-      :telemetry.attach(handler, [:mondek, :repo, :query], &__MODULE__.pause_discovery/4, parent)
-
-    on_exit(fn -> :telemetry.detach(handler) end)
-
-    sweep =
-      Task.async(fn ->
-        Process.put({__MODULE__, :pause_discovery}, true)
-        Sweeper.sweep(at())
-      end)
-
+    sweep = pause_after_candidates(:age, at(), 1000)
     assert_receive :candidate_selected, 3_000
     assert {:ok, %{deleted: %{observations: 1}}} = Sweeper.sweep(at())
     assert disposition(ingest(old)) == "historical"
@@ -77,9 +64,130 @@ defmodule Mondek.RetentionLimitsTest do
     assert Repo.get!(Observation, old_id).received_at == at()
   end
 
+  test "receipt deletion rechecks evidence published after discovery and keeps catching up" do
+    connect()
+    opening = measurement("OK", 1)
+    assert disposition(ingest(opening)) == "current"
+    insert_receipts(opening, 2, DateTime.add(at(), -8 * 86_400))
+
+    [first, second] =
+      Repo.all(from o in Observation, where: o.id != ^opening["id"], order_by: o.id, select: o.id)
+
+    sweep = pause_after_candidates(:age, at(), 1)
+    assert_receive :candidate_selected, 3_000
+
+    # Exercise a JSON-only evidence publication under ordinary writer ownership.
+    assert {:ok, _} =
+             Repo.transaction(fn ->
+               Monitoring.lock_assignment(opening["assignment_id"])
+               Mondek.MonitoringLoss.lock!()
+
+               stream =
+                 Repo.one!(
+                   from s in Mondek.ResultStream,
+                     where: s.assignment_id == ^opening["assignment_id"]
+                 )
+
+               Monitoring.change(stream, %{
+                 current: Map.put(stream.current, "confirmed_observation_id", first)
+               })
+             end)
+
+    send(sweep.pid, :continue_sweep)
+    assert {:ok, %{deleted: %{observations: 0}, more?: true}} = Task.await(sweep)
+    assert Repo.get!(Observation, first)
+
+    assert {:ok, %{deleted: %{observations: 1}}} = Sweeper.sweep(at(), 1)
+    assert Repo.get!(Observation, first)
+    refute Repo.get(Observation, second)
+  end
+
+  test "a cancelled receipt chunk preserves earlier commits and the remaining work is retried" do
+    connect()
+    opening = measurement("CRIT", 1)
+    assert disposition(ingest(opening)) == "current"
+    insert_receipts(opening, 250, DateTime.add(at(), -10 * 86_400))
+    insert_receipts(opening, 2, DateTime.add(at(), -8 * 86_400))
+
+    Repo.query!("""
+    CREATE FUNCTION stall_receipt_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      PERFORM pg_sleep(2);
+      RETURN OLD;
+    END
+    $$
+    """)
+
+    Repo.query!("""
+    CREATE TRIGGER stall_receipt_delete BEFORE DELETE ON observations
+    FOR EACH ROW WHEN (extract(day FROM OLD.started_at - OLD.received_at) < 9)
+    EXECUTE FUNCTION stall_receipt_delete()
+    """)
+
+    on_exit(fn ->
+      Repo.query!("DROP TRIGGER IF EXISTS stall_receipt_delete ON observations")
+      Repo.query!("DROP FUNCTION IF EXISTS stall_receipt_delete()")
+    end)
+
+    assert {:error, [observations: :query_canceled]} = Sweeper.sweep(at())
+    assert Repo.aggregate(Observation, :count) == 3
+    assert Repo.get!(Observation, opening["id"])
+
+    Repo.query!("DROP TRIGGER stall_receipt_delete ON observations")
+
+    assert {:ok, %{deleted: %{observations: 2}}} =
+             Task.async(fn -> Sweeper.sweep(at()) end) |> Task.await()
+
+    assert Repo.aggregate(Observation, :count) == 1
+    assert Repo.get!(Observation, opening["id"])
+  end
+
+  test "count deletion rechecks membership if a different sweep removes a newer receipt" do
+    previous = Application.fetch_env!(:mondek, :retention)
+    Application.put_env(:mondek, :retention, %{previous | max_observations: 2})
+    on_exit(fn -> Application.put_env(:mondek, :retention, previous) end)
+
+    connect()
+    opening = measurement("OK", 1)
+    assert disposition(ingest(opening)) == "current"
+    insert_receipts(opening, 2, DateTime.add(at(), 1))
+
+    [first, second] =
+      Repo.all(from o in Observation, where: o.id != ^opening["id"], order_by: o.id)
+
+    # Move the original current receipt out of the three-row scenario.
+    next = measurement("OK", 2)
+    assert disposition(ingest(next, DateTime.add(at(), 2))) == "current"
+    Repo.delete!(Repo.get!(Observation, opening["id"]))
+
+    sweep = pause_after_candidates(:count, at(), 1)
+    assert_receive :candidate_selected, 3_000
+    Repo.delete!(second)
+    send(sweep.pid, :continue_sweep)
+
+    assert {:ok, %{deleted: %{observations: 0}}} = Task.await(sweep)
+    assert Repo.get!(Observation, first.id)
+    assert Repo.get!(Observation, next["id"])
+  end
+
+  defp pause_after_candidates(kind, at, limit) do
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(handler, [:mondek, :repo, :query], &__MODULE__.pause_discovery/4, self())
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    Task.async(fn ->
+      Process.put({__MODULE__, :pause_discovery}, "/* retention #{kind} candidates */")
+      Sweeper.sweep(at, limit)
+    end)
+  end
+
   def pause_discovery(_event, _measurements, %{query: query}, parent) do
-    if Process.get({__MODULE__, :pause_discovery}) &&
-         String.starts_with?(query, "/* retention age candidates */") do
+    prefix = Process.get({__MODULE__, :pause_discovery})
+
+    if prefix && String.starts_with?(query, prefix) do
       send(parent, :candidate_selected)
 
       receive do

@@ -39,24 +39,36 @@ Each `Sweeper.sweep/1` pass selects at most 1,000 eligible roots per history cat
 
 Each cleanup step commits independently. Terminal parent IDs are selected once and reused for all dependent deletes in that step. Shared incidents and their mutually referenced facts and evidence expire atomically. Observation discovery runs without application locks. Deletion locks candidate receipt assignments in ID order, then takes the monitoring-loss lock and recomputes protection from committed data. The [transaction contract](TRANSACTIONS-AND-LOCKS.md) describes the lock order.
 
-A receipt-time/ID index supports bounded oldest/newest selection without sorting a large equal-time backlog. It replaces the receipt-time-only index, retaining the same leading field for age queries. The ordinary transactional migration builds the replacement before dropping the old index; deployment startup runs migrations before serving the application. This is not an online index migration: building the index can temporarily block writes.
+Age discovery reads the eligible receipt-time range in index order. Count discovery reads the first excluded row from the existing receipt-time/ID index and uses its inclusive tuple boundary for the oldest eligible batch. The boundary includes the ID when receipt times tie. If that row is absent, count cleanup has no work. Each candidate statement collects protected IDs as a set before testing eligibility. A full discovery batch requests another pass even if the delete recheck finds a new reference and retains some candidates.
 
-A dedicated retention worker waits one second between full passes and sixty seconds when caught up. Monitoring reconciliation and notification recovery have their own tick. A timed-out step rolls back and the worker still attempts unrelated steps. Discovery has a ten-second statement budget. Protected writes have a 500 ms statement timeout, a 150 ms lock wait timeout and a two-second database transaction timeout. After a retryable database error, retry delay doubles from one second to at most sixty seconds and resets after a successful pass. Cancellation or connection failure halves the next root limit down to one. The reduced limit holds during catch-up and resets after a drained pass. Each pass selects from durable rows, so cancellation or restart needs no cleanup cursor.
+The receipt-time/ID index replaced the receipt-time-only index in an earlier migration. Upgrades from before that migration build the new index before dropping the old one. Startup runs migrations before serving the application, and the index build can temporarily block writes.
+
+Receipt writes commit at most 250 candidates at a time to bound how many row-by-row foreign-key checks can hold runner locks in one transaction. Each delete rechecks both the boundary and the protected set in a fresh PostgreSQL statement after acquiring the writer-compatible locks. Matching the discovered receipt ID, assignment and timestamp prevents a retry that re-admitted the same ID from being mistaken for the old receipt. An assignment can publish measurement references while holding its own lock. Monitoring-loss evidence publication uses the loss lock. Typed foreign keys also protect references from other owners.
+
+A dedicated retention worker waits one second between full passes and sixty seconds when caught up. Monitoring reconciliation and notification recovery have their own tick. A timed-out step rolls back and the worker still attempts unrelated steps. Discovery has a ten-second statement budget. Protected writes have a 500 ms statement timeout, a 150 ms lock wait timeout and a two-second database checkout deadline. After a retryable database error, retry delay doubles from one second to at most sixty seconds and resets after a successful pass. Cancellation or connection failure halves the next root limit down to one. The reduced limit holds during catch-up and resets after a drained pass. Each pass selects from durable rows, so cancellation or restart needs no cleanup cursor.
 
 The limit bounds selected roots, **not cascaded child rows, scanned rows, database size or elapsed time**. A single historical incident or maintenance series can own many children. Protected history can grow indefinitely. The implementation does not remove serialization, force expiry of unresolved work or promise a fixed ingestion latency.
 
 ## Reproducing the measurement
 
-Use the isolated native test database, never an operator installation:
+Use an isolated PostgreSQL Compose project, never an operator installation:
 
 ```sh
-devenv shell -- sh -c 'PGPORT=55433 docker compose -p mondek-tests up --detach --wait postgres'
-devenv shell -- sh -c 'cd controller && MONDEK_RETENTION_PROFILE_ROWS=100000 PGPORT=55433 MIX_ENV=test mix test profiles/retention.exs --trace'
-devenv shell -- docker compose -p mondek-tests stop postgres
+devenv shell -- sh -c 'PGPORT=55433 docker compose -p mondek-retention-profile up --detach --wait postgres'
+devenv shell -- sh -c 'cd controller && PGPORT=55433 MIX_ENV=test mix test profiles/retention.exs --trace'
+devenv shell -- sh -c 'cd controller && PGPORT=55433 MIX_ENV=test MONDEK_RETENTION_PROFILE_ROWS=400000 MONDEK_RETENTION_PROFILE_PLAN=1 mix test profiles/retention.exs --trace'
+devenv shell -- sh -c 'PGPORT=55433 docker compose -p mondek-retention-profile stop postgres'
 ```
 
-The opt-in profile guards the database name, host, port and Mix environment before its destructive test setup. Choose 10,000 or 100,000 synthetic aged historical receipts, plus one terminal incident per hundred receipts. It refreshes fixture-table statistics, admits real reports through the controller before and during each cleanup pass, samples database lock waits, drains subsequent passes and checks protected evidence. The synthetic terminal parents do not model large notification-child fan-out. This is a database/ingestion experiment, not an end-to-end test or a production capacity guarantee. See [the acceptance guide](../tests/e2e/README.md) for real-service coverage; record timing results together with the exact workload and host.
+The opt-in profile guards the database name, host, port and Mix environment before destructive fixture setup. It adds 105,000 or 400,000 synthetic receipts. They include an uninterrupted oldest run of protected receipts, eligible aged receipts and a recent equal-time cohort across the 100,000-receipt count boundary. It refreshes statistics and drains through the normal cleanup entry point while separate clients send control, state and observation requests to an actual HTTP listener. It checks every protected aged receipt and the real incident opening after the drain.
 
-In the controlled 100,000-receipt comparison, the worst measured ingestion wait fell from 7.54 seconds to 166 milliseconds. Cleanup required 101 committed passes and about 28% more summed work. Stale statistics produced a different, slower plan in a separate run; index availability and root limits alone do not guarantee these timings.
+Set `MONDEK_RETENTION_PROFILE_PLAN=1` to capture `EXPLAIN (ANALYZE, BUFFERS)` summaries for both candidate statements after their first cleanup batches. To compare with the earlier query on the same data, set `MONDEK_RETENTION_PROFILE_LEGACY_DIR` to a directory containing the earlier candidate SELECTs as `age.sql` and `count.sql`. The output separates summed sweep time from query-plan probes and reports the continuous HTTP request counts and maximum latency. The profile calls passes directly without the production one-second yield.
 
-Revisit batch sizing or query/index changes when real storage growth, cleanup duration or ingestion latency supplies evidence. If large protected histories or highly connected episodes dominate, profile those shapes directly rather than claiming that a row limit solves them.
+In the isolated PostgreSQL 18.6 runs, the optimized candidate queries used the receipt-time/ID index and a hashed protected set. The larger workload removed 296,706 receipts while accepting 706 new reports. Its longest pass was 427 ms, and all 4,000 aged protected receipts survived.
+
+| Synthetic receipts | Age candidate time, previous → current | Count candidate time, previous → current | Passes | Summed sweep time | Slowest runner request |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 105,000 | 6.1 → 4.7 ms | 1,290 → 13.3 ms | 4 | 0.81 s | 51 ms |
+| 400,000 | 592.9 → 18.8 ms | Timed out at 12 s → 29.1 ms | 297 | 74.05 s | 221 ms |
+
+The count boundary still reads up to the configured count in the index. Long protected runs still require scanning their index entries, and building the protected set depends on the retained reference tables. Retest on the target PostgreSQL host before treating local measurements as a capacity estimate.
