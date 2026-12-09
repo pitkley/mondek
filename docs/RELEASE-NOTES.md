@@ -11,6 +11,10 @@ Controller and SDK versions are both `0.0.14`, with Git tag `v0.0.14` and contro
 
 - A disposable Envoy Gateway example exercises browser SSO and delegated OAuth for read-only MCP. [Envoy Gateway setup](ENVOY-OPERATOR-MCP.md)
 
+## Dependency security
+
+- The controller updates Phoenix LiveView to 1.2.16. [CVE-2026-144442](https://osv.dev/vulnerability/EEF-CVE-2026-144442)
+
 ## Upgrading
 
 Back up PostgreSQL and the complete runner state directories before updating both components. Existing retention settings still apply. The schema and configuration requirements are unchanged from 0.0.13. [Upgrade guidance](UPGRADING.md#0014-retention-reliability)

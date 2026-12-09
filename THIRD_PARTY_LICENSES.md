@@ -3097,11 +3097,11 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-## hex:phoenix_live_view 1.2.14
+## hex:phoenix_live_view 1.2.16
 
 License: (MIT). Scope: controller.
 
-Source: https://repo.hex.pm/tarballs/phoenix_live_view-1.2.14.tar (sha256:1ca75ed52d3916f93299de990f152f3f49202d12849e526bf5f9b89b4ccf25f2)
+Source: https://repo.hex.pm/tarballs/phoenix_live_view-1.2.16.tar (sha256:791e7a36c8c3288366362f515a2fe52e561a31fcb20ea6e1e8c12e108028ed5d)
 
 ### LICENSE.md
 

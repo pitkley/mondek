@@ -439,11 +439,11 @@
       "scope": "controller",
       "sources": [
         {
-          "integrity": "sha256:1ca75ed52d3916f93299de990f152f3f49202d12849e526bf5f9b89b4ccf25f2",
-          "url": "https://repo.hex.pm/tarballs/phoenix_live_view-1.2.14.tar"
+          "integrity": "sha256:791e7a36c8c3288366362f515a2fe52e561a31fcb20ea6e1e8c12e108028ed5d",
+          "url": "https://repo.hex.pm/tarballs/phoenix_live_view-1.2.16.tar"
         }
       ],
-      "version": "1.2.14"
+      "version": "1.2.16"
     },
     {
       "ecosystem": "hex",
