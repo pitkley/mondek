@@ -8,6 +8,7 @@ defmodule Mondek.RetentionSweeper do
   alias Mondek.{Assignment, Conditions, Monitoring, MonitoringLoss, Occurrence, Repo}
 
   @batch_size 1000
+  @receipt_delete_size 250
   @tick 1000
 
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
@@ -73,16 +74,16 @@ defmodule Mondek.RetentionSweeper do
 
     case for({kind, {:error, reason}} <- results, do: {kind, reason}) do
       [] ->
+        {:ok, {observations, more_receipts?}} = Keyword.fetch!(results, :observations)
+        history = Keyword.drop(results, [:exhaustion, :observations])
+
+        counts =
+          Map.new(Keyword.delete(history, :sustain), fn {kind, {:ok, count}} -> {kind, count} end)
+
         {:ok,
          %{
-           deleted:
-             Map.new(Keyword.drop(results, [:exhaustion, :sustain]), fn {kind, {:ok, count}} ->
-               {kind, count}
-             end),
-           more?:
-             Enum.any?(Keyword.delete(results, :exhaustion), fn {_, {:ok, count}} ->
-               count == limit
-             end)
+           deleted: Map.put(counts, :observations, observations),
+           more?: more_receipts? or Enum.any?(history, fn {_, {:ok, count}} -> count == limit end)
          }}
 
       errors ->
@@ -307,104 +308,112 @@ defmodule Mondek.RetentionSweeper do
     controls.num_rows
   end
 
-  @legacy_references """
-  AND NOT EXISTS (SELECT 1 FROM occurrences n JOIN incidents i ON i.id=n.incident_id
-    WHERE n.payload->>'observation_id'=observations.id::text
-    AND (i.status='open' OR n.status NOT IN ('delivered','superseded')))
-  AND NOT EXISTS (SELECT 1 FROM incidents i WHERE observations.id IN
-    (i.opening_observation_id,i.latest_failure_observation_id,i.latest_observation_id,i.closing_observation_id))
-  AND NOT EXISTS (SELECT 1 FROM condition_incidents g WHERE g.closing_observation_id=observations.id)
-  AND NOT EXISTS (SELECT 1 FROM condition_facts f WHERE f.opening_observation_id=observations.id)
-  AND NOT EXISTS (SELECT 1 FROM occurrence_evidence e WHERE e.observation_id=observations.id)
-  AND NOT EXISTS (SELECT 1 FROM publisher_lifecycle_evidence e WHERE e.observation_id=observations.id)
-  AND NOT EXISTS (SELECT 1 FROM monitoring_gaps g
-    WHERE g.details->>'observation_id'=observations.id::text)
-  AND NOT EXISTS (SELECT 1 FROM monitoring_incidents m, unnest(m.member_snapshot) member
-    WHERE member->>'observation_id'=observations.id::text)
-  AND NOT EXISTS (SELECT 1 FROM monitoring_incidents m, unnest(m.closing_evidence) evidence
-    WHERE evidence->>'observation_id'=observations.id::text)
-  AND NOT EXISTS (SELECT 1 FROM occurrences n
-    WHERE n.monitoring_incident_id IS NOT NULL
-    AND (n.payload->'member_snapshot' @> jsonb_build_array(jsonb_build_object('observation_id',observations.id::text))
-      OR n.payload->'closing_evidence' @> jsonb_build_array(jsonb_build_object('observation_id',observations.id::text))))
-  """
-
   defp prune_observations(receipt_cutoff, history_cutoff, limit, max_observations) do
-    age = """
-    /* retention age candidates */
-    SELECT observations.id, assignment_id, received_at FROM observations WHERE received_at < $1
-    AND NOT EXISTS (SELECT 1 FROM assignments a WHERE (a.retired_at IS NULL OR a.retired_at >= $2) AND observations.id::text IN
-      (a.current->>'observation_id', a.current->>'confirmed_observation_id'))
-    AND NOT EXISTS (SELECT 1 FROM result_streams s JOIN assignments a ON a.id=s.assignment_id WHERE (s.retired_at IS NULL OR s.retired_at >= $2) AND observations.id::text IN (s.current->>'observation_id',s.current->>'confirmed_observation_id',
-      s.sustain->>'effective_observation_id', s.sustain#>>'{warn,observation_id}',
-      s.sustain#>>'{crit,observation_id}', s.sustain#>>'{previous,observation_id}'))
-    #{@legacy_references}
-    ORDER BY received_at,id LIMIT $3
-    """
+    case prune_receipts(:age, receipt_cutoff, history_cutoff, limit) do
+      {:ok, {aged, true}} ->
+        # A concurrent evidence change can leave some of this batch protected.
+        # Look for the next eligible aged rows before spending the rest on count.
+        {:ok, {aged, true}}
 
-    cap = """
-    /* retention count candidates */
-    SELECT observations.id, assignment_id, received_at FROM observations WHERE id IN (
-      SELECT id FROM observations ORDER BY received_at DESC,id DESC OFFSET $3
-    ) AND NOT EXISTS (SELECT 1 FROM assignments a WHERE (a.retired_at IS NULL OR a.retired_at >= $1) AND observations.id::text IN
-      (a.current->>'observation_id', a.current->>'confirmed_observation_id'))
-    AND NOT EXISTS (SELECT 1 FROM result_streams s JOIN assignments a ON a.id=s.assignment_id WHERE (s.retired_at IS NULL OR s.retired_at >= $1) AND observations.id::text IN (s.current->>'observation_id',s.current->>'confirmed_observation_id',
-      s.sustain->>'effective_observation_id', s.sustain#>>'{warn,observation_id}',
-      s.sustain#>>'{crit,observation_id}', s.sustain#>>'{previous,observation_id}'))
-    #{@legacy_references}
-    ORDER BY received_at,id LIMIT $2
-    """
-
-    with {:ok, aged} <-
-           prune_receipts(age, [receipt_cutoff, history_cutoff, limit], history_cutoff),
-         {:ok, capped} <-
-           prune_capped_receipts(cap, history_cutoff, limit - aged, max_observations) do
-      {:ok, aged + capped}
-    end
-  end
-
-  defp prune_capped_receipts(_query, _cutoff, 0, _max), do: {:ok, 0}
-
-  defp prune_capped_receipts(query, cutoff, limit, max),
-    do: prune_receipts(query, [cutoff, limit, max], cutoff)
-
-  defp prune_receipts(query, params, cutoff) do
-    case transaction("10s", 12_000, fn -> Repo.query!(query, params).rows end) do
-      {:ok, []} ->
-        {:ok, 0}
-
-      {:ok, candidates} ->
-        step(fn ->
-          assignment_ids = Enum.map(candidates, fn [_id, assignment_id, _at] -> assignment_id end)
-
-          Repo.all(
-            from a in Assignment,
-              where: a.id in ^assignment_ids,
-              order_by: a.id,
-              select: a.id,
-              lock: "FOR UPDATE"
-          )
-
-          MonitoringLoss.lock!()
-          [ids, assignments, receipt_times] = Enum.zip_with(candidates, & &1)
-
-          # READ COMMITTED supplies a new snapshot after the assignment and loss
-          # fences. A candidate from the unlocked scan is only a hint.
-          Repo.query!(
-            """
-            WITH protected(id) AS MATERIALIZED (#{protected_receipts("$4")})
-            DELETE FROM observations o
-            USING unnest($1::uuid[], $2::text[], $3::timestamp[]) candidate(id, assignment_id, received_at)
-            WHERE (o.id, o.assignment_id, o.received_at) = (candidate.id, candidate.assignment_id, candidate.received_at)
-            AND o.id::text NOT IN (SELECT id FROM protected WHERE id IS NOT NULL)
-            """,
-            [ids, assignments, receipt_times, cutoff]
-          ).num_rows
-        end)
+      {:ok, {aged, false}} ->
+        with {:ok, {capped, more?}} <-
+               prune_receipts(:count, max_observations, history_cutoff, limit - aged) do
+          {:ok, {aged + capped, more? or aged + capped == limit}}
+        end
 
       error ->
         error
     end
+  end
+
+  defp prune_receipts(kind, boundary, cutoff, limit) do
+    case transaction("10s", 12_000, fn ->
+           Repo.query!(receipt_candidates(kind), [cutoff, boundary, limit]).rows
+         end) do
+      {:ok, []} ->
+        {:ok, {0, false}}
+
+      {:ok, candidates} ->
+        with {:ok, count} <- delete_receipt_batches(candidates, kind, boundary, cutoff) do
+          {:ok, {count, length(candidates) == limit}}
+        end
+
+      error ->
+        error
+    end
+  end
+
+  defp receipt_candidates(kind) do
+    """
+    /* retention #{kind} candidates */
+    WITH protected(id) AS MATERIALIZED (#{protected_receipts("$1")})
+    SELECT o.id, o.assignment_id, o.received_at FROM observations o
+    WHERE #{receipt_eligibility(kind, "$2")}
+      AND o.id::text NOT IN (SELECT id FROM protected WHERE id IS NOT NULL)
+    ORDER BY o.received_at, o.id
+    LIMIT $3
+    """
+  end
+
+  defp receipt_eligibility(:age, bound), do: "o.received_at < #{bound}"
+
+  defp receipt_eligibility(:count, bound) do
+    # The boundary is the first excluded row, and may not exist when within cap.
+    """
+    (o.received_at, o.id) <= (
+      SELECT received_at, id FROM observations
+      ORDER BY received_at DESC, id DESC
+      OFFSET #{bound} LIMIT 1
+    )
+    """
+  end
+
+  # Foreign-key checks run per deleted row. Release the writer locks between
+  # smaller commits even when discovery fills the entire receipt budget.
+  defp delete_receipt_batches(candidates, kind, boundary, cutoff) do
+    candidates
+    |> Enum.chunk_every(@receipt_delete_size)
+    |> Enum.reduce_while({:ok, 0}, fn batch, {:ok, deleted} ->
+      case delete_receipts(batch, kind, boundary, cutoff) do
+        {:ok, count} -> {:cont, {:ok, deleted + count}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp delete_receipts(candidates, kind, boundary, cutoff) do
+    step(fn ->
+      [ids, assignments, receipt_times] = Enum.zip_with(candidates, & &1)
+
+      Repo.all(
+        from a in Assignment,
+          where: a.id in ^assignments,
+          order_by: a.id,
+          select: a.id,
+          lock: "FOR UPDATE"
+      )
+
+      MonitoringLoss.lock!()
+
+      # READ COMMITTED supplies a new snapshot after the assignment and loss
+      # fences. Check the boundary again in case another sweep deleted rows, and
+      # match the discovered version in case a replay re-admitted the same ID.
+      # The explicit ID predicate gives the planner a primary-key lookup even
+      # when the count boundary covers much of one assignment's history.
+      Repo.query!(
+        """
+        /* retention #{kind} delete */
+        WITH protected(id) AS MATERIALIZED (#{protected_receipts("$4")})
+        DELETE FROM observations o
+        USING unnest($1::uuid[], $2::text[], $3::timestamp[]) candidate(id, assignment_id, received_at)
+        WHERE o.id = ANY($1::uuid[])
+          AND (o.id, o.assignment_id, o.received_at) = (candidate.id, candidate.assignment_id, candidate.received_at)
+          AND #{receipt_eligibility(kind, "$5")}
+          AND o.id::text NOT IN (SELECT id FROM protected WHERE id IS NOT NULL)
+        """,
+        [ids, assignments, receipt_times, cutoff, boundary]
+      ).num_rows
+    end)
   end
 
   # Preserve textual equality for JSON references, including legacy values
