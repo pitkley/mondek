@@ -104,6 +104,10 @@ To turn off hosted SSO, first restore the restricted origin and the external gat
 
 Back up PostgreSQL and complete runner state directories, then update the controller and SDK together. This update adds no database migration. Keep the existing Cloudflare issuer, audiences, service token Client IDs and operation grants. Requests with a signed scalar audience can use the same grant as requests with a one-element audience array. If an API request is denied, use the Ray ID and reason code in the controller log to correlate it with the gateway. [Cloudflare diagnostics](CONTROLLER-AUTH.md#cloudflare-service-auth-for-machine-api-reads)
 
+## 0.0.14: retention reliability
+
+Back up PostgreSQL and the complete runner state directories, then update the controller and SDK together. Keep the existing volumes and retention settings. Upgrading from 0.0.13 requires no database migration. After startup, verify that runners continue to report while overdue receipt cleanup catches up. The controller resumes cleanup from existing database rows. [Retention policy and retry behavior](RETENTION.md)
+
 ## Runtime cases
 
 The additive correlation migration runs at packaged startup. Existing evidence, controls, jobs and identities remain unchanged. Back up before upgrading. Correlation batching defaults off and case acknowledgements remain explicit; rollback to older code requires a reviewed database rollback and must not discard case history silently.
