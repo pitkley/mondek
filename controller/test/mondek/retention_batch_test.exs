@@ -114,18 +114,43 @@ defmodule Mondek.RetentionBatchTest do
     assert Repo.get!(Assignment, "10000000-0000-4000-8000-000000000001").last_sequence == 8
   end
 
-  test "a rolled back cleanup pass leaves complete episodes available to retry" do
+  test "a cancelled parent deletion rolls back its children and other history still commits" do
     episodes = terminal_episodes(2)
-    before_counts = counts()
     future = DateTime.add(at(), 40 * 86_400)
 
-    assert {:error, :interrupted} =
-             Repo.transaction(fn ->
-               assert {:ok, %{deleted: %{incidents: 1}}} = Sweeper.sweep(future, 1)
-               Repo.rollback(:interrupted)
-             end)
+    monitoring_incident =
+      Repo.insert!(%Mondek.MonitoringIncident{
+        scope_kind: "coverage",
+        source_id: "retention",
+        scope_key: "coverage:retention",
+        label: "Expired coverage episode",
+        status: "closed",
+        opened_at: at(),
+        closed_at: at(),
+        closure_reason: "monitoring_restored",
+        member_count: 1
+      })
 
-    assert counts() == before_counts
+    Repo.query!("""
+    CREATE FUNCTION stall_terminal_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      PERFORM pg_sleep(2);
+      RETURN OLD;
+    END
+    $$
+    """)
+
+    Repo.query!(
+      "CREATE TRIGGER stall_terminal_delete BEFORE DELETE ON incidents FOR EACH ROW EXECUTE FUNCTION stall_terminal_delete()"
+    )
+
+    on_exit(fn ->
+      Repo.query!("DROP TRIGGER IF EXISTS stall_terminal_delete ON incidents")
+      Repo.query!("DROP FUNCTION IF EXISTS stall_terminal_delete()")
+    end)
+
+    assert {:error, [incidents: :query_canceled]} = Sweeper.sweep(future, 1)
+    refute Repo.get(Mondek.MonitoringIncident, monitoring_incident.id)
 
     for episode <- episodes do
       assert Repo.get!(Incident, episode.id)
@@ -133,7 +158,11 @@ defmodule Mondek.RetentionBatchTest do
       for id <- episode.attempts, do: assert(Repo.get!(Attempt, id))
     end
 
-    assert {:ok, %{deleted: %{incidents: 1}}} = Sweeper.sweep(future, 1)
+    Repo.query!("DROP TRIGGER stall_terminal_delete ON incidents")
+
+    assert {:ok, %{deleted: %{incidents: 1}}} =
+             Task.async(fn -> Sweeper.sweep(future, 1) end) |> Task.await()
+
     assert Repo.aggregate(Incident, :count) == 1
   end
 
@@ -259,12 +288,6 @@ defmodule Mondek.RetentionBatchTest do
 
       attempts = Repo.all(from a in Attempt, where: a.occurrence_id in ^occurrences, select: a.id)
       %{id: incident.id, occurrences: occurrences, attempts: attempts}
-    end
-  end
-
-  defp counts do
-    for schema <- [Incident, Occurrence, Attempt, Observation], into: %{} do
-      {schema, Repo.aggregate(schema, :count)}
     end
   end
 end

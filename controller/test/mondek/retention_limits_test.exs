@@ -10,9 +10,11 @@ defmodule Mondek.RetentionLimitsTest do
     assert disposition(ingest(opening)) == "current"
     insert_receipts(opening, 1001, DateTime.add(Monitoring.now(), -40 * 86_400))
 
-    assert {:noreply, 0} = Sweeper.handle_info(:tick, 0)
+    assert {:noreply, {1000, 1000}} = Mondek.RetentionSweeper.handle_info(:sweep, {1000, 1000})
     assert Repo.aggregate(Observation, :count) == 2
-    assert {:noreply, 1} = Sweeper.handle_info(:tick, 0)
+    assert_receive :sweep, 1500
+    assert {:noreply, {1000, 1000}} = Mondek.RetentionSweeper.handle_info(:sweep, {1000, 1000})
+    refute_receive :sweep, 1100
     assert Repo.aggregate(Observation, :count) == 1
     assert Repo.get!(Observation, opening["id"])
   end
@@ -40,6 +42,52 @@ defmodule Mondek.RetentionLimitsTest do
     assert {:ok, %{deleted: %{observations: 0}, more?: false}} = Sweeper.sweep(future, 2)
     assert Repo.get!(Assignment, "10000000-0000-4000-8000-000000000001").last_sequence == 1
     assert disposition(ingest(opening)) == "duplicate"
+  end
+
+  test "a stale candidate cannot delete a receipt re-admitted at a newer time" do
+    connect()
+    old = measurement("OK", 1)
+    assert disposition(ingest(old)) == "current"
+    assert disposition(ingest(measurement("OK", 2))) == "current"
+    old_id = old["id"]
+
+    Repo.update_all(from(o in Observation, where: o.id == ^old_id),
+      set: [received_at: DateTime.add(at(), -8 * 86_400)]
+    )
+
+    parent = self()
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(handler, [:mondek, :repo, :query], &__MODULE__.pause_discovery/4, parent)
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    sweep =
+      Task.async(fn ->
+        Process.put({__MODULE__, :pause_discovery}, true)
+        Sweeper.sweep(at())
+      end)
+
+    assert_receive :candidate_selected, 3_000
+    assert {:ok, %{deleted: %{observations: 1}}} = Sweeper.sweep(at())
+    assert disposition(ingest(old)) == "historical"
+    send(sweep.pid, :continue_sweep)
+    assert {:ok, %{deleted: %{observations: 0}}} = Task.await(sweep)
+    assert Repo.get!(Observation, old_id).received_at == at()
+  end
+
+  def pause_discovery(_event, _measurements, %{query: query}, parent) do
+    if Process.get({__MODULE__, :pause_discovery}) &&
+         String.starts_with?(query, "/* retention age candidates */") do
+      send(parent, :candidate_selected)
+
+      receive do
+        :continue_sweep -> :ok
+      after
+        5_000 -> :ok
+      end
+    end
   end
 
   @tag timeout: 60_000
