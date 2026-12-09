@@ -55,6 +55,147 @@ defmodule Mondek.APITest do
     assert Repo.aggregate(Occurrence, :count) == 1
   end
 
+  test "stalled receipt discovery does not stop runner traffic or notification ticks", %{url: url} do
+    assert {200, _} = post(url, "/api/v1/runner/control", control())
+    time = DateTime.to_iso8601(Monitoring.now())
+
+    report = fn sequence ->
+      measurement("CRIT", sequence, %{"started_at" => time, "evaluated_at" => time})
+      |> put_in(["results", Access.at(0), "source_at"], time)
+    end
+
+    opening = report.(1)
+
+    assert {200, %{"dispositions" => [%{"disposition" => "current"}]}} =
+             post(url, "/api/v1/runner/observations", envelope([opening]))
+
+    assignment = Repo.get!(Assignment, opening["assignment_id"])
+
+    Repo.insert_all(Mondek.SourceInventory, [
+      %{
+        runner_id: opening["installation_id"],
+        source_id: assignment.source_id,
+        revision: 1,
+        source_revision: String.duplicate("a", 64),
+        payload: %{},
+        received_at: Monitoring.now()
+      }
+    ])
+
+    [job] = Repo.all(Oban.Job)
+
+    Repo.update!(
+      Ecto.Changeset.change(job,
+        state: "scheduled",
+        scheduled_at: DateTime.add(Monitoring.now(), 600),
+        args: Map.put(job.args, "mondek_hold_revision", -1)
+      )
+    )
+
+    # Replace one read-only dependency of receipt discovery with a slow view.
+    # The original evidence table and its constraints stay intact.
+    Repo.query!("ALTER TABLE publisher_lifecycle_evidence RENAME TO retention_test_evidence")
+
+    Repo.query!("""
+    CREATE VIEW publisher_lifecycle_evidence AS
+    SELECT observation_id FROM retention_test_evidence
+    UNION ALL SELECT gen_random_uuid() WHERE pg_sleep(8) IS NOT NULL
+    """)
+
+    on_exit(fn ->
+      Repo.query!("DROP VIEW publisher_lifecycle_evidence")
+      Repo.query!("ALTER TABLE retention_test_evidence RENAME TO publisher_lifecycle_evidence")
+    end)
+
+    old_id = Ecto.UUID.generate()
+
+    Repo.query!(
+      """
+      INSERT INTO observations (id,assignment_id,installation_id,session_id,generation,sequence,
+        started_at,evaluated_at,received_at,payload,disposition)
+      SELECT $1,assignment_id,installation_id,session_id,generation,sequence,
+        started_at,evaluated_at,received_at - interval '10 days',payload,'historical'
+      FROM observations WHERE id=$2
+      """,
+      [Ecto.UUID.dump!(old_id), Ecto.UUID.dump!(opening["id"])]
+    )
+
+    start_supervised!(Mondek.RetentionSweeper)
+    backend = wait_for_sleeping_retention(System.monotonic_time(:millisecond) + 4_000)
+    start_supervised!(Mondek.Sweeper)
+
+    state =
+      Map.merge(Map.take(opening, ~w(installation_id session_id assignment_id generation)), %{
+        "version" => 1,
+        "boot" => 1,
+        "operation" => "get",
+        "scope" => "source",
+        "source_id" => assignment.source_id,
+        "key" => "profile"
+      })
+
+    requests = [
+      {"/api/v1/runner/control", control()},
+      {"/api/v1/runner/state", state},
+      {"/api/v1/runner/observations", envelope([report.(2)])}
+    ]
+
+    results =
+      Enum.map(requests, fn {path, body} -> Task.async(fn -> post(url, path, body) end) end)
+
+    assert [
+             {200, _},
+             {200, %{"status" => "missing"}},
+             {200, %{"dispositions" => [%{"disposition" => "current"}]}}
+           ] = Task.await_many(results, 5_000)
+
+    assert_eventually(
+      fn -> Repo.get!(Oban.Job, job.id).state == "available" end,
+      System.monotonic_time(:millisecond) + 3_000
+    )
+
+    assert %{rows: [[true]]} = Repo.query!("SELECT pg_cancel_backend($1)", [backend])
+    assert :sys.get_state(Mondek.RetentionSweeper) == {2000, 500}
+
+    Repo.query!(
+      "CREATE OR REPLACE VIEW publisher_lifecycle_evidence AS SELECT observation_id FROM retention_test_evidence"
+    )
+
+    assert_eventually(
+      fn -> is_nil(Repo.get(Observation, old_id)) end,
+      System.monotonic_time(:millisecond) + 4_000
+    )
+
+    assert Repo.get!(Observation, opening["id"])
+  end
+
+  defp wait_for_sleeping_retention(deadline) do
+    assert_eventually(
+      fn ->
+        case Repo.query!("""
+             SELECT pid FROM pg_stat_activity WHERE wait_event='PgSleep'
+               AND datname=current_database()
+             """).rows do
+          [[pid]] -> pid
+          [] -> false
+        end
+      end,
+      deadline
+    )
+  end
+
+  defp assert_eventually(check, deadline) do
+    result = check.()
+
+    if result do
+      result
+    else
+      assert System.monotonic_time(:millisecond) < deadline
+      Process.sleep(10)
+      assert_eventually(check, deadline)
+    end
+  end
+
   test "exact numeric retries survive JSONB representation changes without rounding conflicts", %{
     url: url
   } do
