@@ -6,6 +6,12 @@ When a Condition changes for the same monitored output, **Measurement history** 
 
 For a sustaining output, **Qualified health** identifies the severity and observation used for incident handling. **Pending sustain** shows each threshold that is still accumulating fresh evidence. **Latest measurement** shows the reported result, including a failure that is still pending.
 
+## Notification behavior
+
+Open **Notification behavior** to see which controls apply now and what could change delivery. Acknowledgement and maintenance can overlap. Ending one hold leaves the others in effect. A measurement can also be awaiting failure qualification, in which case there may be no incident to notify about yet.
+
+For a flapping result, check the current [flapping policy](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings), the start of the episode, the number of suppressed repeats and what a Critical would do. Follow **View latest suppression** for the recorded decision. **Last accepted failure** links to receiver acceptance, which can predate the current policy or a recovery. **Latest notification** shows the newest recorded decision for comparison.
+
 ## Stability
 
 **Stability** shows rapid changes and recurring failures in measured health, independently of qualified incident severity. A flapping result can have a healthy latest measurement. The counts reflect the latest accepted evidence. Overdue or missing evidence cannot establish recovery. Retired results show historical stability only.
