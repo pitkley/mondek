@@ -6,6 +6,12 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Flapping detection and delivery
+
+The next controller upgrade enables **Suppress repeats** for individual results on existing and new installations. Choose **Notifications → Flapping settings → Observe** to keep ordinary delivery. Review the [policy and thresholds](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings) before rollout. Detection starts with new measurements. It does not backfill history, rewrite prior notifications or require new check declarations.
+
+Packaged startup adds the result stream detector and delivery projections, creates the singleton policy table and replaces the individual occurrence uniqueness index with separate indexes for ordinary notifications and stability boundaries. Allow for the index rebuild on installations with large notification histories. Back up PostgreSQL before upgrading. Existing consumer and runner wire formats are unchanged.
+
 ## Fresh database baseline
 
 The initial database migration creates the current application schema and the pinned Oban schema. It requires a fresh database and refuses a database containing other migration versions. Historical pre-publication installations require a separately reviewed private transition; replacing migration records or pointing a fresh Compose project at an old volume is not an upgrade procedure. The baseline cannot be rolled back destructively through `ecto.rollback`.

@@ -80,9 +80,11 @@ With no `template`, the body is a JSON document with `version: 1` and these fiel
 | `evidence` | `health`, `measured_health`, `display_health`, `source_at`, `environment`, `target`, `affected_count`, `scope` |
 | root | `version`, `notice` |
 
-Events are `problem`, `updated`, `recovered`, `closed`, `monitoring_lost` and `monitoring_restored`. Incident type is `health` (including shared conditions) or `monitoring_loss`; opt-in case batches use `correlation`. IDs and original timestamps retain their source identities. Optional evidence values are JSON null. A target, when present, has `key`, `kind` and `label`. `health` describes the incident at notification creation; `measured_health` is the triggering measurement when available. On measured recovery, `display_health` uses the recovery measurement rather than the incident's prior failing severity. Monitoring-loss documents leave target health null; restored monitoring does not establish healthy targets. Administrative closure is `closed`, with its reason preserved, rather than a manufactured recovery.
+Events are `problem`, `updated`, `recovered`, `closed`, `flapping_detected`, `flapping_ended`, `monitoring_lost` and `monitoring_restored`. Incident type is `health` (including shared conditions) or `monitoring_loss`; opt-in case batches use `correlation`. IDs and original timestamps retain their source identities. Optional evidence values are JSON null. A target, when present, has `key`, `kind` and `label`. `health` describes the incident at notification creation; `measured_health` is the triggering measurement when available. On measured recovery, `display_health` uses the recovery measurement rather than the incident's prior failing severity. Monitoring-loss documents leave target health null; restored monitoring does not establish healthy targets. Administrative closure is `closed`, with its reason preserved, rather than a manufactured recovery.
 
 Opt-in correlation batch documents also include `batch.scope`, `batch.members` and `batch.failure_batch_id`. The members identify the exact episodes covered by that immutable batch. Terminal documents describe those episodes ending, not recovery of the whole case. Existing native notifications retain their frozen documents. Before enabling batching, update custom webhook receivers and templates to handle correlation documents and their aggregate scope; see [exact batch delivery](EXACT-BATCH-DELIVERY.md).
+
+For [flapping](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings) boundaries, use `display_health` for current qualified health. A check can stabilize at Critical. The summary includes the suppression count and the start time. A boundary and a coincident incident transition share one notification.
 
 The title is bounded to a 240-character label plus its event heading, summary to 4000 characters and target label to 512 characters. The document intentionally exposes a stable notification view rather than internal reducer payloads. Fields may be added compatibly to v1; incompatible meaning or shape changes require a new version. Receivers should ignore additional fields. Group details and full monitoring scope remain available through the incident link.
 
@@ -122,7 +124,7 @@ From the source checkout:
 devenv shell -- sh -c 'cd controller && mix mondek.webhook.preview --template teams --event recovered'
 ```
 
-The command compiles the controller but does not start it, access a database, load private webhook configuration or send a request. Omit `--template` for default Mondek JSON. Select `--event problem|updated|recovered|closed|monitoring_lost|monitoring_restored`. Use `--template PATH` for a custom template and `--input DOCUMENT.json` for a real or synthetic normalized document instead of an example. Output goes to stdout; treat real notification content as private.
+The command compiles the controller but does not start it, access a database, load private webhook configuration or send a request. Omit `--template` for default Mondek JSON. Select `--event problem|updated|recovered|closed|flapping_detected|flapping_ended|monitoring_lost|monitoring_restored`. Use `--template PATH` for a custom template and `--input DOCUMENT.json` for a real or synthetic normalized document instead of an example. Output goes to stdout; treat real notification content as private.
 
 ## Delivery, changes and retries
 

@@ -72,3 +72,7 @@ In the isolated PostgreSQL 18.6 runs, the optimized candidate queries used the r
 | 400,000 | 592.9 → 18.8 ms | Timed out at 12 s → 29.1 ms | 297 | 74.05 s | 221 ms |
 
 The count boundary still reads up to the configured count in the index. Long protected runs still require scanning their index entries, and building the protected set depends on the retained reference tables. Retest on the target PostgreSQL host before treating local measurements as a capacity estimate.
+
+## Flapping
+
+An active result stream retains the last incident needed to announce stabilization while flapping or awaiting a qualified end. Normal retention resumes after stabilization or retirement. Per-stream detection retains at most 20 recent readings, 64 failure starts, 64 timeline segments and 20 boundary events. Suppressed notifications follow terminal incident history retention.
