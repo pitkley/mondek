@@ -292,6 +292,8 @@ defmodule Mondek.Monitoring do
           context = lock_delivery_context!(existing, at)
           occurrence = Repo.one!(from o in Occurrence, where: o.id == ^id, lock: "FOR UPDATE")
 
+          if occurrence.status == "suppressed", do: Repo.rollback(:suppressed)
+
           if delivery_context_eligibility(occurrence, context, at) in [:delivered, :superseded],
             do: Repo.rollback(:superseded)
 
@@ -1229,7 +1231,7 @@ defmodule Mondek.Monitoring do
     result = Enum.find(observation.payload["results"], &(&1["key"] == incident.result_key)) || %{}
     assignment = Repo.get!(Assignment, incident.assignment_id)
     payload = if flap, do: Map.put(payload, "flapping", flap), else: payload
-    suppressed? = flap && flap["suppressed"]
+    suppression = Mondek.FlapDelivery.suppression(flap, kind)
 
     {payload, destination} =
       Mondek.NotificationDelivery.snapshot(
@@ -1244,14 +1246,15 @@ defmodule Mondek.Monitoring do
         id: id,
         incident_id: incident.id,
         kind: kind,
-        status: if(suppressed?, do: "superseded", else: "pending"),
+        status: if(suppression, do: "suppressed", else: "pending"),
+        suppression: suppression,
         attention_revision: incident.attention_revision,
         payload: payload,
         destination: destination,
         inserted_at: at
       })
 
-    unless suppressed?, do: enqueue_notification!(o.id, destination)
+    unless suppression, do: enqueue_notification!(o.id, destination)
     o
   end
 
@@ -1518,7 +1521,7 @@ defmodule Mondek.Monitoring do
       unresolved =
         Repo.all(
           from o in all_occurrences,
-            where: o.status not in ["delivered", "superseded"],
+            where: o.status not in ["delivered", "superseded", "suppressed"],
             order_by: [asc: o.inserted_at, asc: o.id],
             limit: 100
         )
@@ -1689,7 +1692,9 @@ defmodule Mondek.Monitoring do
         from i in Incident, where: i.status == "closed", order_by: [desc: i.closed_at], limit: 100
       )
 
-    unresolved = from o in Occurrence, where: o.status not in ["delivered", "superseded"]
+    unresolved =
+      from o in Occurrence, where: o.status not in ["delivered", "superseded", "suppressed"]
+
     backlog_total = Repo.aggregate(unresolved, :count)
 
     backlog =
@@ -1698,7 +1703,7 @@ defmodule Mondek.Monitoring do
     terminal =
       Repo.all(
         from o in Occurrence,
-          where: o.status in ["delivered", "superseded"],
+          where: o.status in ["delivered", "superseded", "suppressed"],
           order_by: [desc: o.inserted_at],
           limit: 100
       )
@@ -2009,7 +2014,7 @@ defmodule Mondek.Monitoring do
         end
 
       next_retry =
-        if delivery_enabled and eligibility not in [:delivered, :superseded] and
+        if delivery_enabled and eligibility not in [:delivered, :superseded, :suppressed] and
              occurrence.status not in ["exhausted", "delivering"] and
              not (gates != [] and is_nil(gated_until)) do
           case Map.get(scheduled, occurrence.id) do
@@ -2041,7 +2046,7 @@ defmodule Mondek.Monitoring do
         "delivery_enabled" => delivery_enabled,
         "can_retry" =>
           delivery_enabled and occurrence.status == "exhausted" and
-            eligibility not in [:delivered, :superseded] and
+            eligibility not in [:delivered, :superseded, :suppressed] and
             not MapSet.member?(active_jobs, occurrence.id)
       })
     end)

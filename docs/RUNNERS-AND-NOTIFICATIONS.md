@@ -14,7 +14,7 @@ Execution and upload information is the last reported snapshot. It can predate t
 
 ## Inspect a notification
 
-The dedicated notification inventory defaults to outstanding delivery. Exhausted automatic retries appear first, followed by retrying, queued and in-progress work, with oldest first within each state. Accepted and superseded history is available through the status filter. Installation-wide counters remain complete across pages. A held failure notification states whether acknowledgement or maintenance applies; holding delivery does not resolve an incident.
+The dedicated notification inventory defaults to outstanding delivery. Exhausted automatic retries appear first, followed by retrying, queued and in-progress work, with oldest first within each state. The status filter includes receiver acceptance, policy suppression and superseded history. Installation-wide counters remain complete across pages. A held failure notification states whether acknowledgement or maintenance applies; holding delivery does not resolve an incident.
 
 Open a notification to inspect its original receiver, incident or result, controls, latest response and bounded attempt history. The exact detail remains available when the notification changes status and no longer matches the originating list filter. Returning to the list restores that filter and page, clamped if its last page disappeared. Reconnecting preserves the selected list page and unsent retry reason without submitting it.
 
@@ -32,7 +32,7 @@ Open **Notifications → Flapping settings** to choose one policy for individual
 
 For example, after a receiver accepts **Flapping detected · Warning**, another Warning following a brief OK is suppressed. A Critical still goes through. When the result stabilizes, **Flapping ended** reports its qualified health, which can still be Critical. Receiver errors and ambiguous attempts do not count as acceptance. When flapping starts on recovery, the controller can use a failure accepted for that incident to avoid repeating the same alert. When a boundary coincides with a notification, one message carries both. Delivery still respects existing controls. Flapping messages are delivered individually so a case batch cannot lose the stability information.
 
-Measurements and incident history continue throughout suppression. Choose **Superseded** in the notification status filter to find suppressed repeats and open a row for its reason and count. These records have no delivery job or retry. A result can show flapping even when [failure sustain](OUTPUT-SUSTAIN-DESIGN.md) prevents an incident. Notification boundaries wait for qualified evidence and require an incident to reference.
+Measurements and incident history continue throughout suppression. Choose **Suppressed** in the notification status filter to find deliberately withheld repeats and recoveries. Open a row for its reason and episode count. These decisions are final and consume no attempts or retry budget. **Superseded** covers obsolete work and native notifications covered by exact case batches. Temporary maintenance or acknowledgement holds remain outstanding. A result can show flapping even when [failure sustain](OUTPUT-SUSTAIN-DESIGN.md) prevents an incident. Notification boundaries wait for qualified evidence and require an incident to reference.
 
 ### Detection rules
 

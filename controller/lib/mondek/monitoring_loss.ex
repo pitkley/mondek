@@ -896,7 +896,7 @@ defmodule Mondek.MonitoringLoss do
   def prune!(cutoff, limit) do
     terminal = """
     SELECT i.id FROM monitoring_incidents i WHERE i.status='closed' AND i.closed_at < $1
-    AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.monitoring_incident_id=i.id AND o.status NOT IN ('delivered','superseded'))
+    AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.monitoring_incident_id=i.id AND o.status NOT IN ('delivered','superseded','suppressed'))
     AND NOT EXISTS (SELECT 1 FROM oban_jobs j JOIN occurrences o ON j.args->>'occurrence_id'=o.id::text WHERE o.monitoring_incident_id=i.id AND j.state NOT IN ('completed','cancelled','discarded'))
     ORDER BY i.closed_at,i.id LIMIT $2
     """

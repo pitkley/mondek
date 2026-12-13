@@ -12,6 +12,8 @@ The next controller upgrade enables **Suppress repeats** for individual results 
 
 Packaged startup adds the result stream detector and delivery projections, creates the singleton policy table and replaces the individual occurrence uniqueness index with separate indexes for ordinary notifications and stability boundaries. Allow for the index rebuild on installations with large notification histories. Back up PostgreSQL before upgrading. Existing consumer and runner wire formats are unchanged.
 
+A subsequent startup migration adds the `suppression` decision to notification history and rebuilds the terminal and outstanding notification indexes. It reclassifies a previously superseded individual notification only when the original payload explicitly records active flapping suppression with an episode ID and no attempt, delivery credit or acceptance exists. Ambiguous history stays superseded. Payloads, identities and destinations remain unchanged. Clients that previously searched for suppressed repeats under `superseded` should query `notification_status=suppressed`.
+
 ## Fresh database baseline
 
 The initial database migration creates the current application schema and the pinned Oban schema. It requires a fresh database and refuses a database containing other migration versions. Historical pre-publication installations require a separately reviewed private transition; replacing migration records or pointing a fresh Compose project at an old volume is not an upgrade procedure. The baseline cannot be rolled back destructively through `ecto.rollback`.

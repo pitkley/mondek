@@ -281,7 +281,9 @@ defmodule MondekWeb.API.Contract do
         S.enum(~w(attention name last_contact))
 
       name == "notification_status" ->
-        S.enum(~w(unresolved exhausted pending retrying delivering delivered superseded all))
+        S.enum(
+          ~w(unresolved exhausted pending retrying delivering delivered suppressed superseded all)
+        )
 
       name == "notification_event" ->
         S.enum(~w(firing update resolved))

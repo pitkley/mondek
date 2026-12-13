@@ -30,6 +30,8 @@ defmodule MondekWeb.NotificationRetry do
     do:
       "The previous delivery job is still finishing. Wait briefly and review its status before retrying."
 
+  def error_message(:suppressed), do: "Policy suppressed this notification. It cannot be retried."
+
   def error_message(:superseded),
     do: "This notification no longer applies to the current incident and cannot be retried."
 

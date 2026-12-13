@@ -8,6 +8,16 @@ defmodule Mondek.FlapDelivery do
   import Ecto.Query
   alias Mondek.{Incident, Monitoring, Occurrence, Repo, ResultStream}
 
+  def suppression(%{"suppressed" => true, "episode_id" => id}, kind) do
+    %{
+      "policy" => "flapping",
+      "reason" => if(kind == "resolved", do: "recovery", else: "repeat_failure"),
+      "episode_id" => id
+    }
+  end
+
+  def suppression(_, _), do: nil
+
   def plan(_, _, nil, nil), do: nil
 
   def plan(stream, incident, kind, event) do
