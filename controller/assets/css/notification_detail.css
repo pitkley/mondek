@@ -28,3 +28,13 @@
 #flapping-policy label { display: flex; align-items: baseline; gap: 8px; cursor: pointer; }
 #flapping-policy strong { display: block; }
 #flapping-policy [role=status] { margin-top: 6px; }
+
+.result-notification { font-size: 13px; overflow-wrap: anywhere; }
+.result-notification + .result-notification { border-top: 1px solid var(--preview-line); }
+.result-notification-summary { display: grid; gap: 5px; padding: 10px var(--preview-content-inset); }
+.result-notification-summary strong { font-weight: 600; }
+@media (max-width: 480px) {
+  :is(.result-notification, [data-notification-body]) .preview-incident-fact-table :is(th,td) { padding: 8px; }
+  :is(.result-notification, [data-notification-body]) .preview-incident-fact-table th { width: 39%; }
+  .result-notification .preview-incident-fact-table td > a { display: block; }
+}
