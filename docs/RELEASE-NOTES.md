@@ -1,26 +1,19 @@
-# Unreleased
+# Mondek 0.0.15
 
-Mondek detects rapid health changes and recurring failures. **Suppress repeats** is enabled by default for individual results, including upgraded installations. Review [notification behavior](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings) and [startup migrations](UPGRADING.md#flapping-detection-and-delivery). Checks and Overview now highlight flapping even during healthy intervals.
+Controller and SDK versions are both `0.0.15`, with Git tag `v0.0.15` and controller image tag `0.0.15`. Mondek remains experimental. Run matching controller and SDK versions.
 
-**Suppressed** is now a separate terminal notification status in the UI and API. Update clients that enumerate statuses or calculate outstanding work. The startup migration reclassifies only explicitly recorded, unattempted flapping suppressions. [Result detail](RESULT-DETAIL.md#notification-behavior) explains current controls, links to recorded decisions and brings measurements, incidents and delivery attempts together in a filterable investigation timeline.
+## Flapping and notification delivery
 
-# Mondek 0.0.14
+Mondek detects rapid health changes and recurring failures. Checks and Overview highlight flapping even during healthy intervals. **Suppress repeats** is enabled by default for individual results, including upgraded installations. A new Critical can still alert after an accepted Warning. Choose **Observe** in [Flapping settings](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings) to keep ordinary delivery.
 
-Controller and SDK versions are both `0.0.14`, with Git tag `v0.0.14` and controller image tag `0.0.14`. Mondek remains experimental. Run matching controller and SDK versions.
+## Investigating a result
 
-## Retention reliability
+[Result detail](RESULT-DETAIL.md#notification-behavior) explains active holds, suppression and retries alongside recorded delivery decisions. The filterable timeline connects measurements, incidents, flapping boundaries, controls and delivery attempts across incidents.
 
-- Retention runs independently of the monitoring and notification tick. A timed-out cleanup step rolls back and retries with backoff. Committed steps stay durable, and terminal parents and their dependent history still expire together.
-- Observation cleanup uses the receipt-time and ID index and checks protected evidence again before each delete. Smaller write transactions reduce contention with runner control, consumer state and observation requests during catch-up. [Retention policy and measurements](RETENTION.md)
+## Controller dependencies
 
-## Gateway documentation
-
-- A disposable Envoy Gateway example exercises browser SSO and delegated OAuth for read-only MCP. [Envoy Gateway setup](ENVOY-OPERATOR-MCP.md)
-
-## Dependency security
-
-- The controller updates Phoenix LiveView to 1.2.16. [CVE-2026-144442](https://osv.dev/vulnerability/EEF-CVE-2026-144442)
+The controller updates Phoenix to 1.8.18, Mint to 1.12.0 and HPAX to 1.1.1 to address Hex security advisories.
 
 ## Upgrading
 
-Back up PostgreSQL and the complete runner state directories before updating both components. Existing retention settings still apply. The schema and configuration requirements are unchanged from 0.0.13. [Upgrade guidance](UPGRADING.md#0014-retention-reliability)
+Back up PostgreSQL and complete runner state directories before updating both components. Allow time for startup migrations to rebuild notification indexes. **Suppressed** is now a separate terminal status in the UI and API. Update clients that enumerate statuses or calculate outstanding work. Only explicitly recorded, unattempted flapping suppressions qualify for reclassification. [Upgrade guidance](UPGRADING.md#0015-flapping-detection-and-delivery)
