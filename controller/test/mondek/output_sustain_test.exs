@@ -602,6 +602,9 @@ defmodule Mondek.OutputSustainTest do
       assert has_element?(view, ".preview-result-measurement", "Critical")
       assert has_element?(view, "[id$='result-qualified-health']", "Awaiting qualification")
       assert has_element?(view, "[data-sustain-severity='CRIT']", "Critical · 5 s")
+      assert has_element?(view, "[data-result-notifications]", "Waiting for qualification")
+      assert has_element?(view, "[data-result-notifications]", "Critical needs 5 seconds")
+      assert has_element?(view, "[data-result-notifications]", "No incident has qualified yet")
     end
 
     conn = get(build_conn(), "/api/v1/results/#{stream.id}/inspection")

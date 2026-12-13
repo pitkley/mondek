@@ -49,6 +49,12 @@ defmodule Mondek.NotificationEligibility do
       else: ack
   end
 
+  @doc "An accepted severity covers only repeats with no new material impact."
+  def repeat?(state, health, impacts) do
+    Monitoring.severity(health) <= Monitoring.severity(state["highest"]) and
+      Enum.all?(impacts, &(&1["key"] in (state["impacts"] || [])))
+  end
+
   defp decision([]), do: :eligible
 
   defp decision(controls) do

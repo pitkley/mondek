@@ -86,7 +86,7 @@ defmodule Mondek.FlapDelivery do
 
     suppress =
       mode == "suppress_repeats" and is_nil(event) and
-        (healthy or covered?(state, owner))
+        (healthy or Mondek.NotificationEligibility.repeat?(state, owner.health, owner.impacts))
 
     # A suppressed firing had no attempt. Record its matching suppression too,
     # but never invent a normal recovery for an unattempted alert.
@@ -145,11 +145,6 @@ defmodule Mondek.FlapDelivery do
       )
 
     if payload, do: cover(state, payload), else: state
-  end
-
-  defp covered?(state, owner) do
-    Monitoring.severity(owner.health) <= Monitoring.severity(state["highest"]) and
-      Enum.all?(owner.impacts, &(&1["key"] in (state["impacts"] || [])))
   end
 
   defp cover(state, payload) do
