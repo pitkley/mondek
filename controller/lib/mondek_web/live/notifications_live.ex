@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule MondekWeb.NotificationsLive do
   use MondekWeb, :live_view
-  alias Mondek.{Monitoring, NotificationFilters}
+  alias Mondek.{FlappingPolicy, Monitoring, NotificationFilters}
 
   alias MondekWeb.{
     BrowserNavigation,
@@ -15,6 +15,13 @@ defmodule MondekWeb.NotificationsLive do
     ScalarFilterPicker
   }
 
+  @policies [
+    {"suppress_repeats", "Suppress repeats",
+     "Announce flapping and stabilization. Keep severity escalations and suppress repeated failures and recoveries."},
+    {"notify", "Notify", "Announce flapping and stabilization alongside ordinary notifications."},
+    {"observe", "Observe", "Show flapping in Checks and keep ordinary notifications unchanged."}
+  ]
+
   @impl true
   def mount(_, _, socket) do
     if connected?(socket), do: Process.send_after(self(), :tick, 2_000)
@@ -23,6 +30,9 @@ defmodule MondekWeb.NotificationsLive do
      assign(socket,
        filters: NotificationFilters.params(%{}),
        filter_picker: nil,
+       policy: nil,
+       policy_draft: nil,
+       policy_feedback: nil,
        now: Monitoring.now(),
        page_title: "Notifications"
      )}
@@ -77,6 +87,26 @@ defmodule MondekWeb.NotificationsLive do
   end
 
   @impl true
+  def handle_event(event, params, %{assigns: %{selection: "", full_page: false}} = socket)
+      when event in ["edit_flapping", "save_flapping"] and is_map(params) do
+    revision = socket.assigns.policy.revision
+    mode = params["mode"]
+
+    cond do
+      params["revision"] != to_string(revision) ->
+        policy_result(socket, {:error, :stale})
+
+      !List.keymember?(@policies, mode, 0) ->
+        policy_result(socket, {:error, :invalid})
+
+      event == "edit_flapping" ->
+        {:noreply, assign(socket, policy_draft: mode, policy_feedback: nil)}
+
+      true ->
+        policy_result(socket, FlappingPolicy.save(mode, revision))
+    end
+  end
+
   def handle_event("search", %{"search" => value}, socket),
     do: patch_filters(socket, %{"search" => ScalarFilterPicker.text(value)})
 
@@ -152,6 +182,23 @@ defmodule MondekWeb.NotificationsLive do
 
   def handle_event(_, _, socket), do: {:noreply, socket}
 
+  defp policy_result(socket, result) do
+    message =
+      case result do
+        :ok ->
+          "Flapping settings saved for this installation."
+
+        {:error, :stale} ->
+          "Settings changed elsewhere. Review the current selection before saving."
+
+        {:error, :invalid} ->
+          "Choose a listed notification behavior."
+      end
+
+    {:noreply,
+     assign(socket, policy: FlappingPolicy.current(), policy_draft: nil, policy_feedback: message)}
+  end
+
   defp picker(field, value),
     do:
       ScalarFilterPicker.draft(
@@ -180,7 +227,12 @@ defmodule MondekWeb.NotificationsLive do
     now = Monitoring.now()
     snapshot = Monitoring.delivery_inspection(socket.assigns.filters, now)
 
+    policy =
+      if socket.assigns.policy_draft, do: socket.assigns.policy, else: FlappingPolicy.current()
+
     assign(socket,
+      policy: policy,
+      policy_feedback: if(policy == socket.assigns.policy, do: socket.assigns.policy_feedback),
       now: now,
       snapshot: snapshot,
       page: snapshot["notification_page"],
@@ -221,6 +273,7 @@ defmodule MondekWeb.NotificationsLive do
           <p :if={@snapshot["delivery_enabled"] == false} id="notification-delivery-off">
             Notification delivery is off for this installation.
           </p>
+          <.flapping_settings policy={@policy} draft={@policy_draft} feedback={@policy_feedback} />
           <div class="notification-matching-count preview-caption">
             {@page["total"]} matching notifications
           </div>
@@ -364,6 +417,38 @@ defmodule MondekWeb.NotificationsLive do
         </div>
       </main>
     </div>
+    """
+  end
+
+  defp flapping_settings(assigns) do
+    {_, label, _} = List.keyfind(@policies, assigns.policy.mode, 0)
+    assigns = assign(assigns, options: @policies, label: label)
+
+    ~H"""
+    <details
+      id="flapping-policy"
+      class="notification-disclosure"
+      phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+    >
+      <summary>Flapping settings · {@label}</summary>
+      <form id="flapping-form" phx-change="edit_flapping" phx-submit="save_flapping">
+        <input type="hidden" name="revision" value={@policy.revision} />
+        <fieldset>
+          <legend>
+            Individual result notifications across this installation.
+            Shared conditions and monitoring loss keep their own rules.
+          </legend>
+          <label :for={{mode, title, explanation} <- @options}>
+            <input type="radio" name="mode" value={mode} checked={mode == (@draft || @policy.mode)} />
+            <span><strong>{title}</strong>{explanation}</span>
+          </label>
+        </fieldset>
+        <button class="pf-v6-c-button pf-m-primary" phx-disable-with="Saving…">
+          Save flapping settings
+        </button>
+        <p :if={@feedback} role="status">{@feedback}</p>
+      </form>
+    </details>
     """
   end
 

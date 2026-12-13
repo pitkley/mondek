@@ -21,3 +21,10 @@
 @media(max-width:700px) { .notification-table,.notification-table tbody,.notification-table tr,.notification-table td { display: block; width: 100%; } .notification-table thead { display: none; } .notification-table td::before { content: attr(data-label); display: inline-block; width: 6rem; color: var(--preview-subtle); font-size: 12px; } .notification-table tr { padding: 6px 0; } }
 
 .notification-matching-count { padding: 5px var(--preview-content-inset) 0; }
+
+#flapping-policy form { padding: 0 var(--preview-content-inset) 12px; }
+#flapping-policy fieldset { display: grid; gap: 8px; min-width: 0; border: 0; padding: 0 0 12px; }
+#flapping-policy legend { margin-bottom: 10px; }
+#flapping-policy label { display: flex; align-items: baseline; gap: 8px; cursor: pointer; }
+#flapping-policy strong { display: block; }
+#flapping-policy [role=status] { margin-top: 6px; }

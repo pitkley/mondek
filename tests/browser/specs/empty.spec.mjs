@@ -1,7 +1,7 @@
 // Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 // SPDX-License-Identifier: Apache-2.0
 import { test, expect } from '@playwright/test';
-import { attachState, checkpoint, snapshot, tabTo } from '../support/helpers.mjs';
+import { attachState, checkpoint, connected, snapshot, tabTo } from '../support/helpers.mjs';
 
 test('packaged credits remain readable at desktop and narrow widths', async ({ page, request }, testInfo) => {
   await page.goto('/guide');
@@ -100,4 +100,21 @@ test('agent prompts copy the reviewed text and offer an honest keyboard fallback
   await relationships.locator('summary').click();
   await expect(relationships.locator('textarea')).toContainText('no relationship graph');
   await checkpoint(page, testInfo, 'agent-relationships-boundary-320');
+});
+
+test('installation flapping settings persist across notification visits', async ({ page }, testInfo) => {
+  await page.goto('/notifications');
+  const settings = page.locator('#flapping-policy');
+  await expect(settings.locator('summary')).toContainText('Suppress repeats');
+  for (const [width, label] of [[1280, 'Observe'], [320, 'Notify'], [390, 'Suppress repeats']]) {
+    await connected(page);
+    await page.setViewportSize({ width, height: 900 });
+    await settings.locator('summary').click();
+    await settings.getByRole('radio', { name: new RegExp('^' + label) }).check();
+    await settings.getByRole('button', { name: 'Save flapping settings' }).click();
+    await expect(settings.getByRole('status')).toContainText('saved for this installation');
+    await checkpoint(page, testInfo, `notification-policy-${width}`);
+    await page.reload();
+    await expect(settings.locator('summary')).toContainText(label);
+  }
 });
