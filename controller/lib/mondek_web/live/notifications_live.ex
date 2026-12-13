@@ -369,7 +369,7 @@ defmodule MondekWeb.NotificationsLive do
                       :if={get_in(notice, ["payload", "flapping"])}
                       class="preview-caption notification-secondary"
                     >
-                      {flapping_label(notice["payload"]["flapping"])}
+                      {flapping_label(notice)}
                     </span>
                   </td>
                   <td class="pf-v6-c-table__td" data-label="Channel">
@@ -426,9 +426,14 @@ defmodule MondekWeb.NotificationsLive do
     """
   end
 
-  defp flapping_label(%{"suppressed" => true}), do: "Suppressed while flapping"
-  defp flapping_label(%{"event" => "started"}), do: "Flapping detected"
-  defp flapping_label(%{"event" => "ended"}), do: "Flapping ended"
+  defp flapping_label(%{"status" => "suppressed"}), do: "Suppressed while flapping"
+
+  defp flapping_label(%{"payload" => %{"flapping" => %{"event" => "started"}}}),
+    do: "Flapping detected"
+
+  defp flapping_label(%{"payload" => %{"flapping" => %{"event" => "ended"}}}),
+    do: "Flapping ended"
+
   defp flapping_label(_), do: "Flapping"
 
   defp flapping_settings(assigns) do
@@ -463,8 +468,9 @@ defmodule MondekWeb.NotificationsLive do
     """
   end
 
-  defp ordering(%{"notification_status" => status}) when status in ~w(all delivered superseded),
-    do: "Newest first."
+  defp ordering(%{"notification_status" => status})
+       when status in ~w(all delivered suppressed superseded),
+       do: "Newest first."
 
   defp ordering(_), do: "Exhausted retries first, then retrying and queued work. Oldest first."
 

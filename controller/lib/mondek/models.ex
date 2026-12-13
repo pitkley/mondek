@@ -377,6 +377,7 @@ defmodule Mondek.Occurrence do
     field :status, :string, default: "pending"
     field :inserted_at, :utc_datetime_usec
     field :delivered_at, :utc_datetime_usec
+    field :suppression, :map
   end
 end
 

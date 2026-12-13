@@ -6,12 +6,19 @@ defmodule MondekWeb.NotificationComponents do
 
   def notification_focus(occurrences),
     do:
-      Enum.find(occurrences, &(&1["status"] not in ["delivered", "superseded"])) ||
+      Enum.find(occurrences, &(&1["status"] not in ["delivered", "superseded", "suppressed"])) ||
         List.first(occurrences)
 
-  def notification_explanation(%{"payload" => %{"flapping" => %{"suppressed" => true}}}),
+  def notification_explanation(%{
+        "status" => "suppressed",
+        "suppression" => %{"reason" => "recovery"}
+      }),
+      do:
+        "Suppressed while this result was flapping. The recovery was recorded without sending another alert."
+
+  def notification_explanation(%{"status" => "suppressed"}),
     do:
-      "Suppressed while this result was flapping. Repeat failures and recoveries stay in history."
+      "Suppressed while this result was flapping. The receiver already accepted an alert covering this severity and its impacts."
 
   def notification_explanation(%{"status" => "delivered"}),
     do: "The receiver accepted this notification. This does not mean a person read it."

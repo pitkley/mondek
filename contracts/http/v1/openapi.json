@@ -5716,6 +5716,35 @@
             "nullable": true,
             "type": "string"
           },
+          "suppression": {
+            "additionalProperties": false,
+            "nullable": true,
+            "properties": {
+              "episode_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "policy": {
+                "enum": [
+                  "flapping"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "enum": [
+                  "repeat_failure",
+                  "recovery"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "policy",
+              "reason",
+              "episode_id"
+            ],
+            "type": "object"
+          },
           "updated_at": {
             "format": "date-time",
             "nullable": true,
@@ -5748,7 +5777,15 @@
             "type": "boolean"
           },
           "status": {
-            "nullable": true,
+            "enum": [
+              "pending",
+              "retrying",
+              "delivering",
+              "exhausted",
+              "delivered",
+              "suppressed",
+              "superseded"
+            ],
             "type": "string"
           },
           "destination": {
@@ -8990,6 +9027,7 @@
                 "retrying",
                 "delivering",
                 "delivered",
+                "suppressed",
                 "superseded",
                 "all"
               ],
@@ -24579,6 +24617,7 @@
                 "retrying",
                 "delivering",
                 "delivered",
+                "suppressed",
                 "superseded",
                 "all"
               ],

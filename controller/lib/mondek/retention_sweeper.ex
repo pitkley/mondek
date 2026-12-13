@@ -250,7 +250,7 @@ defmodule Mondek.RetentionSweeper do
       AND (s.flapping->>'active'='true' OR s.flap_delivery->>'deferred'='ended'))
     AND NOT EXISTS (SELECT 1 FROM correlation_memberships m WHERE m.incident_id=i.id)
     AND NOT EXISTS (SELECT 1 FROM correlation_relationships r WHERE r.subject_incident_id=i.id OR r.target_incident_id=i.id)
-    AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.incident_id=i.id AND o.status NOT IN ('delivered','superseded'))
+    AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.incident_id=i.id AND o.status NOT IN ('delivered','superseded','suppressed'))
     AND NOT EXISTS (SELECT 1 FROM oban_jobs j JOIN occurrences o ON j.args->>'occurrence_id'=o.id::text WHERE o.incident_id=i.id AND j.state NOT IN ('completed','cancelled','discarded'))
     ORDER BY i.closed_at,i.id LIMIT $2
     """
@@ -277,7 +277,7 @@ defmodule Mondek.RetentionSweeper do
     SELECT g.id FROM condition_incidents g WHERE g.status='closed' AND g.closed_at < $1
     AND NOT EXISTS (SELECT 1 FROM correlation_memberships m WHERE m.condition_incident_id=g.id)
     AND NOT EXISTS (SELECT 1 FROM correlation_relationships r WHERE r.subject_condition_id=g.id OR r.target_condition_id=g.id)
-    AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.condition_incident_id=g.id AND o.status NOT IN ('delivered','superseded'))
+    AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.condition_incident_id=g.id AND o.status NOT IN ('delivered','superseded','suppressed'))
     AND NOT EXISTS (SELECT 1 FROM oban_jobs j JOIN occurrences o ON j.args->>'occurrence_id'=o.id::text WHERE o.condition_incident_id=g.id AND j.state NOT IN ('completed','cancelled','discarded'))
     ORDER BY g.closed_at,g.id LIMIT $2
     """
@@ -435,7 +435,7 @@ defmodule Mondek.RetentionSweeper do
     WHERE s.retired_at IS NULL OR s.retired_at >= #{history_cutoff}
     UNION ALL
     SELECT n.payload->>'observation_id' FROM occurrences n JOIN incidents i ON i.id=n.incident_id
-    WHERE i.status='open' OR n.status NOT IN ('delivered','superseded')
+    WHERE i.status='open' OR n.status NOT IN ('delivered','superseded','suppressed')
     UNION ALL
     SELECT ref.id::text FROM incidents i
     CROSS JOIN LATERAL (VALUES (i.opening_observation_id), (i.latest_failure_observation_id),

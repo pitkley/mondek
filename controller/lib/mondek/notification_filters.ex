@@ -10,6 +10,7 @@ defmodule Mondek.NotificationFilters do
       {"retrying", "Retrying"},
       {"delivering", "In progress"},
       {"delivered", "Receiver accepted"},
+      {"suppressed", "Suppressed"},
       {"superseded", "Superseded"},
       {"all", "Any status"}
     ],

@@ -266,7 +266,22 @@ defmodule MondekWeb.API.WorkflowSchemas do
       "Notification" =>
         obj(
           "id assignment_id incident_id monitoring_incident_id condition_incident_id condition_fact_id covered_warn_fact_id gate_revision stream_id result_key kind status health label summary payload destination inserted_at delivered_at updated_at attempts_count next_retry_at gated_until gates attempt_count latest_attempt waiting_on_gates occurrence_id can_retry check_label incident_status gated_indefinitely maintenance_windows delivery_enabled"
-        ),
+        )
+        |> with_properties(%{
+          status:
+            S.enum(~w(pending retrying delivering exhausted delivered suppressed superseded)),
+          suppression:
+            n(
+              S.record(
+                %{
+                  policy: S.enum(["flapping"]),
+                  reason: S.enum(~w(repeat_failure recovery)),
+                  episode_id: S.uuid()
+                },
+                [:policy, :reason, :episode_id]
+              )
+            )
+        }),
       "Attempt" => obj("id occurrence_id started_at finished_at status http_status error"),
       "Control" =>
         obj(

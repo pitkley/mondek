@@ -41,6 +41,7 @@ defmodule MondekWeb.InvestigationStack do
     {"delivering", "Delivering"},
     {"exhausted", "Exhausted"},
     {"delivered", "Delivered"},
+    {"suppressed", "Suppressed"},
     {"superseded", "Superseded"}
   ]
 
@@ -799,6 +800,7 @@ defmodule MondekWeb.InvestigationStack do
       discovery_path={@discovery_path}
       discovery_patch={@discovery_patch}
       incident_path={fn id -> destination(@host_assigns, {"health", id}) end}
+      notification_path={fn id -> destination(@host_assigns, {"notification", id}) end}
       peer_path={fn id -> destination(@host_assigns, {"result", id}) end}
       runner_path={fn id -> destination(@host_assigns, {"runner", id}) end}
       execution_path={fn id -> destination(@host_assigns, {"execution", id}) end}

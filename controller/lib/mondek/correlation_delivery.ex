@@ -588,7 +588,7 @@ defmodule Mondek.CorrelationDelivery do
               o = Repo.get!(Occurrence, r.occurrence_id)
               if o.condition_incident_id, do: Conditions.delivery_accepted!(o, at)
 
-              if o.status not in ["delivered", "superseded"],
+              if o.status not in ["delivered", "superseded", "suppressed"],
                 do: CaseControls.change_row(o, %{status: "superseded"})
             end
 

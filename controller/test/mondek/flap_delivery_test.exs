@@ -43,7 +43,7 @@ defmodule Mondek.FlapDeliveryTest do
   end
 
   defp suppressed(o) do
-    assert o.status == "superseded"
+    assert o.status == "suppressed"
     assert o.payload["flapping"]["suppressed"]
 
     refute Repo.exists?(
@@ -169,8 +169,61 @@ defmodule Mondek.FlapDeliveryTest do
       refute has_element?(view, "#retry-notification-#{o.id}")
     end
 
-    {:ok, list, _} = live(build_conn(), "/notifications?notification_status=superseded")
+    {:ok, list, _} = live(build_conn(), "/notifications?notification_status=suppressed")
     assert has_element?(list, "#notification-row-#{o.id}", "Suppressed while flapping")
+  end
+
+  test "the API distinguishes deliberate suppression from obsolete work without creating any delivery obligation" do
+    deliver(start_flapping())
+    recovery = sample("OK", 5)
+    repeat = sample("WARN", 6)
+
+    assert %{"policy" => "flapping", "reason" => "repeat_failure", "episode_id" => episode} =
+             repeat.suppression
+
+    assert %{"policy" => "flapping", "reason" => "recovery", "episode_id" => ^episode} =
+             recovery.suppression
+
+    for o <- [repeat, recovery] do
+      assert {:error, :suppressed} = Monitoring.retry_notification(o.id, "Manual retry")
+
+      refused =
+        build_conn()
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> post("/api/v1/notifications/#{o.id}/retry", Jason.encode!(%{reason: "Manual retry"}))
+
+      assert json_response(refused, 409)["error"]["code"] == "suppressed"
+      assert {:ok, :suppressed} = NotificationWorker.begin_attempt(o.id, at())
+      refute Repo.get(Mondek.CorrelationCredit, o.id)
+      refute Repo.exists?(from t in Attempt, where: t.occurrence_id == ^o.id)
+      detail = get(build_conn(), "/api/v1/notifications/#{o.id}") |> json_response(200)
+      assert detail["data"]["occurrence"]["suppression"] == o.suppression
+      assert detail["data"]["occurrence"]["status"] == "suppressed"
+      refute detail["data"]["occurrence"]["can_retry"]
+    end
+
+    filtered =
+      get(build_conn(), "/api/v1/notifications?notification_status=suppressed")
+      |> json_response(200)
+
+    assert filtered["data"]["notification_page"]["total"] == 2
+    assert filtered["data"]["notification_backlog"]["total"] == 0
+    assert Enum.map(filtered["data"]["occurrences"], & &1["id"]) == [repeat.id, recovery.id]
+    assert Monitoring.delivery_inspection(%{})["occurrences"] == []
+
+    assert Monitoring.delivery_inspection(%{"notification_status" => "superseded"})["occurrences"] ==
+             []
+
+    sample("OK", 7)
+    sample("OK", 3700)
+    deliver(sample("OK", 3701))
+    obsolete = sample("CRIT", 3702)
+    sample("OK", 3703)
+    assert %Occurrence{status: "superseded", suppression: nil} = Repo.reload!(obsolete)
+    Repo.delete_all(Oban.Job)
+    assert {:ok, _} = Mondek.Sweeper.sweep(DateTime.add(at(), 40 * 86_400))
+    refute Repo.get(Occurrence, recovery.id)
+    refute Repo.get(Occurrence, repeat.id)
   end
 
   test "failed delivery does not cover a repeat" do

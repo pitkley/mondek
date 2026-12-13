@@ -634,7 +634,7 @@ defmodule Mondek.Correlations do
         LEFT JOIN incidents i ON i.id=m.incident_id LEFT JOIN condition_incidents g ON g.id=m.condition_incident_id
         WHERE m.case_id=c.id AND (m.inserted_at >= $1 OR m.ended_at >= $1 OR i.status='open' OR g.status='open' OR i.closed_at >= $1 OR g.closed_at >= $1))
       AND NOT EXISTS (SELECT 1 FROM occurrences o JOIN correlation_memberships m ON (o.incident_id=m.incident_id OR o.condition_incident_id=m.condition_incident_id)
-        WHERE m.case_id=c.id AND (o.status NOT IN ('delivered','superseded') OR EXISTS (SELECT 1 FROM oban_jobs j WHERE j.args->>'occurrence_id'=o.id::text AND j.state NOT IN ('completed','cancelled','discarded'))))
+        WHERE m.case_id=c.id AND (o.status NOT IN ('delivered','superseded','suppressed') OR EXISTS (SELECT 1 FROM oban_jobs j WHERE j.args->>'occurrence_id'=o.id::text AND j.state NOT IN ('completed','cancelled','discarded'))))
       AND NOT EXISTS (SELECT 1 FROM correlation_batches b WHERE b.case_id=c.id AND (b.status IN ('pending','delivering') OR b.terminal_status NOT IN ('none','accepted') OR b.inserted_at >= $1 OR b.accepted_at >= $1
         OR EXISTS (SELECT 1 FROM correlation_attempts t WHERE t.batch_id=b.id AND (t.started_at >= $1 OR t.finished_at >= $1))
         OR EXISTS (SELECT 1 FROM oban_jobs j WHERE j.worker='Mondek.CorrelationDeliveryWorker' AND j.args->>'batch_id'=b.id::text AND j.state NOT IN ('completed','cancelled','discarded'))))

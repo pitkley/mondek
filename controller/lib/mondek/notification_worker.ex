@@ -26,13 +26,7 @@ defmodule Mondek.NotificationWorker do
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"occurrence_id" => id}} = job) do
     case begin_attempt(id, nil, job) do
-      {:ok, :superseded} ->
-        :ok
-
-      {:ok, :exhausted} ->
-        :ok
-
-      {:ok, :delivered} ->
+      {:ok, status} when status in [:suppressed, :superseded, :exhausted, :delivered] ->
         :ok
 
       {:ok, :delivery_disabled} ->
@@ -74,7 +68,7 @@ defmodule Mondek.NotificationWorker do
 
       eligibility =
         cond do
-          eligibility in [:delivered, :superseded] ->
+          eligibility in [:delivered, :superseded, :suppressed] ->
             eligibility
 
           not Mondek.NotificationDelivery.enabled?() ->
@@ -96,6 +90,9 @@ defmodule Mondek.NotificationWorker do
       case eligibility do
         :delivered ->
           :delivered
+
+        :suppressed ->
+          :suppressed
 
         :superseded ->
           Monitoring.change(occurrence, %{status: "superseded"})
@@ -172,7 +169,7 @@ defmodule Mondek.NotificationWorker do
 
       # A rescued execution may finish after a newer attempt was accepted.
       # Retain each attempt's result without erasing known delivery or its time.
-      unless current.status in ["superseded", "delivered"],
+      unless current.status in ["superseded", "delivered", "suppressed"],
         do:
           Monitoring.change(current, %{
             status:

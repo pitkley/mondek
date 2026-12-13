@@ -41,7 +41,7 @@ defmodule Mondek.Sweeper do
               where:
                 j.worker == "Mondek.NotificationWorker" and
                   j.state in ["scheduled", "retryable"] and
-                  o.status not in ["delivered", "exhausted"] and
+                  o.status not in ["delivered", "exhausted", "suppressed"] and
                   fragment("(?->>'mondek_hold_revision') IS NOT NULL", j.args) and
                   fragment("(?->>'mondek_hold_revision')::bigint", j.args) != o.gate_revision,
               order_by: j.id,

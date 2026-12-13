@@ -6,6 +6,8 @@ Open `/api/docs` for the operation viewer or download `/api/v1/openapi.json`. Th
 
 ## Investigate monitoring
 
+Use `GET /api/v1/notifications?notification_status=suppressed` for policy decisions, newest first. In list and detail responses, a suppressed notification has `status=suppressed` and a `suppression` object with `policy=flapping`, `reason=repeat_failure|recovery` and `episode_id`. Other records return `suppression=null`. Suppression excludes work from the outstanding count and prevents retry. A direct retry returns HTTP 409 with code `suppressed` when delivery is enabled. See [notification settings](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings).
+
 ```sh
 curl -fsS 'http://localhost:4001/api/v1/incidents/health?status=open'
 curl -fsS 'http://localhost:4001/api/v1/incidents/monitoring-loss?status=open'
