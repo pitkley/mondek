@@ -33,6 +33,14 @@ A check can produce independent results. One valid output can remain fresh while
 
 The inventory and overview use the same confirmed-measurement distinction. **Not measured** in the health filter finds results with no confirmed observation, including both first-run pending results and unsuccessful collection. A later failed attempt does not move an already confirmed Critical result into this filter. Individual execution evidence still shows the consumer's reported Unknown outcome when applicable.
 
+## Investigation timeline
+
+Filter **Investigation timeline** by measurements, incidents and qualification, flapping, controls or notifications. Events for this result stream appear newest first by controller time. Measurements also show their original source time. An upload with several reports preserves their sequence. Expand **View measurement** to read the observation ID, generation and up to 500 characters of the reported summary without leaving the investigation. Notification attempts link to the same frozen notification across retries. Shared-condition events and case-batch attempts are labeled separately.
+
+The timeline starts with the oldest available baseline in a window of 100 recent current reports and shows changes in reported health, including collection failures. An evidence gap indicates a break between retained measurement intervals. A reported failure can precede qualification. The timeline shows qualified health where a frozen individual notification or the retained sustain record establishes it. An incident’s latest severity cannot establish its past severity.
+
+Each source contributes up to 100 recent records, with up to 20 flapping boundaries. Older records, pruned evidence and events that produced no durable record can be absent. The first page updates on a 15-second interval while the result is open. Later pages keep their snapshot until you select **Refresh** to return to the newest events.
+
 ## Inspecting further
 
 Expand **Measurement timing & configuration** for the result's confirmed version, observation/session identity and original source/evaluation/receipt times. Historical parameter values and units come from that version's frozen definition. After partial collection, this result can confirm a newer version than the last fully measured shared execution; each surface names that distinction.
