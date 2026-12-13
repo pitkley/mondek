@@ -1161,11 +1161,11 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## hex:hpax 1.1.0
+## hex:hpax 1.1.1
 
 License: (Apache-2.0). Scope: controller.
 
-Source: https://repo.hex.pm/tarballs/hpax-1.1.0.tar (sha256:0b8d0f05832f55571d65ac720f79bf8994138ffbb133209dc4685eae0ad456a8)
+Source: https://repo.hex.pm/tarballs/hpax-1.1.1.tar (sha256:0eef23a72942a8959cd77f61ba681cf1f0a5c55082414d501a89cda411a86c78)
 
 ### LICENSE.txt
 
@@ -1396,11 +1396,11 @@ Copyright (c) 2016 Plataformatec.
   limitations under the License.
 ```
 
-## hex:mint 1.11.0
+## hex:mint 1.12.0
 
 License: (Apache-2.0). Scope: controller.
 
-Source: https://repo.hex.pm/tarballs/mint-1.11.0.tar (sha256:c6279ba2d6aa3a383a1d4cfbe7b59f42e6efd400f58d8e2acfeac48a438693ab)
+Source: https://repo.hex.pm/tarballs/mint-1.12.0.tar (sha256:47e7d193c3a687943b0b6afcca8216a05d06c2ec39e194322fd299c10ab7e686)
 
 ### LICENSE.txt
 
@@ -2196,11 +2196,11 @@ defmodule OpenApiSpex.License do
 end
 ```
 
-## hex:phoenix 1.8.17
+## hex:phoenix 1.8.18
 
 License: (MIT). Scope: controller.
 
-Source: https://repo.hex.pm/tarballs/phoenix-1.8.17.tar (sha256:21fd4d6a33c6af4e86b95156a49815a59140c2ba4ef8cf19565dbb7be881633e)
+Source: https://repo.hex.pm/tarballs/phoenix-1.8.18.tar (sha256:ca4a627c785835c13c645baa45af645271eb7287eae1e57ea6f53e1fe72858b6)
 
 ### LICENSE.md
 
