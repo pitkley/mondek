@@ -20,6 +20,29 @@ Open a notification to inspect its original receiver, incident or result, contro
 
 Manual retry requires a reason and reuses the original immutable notification and destination through the existing delivery policy. Failure delivery still respects acknowledgement and maintenance. Receiver acceptance is transport evidence: SMTP acceptance does not prove inbox delivery or that a person read the message; webhook HTTP acceptance does not establish that a downstream workflow posted a card. Configure [email](EMAIL-NOTIFICATIONS.md) or [webhooks and Teams](WEBHOOK-NOTIFICATIONS.md) on the controller. Lost replies can cause duplicate delivery. These views change inspection, not notification ownership, retry budgets or execution semantics.
 
+## Flapping settings
+
+Open **Notifications → Flapping settings** to choose one policy for individual results across the installation. Changes apply to subsequent notification decisions. Existing jobs retain their immutable message and destination. The controller tracks stability for every result, including contributors to shared conditions. A single contributor cannot silence a shared condition or a monitoring-loss notification. Those retain their independent delivery rules.
+
+| Policy | Delivery behavior |
+| --- | --- |
+| **Suppress repeats** (default) | Announce the start and end. Suppress repeated failures covered by accepted severity and subsequent recoveries. Send escalations and new material impacts. |
+| **Notify** | Announce the start and end and continue ordinary notifications. |
+| **Observe** | Show stability in Checks and keep ordinary delivery. If an already suppressed incident stabilizes while still unhealthy, announce that outstanding failure. |
+
+For example, after a receiver accepts **Flapping detected · Warning**, another Warning following a brief OK is suppressed. A Critical still goes through. When the result stabilizes, **Flapping ended** reports its qualified health, which can still be Critical. Receiver errors and ambiguous attempts do not count as acceptance. When flapping starts on recovery, the controller can use a failure accepted for that incident to avoid repeating the same alert. When a boundary coincides with a notification, one message carries both. Delivery still respects existing controls. Flapping messages are delivered individually so a case batch cannot lose the stability information.
+
+Measurements and incident history continue throughout suppression. Choose **Superseded** in the notification status filter to find suppressed repeats and open a row for its reason and count. These records have no delivery job or retry. A result can show flapping even when [failure sustain](OUTPUT-SUSTAIN-DESIGN.md) prevents an incident. Notification boundaries wait for qualified evidence and require an incident to reference.
+
+### Detection rules
+
+The controller evaluates newly admitted fresh measurements with advancing original source times. It ignores replay, historical reports and retained verdicts. Either rule can start flapping. Both must clear before it ends, with at least two consecutive fresh readings agreeing on health. Collection gaps interrupt the rapid window. A gap or elapsed time alone cannot establish stability.
+
+- **Rapid changes** start when at least 40% of adjacent readings change health across the latest 10 to 20 continuous measurements, including Warning to Critical. The rule clears below 20% with at least 10 readings.
+- **Recurring failures** start at three distinct failures in the trailing source hour and clear at one or fewer. An initial unhealthy reading counts once. Further failures require an intervening OK. The latest 64 starts are retained, so high counts are lower bounds.
+
+See [result stability](RESULT-DETAIL.md#stability) for timelines and recent events.
+
 ## Turn delivery off
 
 Set `MONDEK_NOTIFICATION_ADAPTER=off` in the controller environment and recreate or restart it. For the packaged Compose recipe, set it in the environment Compose uses to interpolate `compose.yaml` (normally the installation's `.env`). The controller can start with delivery off without SMTP settings or a webhook secret. Measurements, incident tracking and delivery history remain available.

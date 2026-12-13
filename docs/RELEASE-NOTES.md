@@ -1,3 +1,7 @@
+# Unreleased
+
+Mondek detects rapid health changes and recurring failures. **Suppress repeats** is enabled by default for individual results, including upgraded installations. Review [notification behavior](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings) and [startup migrations](UPGRADING.md#flapping-detection-and-delivery). Checks and Overview now highlight flapping even during healthy intervals.
+
 # Mondek 0.0.14
 
 Controller and SDK versions are both `0.0.14`, with Git tag `v0.0.14` and controller image tag `0.0.14`. Mondek remains experimental. Run matching controller and SDK versions.
