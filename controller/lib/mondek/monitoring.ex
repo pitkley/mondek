@@ -1842,69 +1842,15 @@ defmodule Mondek.Monitoring do
     }
   end
 
-  # This is shared by inspection and dispatch. It describes eligibility only;
-  # dispatch still takes the assignment/occurrence locks before acting on it.
-  def delivery_eligibility(occurrence, incident, assignment, at, maintenance_windows \\ :load) do
-    obsolete? =
-      occurrence.status not in ["delivered", "superseded"] and
-        ((occurrence.kind != "resolved" and
-            (occurrence.attention_revision < incident.attention_revision or
-               (incident.status != "open" and
-                  occurrence.kind not in ["flapping_started", "flapping_ended"]))) or
-           Mondek.FlapDelivery.obsolete?(occurrence))
-
-    maintenance =
-      cond do
-        occurrence.kind == "resolved" or obsolete? or
-          occurrence.status in ["delivered", "superseded"] or not is_nil(assignment.retired_at) ->
-          []
-
-        maintenance_windows == :load ->
-          Mondek.Maintenance.active_for(incident, assignment, at)
-
-        true ->
-          maintenance_windows
-      end
-
-    maintenance_until = maintenance |> Enum.map(& &1.ends_at) |> Enum.max(DateTime, fn -> nil end)
-
-    gates =
-      if occurrence.kind == "resolved" do
-        []
-      else
-        [
-          {"acknowledgement",
-           if(acknowledgement_active?(incident, at),
-             do: incident.acknowledged_until,
-             else: :inactive
-           )},
-          {"maintenance", maintenance_until}
-        ]
-        |> Enum.filter(fn
-          {"acknowledgement", nil} -> true
-          {_, :inactive} -> false
-          {_, until} -> future?(until, at)
-        end)
-      end
-
-    cond do
-      occurrence.status == "delivered" ->
-        :delivered
-
-      occurrence.status == "superseded" or obsolete? or not is_nil(assignment.retired_at) ->
-        :superseded
-
-      gates != [] ->
-        {:gated, Enum.map(gates, &elem(&1, 0)),
-         if(Enum.any?(gates, &is_nil(elem(&1, 1))),
-           do: nil,
-           else: Enum.max_by(gates, &elem(&1, 1), DateTime) |> elem(1)
-         )}
-
-      true ->
-        :eligible
-    end
-  end
+  def delivery_eligibility(occurrence, incident, assignment, at, maintenance_windows \\ :load),
+    do:
+      Mondek.NotificationEligibility.individual(
+        occurrence,
+        incident,
+        assignment,
+        at,
+        maintenance_windows
+      )
 
   defp confirmed_configurations(assignments) do
     selected =
