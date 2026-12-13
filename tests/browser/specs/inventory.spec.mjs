@@ -1,7 +1,7 @@
 // Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 // SPDX-License-Identifier: Apache-2.0
 import { test, expect } from '@playwright/test';
-import { checkpoint, connected, mode, streams, setFilter, searchFilters, reconnect, expectInvestigationReturn } from '../support/helpers.mjs';
+import { checkpoint, connected, mode, snapshot, streams, setFilter, searchFilters, reconnect, expectInvestigationReturn } from '../support/helpers.mjs';
 
 const hostFilters = { search: 'host:inventory-shared', environment: 'inventory-test' };
 const hostURL = `/checks?${new URLSearchParams(hostFilters)}`;
@@ -239,13 +239,22 @@ test('priority preserves a disconnected observers original Critical evidence whi
 });
 
 test('healthy flapping results remain visible in Checks and investigations', async ({ page, request }, testInfo) => {
-  await mode(request, { backlog: 2, offline_installations: [] });
+  await mode(request, { backlog: 2, offline_installations: [], webhook: 'ok' });
   await healthy(request);
   // Cross the recurring-failure threshold on two actual runner installations.
   try {
     for (let episode = 0; episode < 3; episode += 1) {
       await mode(request, { backlog: 12 });
       await expect.poll(async () => (await streams(request, { ...hostFilters, health: 'CRIT', freshness: 'fresh' })).total).toBe(2);
+      // Each observer must have delivered or already covered a Critical
+      // before its next recovery can be suppressed.
+      if (episode === 2) {
+        await expect.poll(async () => {
+          const notices = (await snapshot(request)).occurrences;
+          return new Set(notices.filter((o) => o.payload.flapping?.health === 'CRIT'
+            && ['delivered', 'suppressed'].includes(o.status)).map((o) => o.assignment_id)).size;
+        }).toBe(2);
+      }
       await mode(request, { backlog: 2 });
       await healthy(request);
     }
@@ -263,6 +272,48 @@ test('healthy flapping results remain visible in Checks and investigations', asy
     await stability.getByText('Health intervals').click();
     await expect(stability.locator('details[open] p').filter({ hasText: /Critical ·/ }).first()).toBeVisible();
     await checkpoint(page, testInfo, 'flapping-timeline-320');
+
+    const behavior = page.locator('#overview-panel [data-result-notifications]');
+    await expect(behavior).toContainText('Repeated notifications suppressed');
+    await expect(behavior).toContainText('Last accepted failure');
+    await expect(behavior.getByRole('link', { name: /Critical/ })).toBeVisible();
+    const overflow = await behavior.locator('th,td').evaluateAll((cells) =>
+      cells.filter((cell) => cell.scrollWidth > cell.clientWidth + 1).map((cell) => cell.textContent));
+    expect(overflow).toEqual([]);
+    await behavior.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    await checkpoint(page, testInfo, 'notification-behavior-320');
+
+    const timeline = page.locator('#overview-panel [data-result-timeline]');
+    await timeline.locator('select').selectOption('measurements');
+    await expect(timeline.locator('[data-timeline-event="measurement"]').first()).toBeVisible();
+    await timeline.getByText('View measurement', { exact: true }).first().click();
+    await expect(timeline.locator('details[open]')).toContainText('Observation');
+    await timeline.locator('select').evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    await checkpoint(page, testInfo, 'investigation-timeline-320');
+    await timeline.locator('select').selectOption('all');
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.locator('#overview-panel').getByRole('link', { name: 'Open as page' }).click();
+    const full = page.locator('#preview-result-page [data-result-notifications]');
+    await expect(full).toContainText('Repeated notifications suppressed');
+    await full.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    await checkpoint(page, testInfo, 'notification-behavior-desktop');
+    await page.locator('#preview-result-page [data-result-timeline] select').evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    await checkpoint(page, testInfo, 'investigation-timeline-desktop');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await full.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    await checkpoint(page, testInfo, 'notification-behavior-390');
+    await full.getByRole('link', { name: 'View latest suppression' }).click();
+    await expect(page.locator('#overview-panel [data-notification-body]')).toContainText('Suppressed');
+
+    await page.setViewportSize({ width: 320, height: 740 });
+    await page.goto('/notifications?notification_status=suppressed');
+    await connected(page);
+    const withheld = page.locator('[id^="notification-row-"]').first();
+    await expect(withheld.locator('[data-label="Status"]')).toContainText('Suppressed');
+    await withheld.getByRole('link').first().click();
+    await expect(page.locator('#overview-panel [data-notification-body]')).toContainText('Suppressed while this result was flapping');
+    await checkpoint(page, testInfo, 'suppressed-notification-320');
   } finally {
     await mode(request, { backlog: 2, offline_installations: [] });
   }
