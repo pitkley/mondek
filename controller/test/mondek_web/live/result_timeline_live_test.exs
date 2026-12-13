@@ -151,10 +151,10 @@ defmodule MondekWeb.ResultTimelineLiveTest do
       {:ok, view, _} = live(build_conn(), path)
       scope = body <> " [data-result-timeline]"
       assert has_element?(view, scope, "Investigation timeline")
-      assert has_element?(view, scope <> " a", "View notification")
+      assert has_element?(view, scope <> " a", "Open notification")
       view |> form(scope <> " form", category: "measurements") |> render_change()
       assert has_element?(view, scope <> " [data-timeline-event=measurement]", "Reported Healthy")
-      refute has_element?(view, scope <> " a", "View notification")
+      refute has_element?(view, scope <> " a", "Open notification")
       view |> element(scope <> " button", "Next") |> render_click()
       assert has_element?(view, scope <> " details", "Observation #{hd(reports)["id"]}")
       assert has_element?(view, scope <> " details", "Real sample in contract fixture")
