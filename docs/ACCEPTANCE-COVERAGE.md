@@ -51,7 +51,7 @@ Each row below is also a focused command: `python3 tests/browser/run.py --suite 
 | `policy` | Code-owned policy, ownership transitions, instance exceptions and adoption |
 | `acknowledgements` | Long/until-ended holds, revisions, expiry, reconnect and resumed delivery |
 | `maintenance` | Explicit check/target selections, timezone boundaries, recurrence, conflict review and cancellation |
-| `inventory` | List / By group, exact-target expansion, observer independence, stale evidence and recovery |
+| `inventory` | List / By group, exact-target expansion, observer independence, stale evidence, recovery, flapping, suppression history, result notification behavior and investigation timeline |
 | `grouped` | Shared incidents, late contributors, acknowledgement scope and independent evidence |
 | `coverage` | Declared scopes, missing observers, unresolved declarations and preserved navigation |
 | `publishers` | Reviewed retirement/replacement/restoration with retained history and reconnect |
