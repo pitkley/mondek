@@ -1094,21 +1094,24 @@ db.close()
             "recovery ends acknowledged episode", lambda: self.incident("http") is None
         )
 
+        # HTTP is now flapping with an accepted Critical. Use an independent
+        # result so repeat suppression cannot mask the maintenance expiry.
         self.reviewed_maintenance(
-            "http", 10, "verify maintenance remains an independent gate"
+            "consumer", 10, "verify maintenance remains an independent gate"
         )
-        self.mode(ready=False)
+        self.mode(backlog=12)
         second = self.eventually(
-            "second maintained failure remains monitored", lambda: self.incident("http")
+            "second maintained failure remains monitored",
+            lambda: self.incident("consumer"),
         )
         self.reviewed_acknowledgement(
             second["id"], 45, "second independent acknowledgement"
         )
         self.reviewed_acknowledgement(second["id"], 0, "end only acknowledgement")
         assert (
-            self.request(f"/api/v1/maintenance/{self._reviewed_windows['http']['id']}")[
-                "status"
-            ]
+            self.request(
+                f"/api/v1/maintenance/{self._reviewed_windows['consumer']['id']}"
+            )["status"]
             == "active"
         )
         assert not any(
@@ -1121,9 +1124,9 @@ db.close()
             ),
             timeout=35,
         )
-        self.mode(ready=True)
+        self.mode(backlog=2)
         self.eventually(
-            "second gate episode recovers", lambda: self.incident("http") is None
+            "second gate episode recovers", lambda: self.incident("consumer") is None
         )
         return {
             "incident_id": incident["id"],
