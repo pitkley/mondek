@@ -770,3 +770,13 @@ button,input { font: inherit; }
 .result-stability-key { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 6px; }
 .result-stability-key span::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; }
 .result-stability summary { cursor: pointer; }
+
+.result-timeline { display: grid; gap: .5rem; padding: 12px var(--preview-content-inset); font-size: 13px; overflow-wrap: anywhere; }
+.result-timeline form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.result-timeline select { min-width: 0; max-width: 100%; padding: 4px; font-size: inherit; }
+.result-timeline ol { list-style: none; padding: 0; margin: 0 0 0 5px; }
+.result-timeline li { position: relative; display: grid; gap: 2px; padding: 0 0 12px 14px; border-inline-start: 2px solid var(--pf-t--global--border--color--default); }
+.result-timeline li::before { content: ""; position: absolute; inset: .4rem auto auto -5px; width: 8px; height: 8px; border-radius: 50%; background: var(--preview-muted-ink); }
+.result-timeline li:last-child { padding-bottom: 0; border-color: transparent; }
+.result-timeline li a { justify-self: start; }
+.result-timeline summary { cursor: pointer; }

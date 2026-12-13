@@ -145,18 +145,24 @@ defmodule Mondek.OutputFlapping do
             "episode_id" => state["observation_id"]
           })
 
-        {record(started, "started", at), :started}
+        {record(started, "started", at, state), :started}
 
       {true, false} ->
-        {record(current, "ended", at), :ended}
+        {record(current, "ended", at, state), :ended}
 
       _ ->
         {current, nil}
     end
   end
 
-  defp record(current, event, at) do
-    entry = %{"event" => event, "at" => Monitoring.iso(at), "health" => current["health"]}
+  defp record(current, event, at, state) do
+    entry = %{
+      "event" => event,
+      "at" => Monitoring.iso(at),
+      "health" => current["health"],
+      "observation_id" => state["observation_id"]
+    }
+
     Map.put(current, "history", Enum.take([entry | current["history"] || []], 20))
   end
 end
