@@ -418,8 +418,21 @@ defmodule Mondek.Inspection do
     end
   end
 
+  defmacrop stability(s) do
+    quote do
+      fragment("COALESCE(?->>'status', 'insufficient')", unquote(s).flapping)
+    end
+  end
+
   def preview_checks(filters, at, page_size \\ 30) do
     query = base_streams() |> stream_filters(filters, at)
+
+    query =
+      if value = filters["stability"] do
+        from([s] in query, where: stability(s) == ^value)
+      else
+        query
+      end
 
     query =
       Enum.reduce(
@@ -452,6 +465,7 @@ defmodule Mondek.Inspection do
                 measured_health(s),
                 knowledge(s, a, r, ^at)
               ),
+            desc: stability(s) == "flapping",
             asc:
               fragment("lower(COALESCE(?->>'label', ?->>'key', ?))", s.target, s.target, s.label),
             asc: a.label,
@@ -463,7 +477,7 @@ defmodule Mondek.Inspection do
           limit: ^size,
           select: {s, a, r, knowledge(s, a, r, ^at)}
       )
-      |> public_streams(at)
+      |> public_streams(at, :list)
       |> with_runner_display()
 
     %{items: items, total: total, page: page, page_size: size}
@@ -556,6 +570,7 @@ defmodule Mondek.Inspection do
           target_key: fragment("?->>'key'", s.target),
           target_kind: fragment("?->>'kind'", s.target),
           target_label: fragment("?->>'label'", s.target),
+          flapping: stability(s) == "flapping",
           health: measured_health(s),
           freshness: knowledge(s, a, r, ^at)
         }
@@ -565,6 +580,7 @@ defmodule Mondek.Inspection do
       Repo.one(
         from(c in subquery(classified),
           select: %{
+            flapping: filter(count(), c.flapping),
             critical: filter(count(), c.health == "CRIT"),
             warning: filter(count(), c.health == "WARN"),
             healthy: filter(count(), c.health == "OK"),
@@ -616,7 +632,9 @@ defmodule Mondek.Inspection do
   defp overview_page(results, requested_page, attention?, at, size) do
     matching =
       from c in results,
-        where: (c.freshness != "fresh" or is_nil(c.health) or c.health != "OK") == ^attention?
+        where:
+          (c.flapping or c.freshness != "fresh" or is_nil(c.health) or c.health != "OK") ==
+            ^attention?
 
     total = Repo.aggregate(matching, :count)
     page = min(number(requested_page, 1, 1_000_000), max(1, ceil(total / size)))
@@ -642,7 +660,7 @@ defmodule Mondek.Inspection do
           where: s.id in ^ids,
           select: {s, a, r, knowledge(s, a, r, ^at)}
       )
-      |> public_streams(at)
+      |> public_streams(at, :list)
 
     rows = Map.new(with_runner_display(rows), &{&1["id"], &1})
     %{items: Enum.map(ids, &Map.fetch!(rows, &1)), total: total, page: page, page_size: size}
@@ -690,7 +708,7 @@ defmodule Mondek.Inspection do
 
   @doc "The selected result and a bounded set of its exact peer observations."
   def overview_observers(id, at) do
-    with stream when not is_nil(stream) <- stream_detail(id, at) do
+    with stream when not is_nil(stream) <- stream_detail(id, at, :detail) do
       identity = overview_identity_value(stream)
 
       query =
@@ -1718,14 +1736,16 @@ defmodule Mondek.Inspection do
       }
   end
 
-  def stream_detail(id, at) do
+  def stream_detail(id, at), do: stream_detail(id, at, nil)
+
+  defp stream_detail(id, at, view) do
     if uuid?(id) do
       case Repo.one(
              from [s, a, r] in base_streams(),
                where: s.id == ^id,
                select: {s, a, r, knowledge(s, a, r, ^at)}
            ) do
-        {s, a, r, k} -> hd(public_streams([{s, a, r, k}], at))
+        {s, a, r, k} -> hd(public_streams([{s, a, r, k}], at, view))
         nil -> nil
       end
     end
@@ -2074,7 +2094,7 @@ defmodule Mondek.Inspection do
     end
   end
 
-  defp public_streams(rows, at) do
+  defp public_streams(rows, at, view \\ nil) do
     predicate =
       Enum.reduce(rows, dynamic(false), fn {s, a, _r, _k}, pred ->
         case s.current["confirmed_generation"] do
@@ -2096,6 +2116,7 @@ defmodule Mondek.Inspection do
 
     Enum.map(rows, fn {s, a, r, k} ->
       stream_public(s, a, r, k, at)
+      |> with_stability(s.flapping, view)
       |> Map.update!(
         "current",
         &Map.put(
@@ -2106,6 +2127,24 @@ defmodule Mondek.Inspection do
       )
     end)
   end
+
+  # The detector also holds private admission state. Only the UI needs these projections.
+  defp with_stability(stream, _, nil), do: stream
+
+  defp with_stability(stream, state, :list),
+    do: Map.put(stream, "flapping", state["status"] == "flapping")
+
+  defp with_stability(stream, state, :detail),
+    do:
+      Map.put(
+        stream,
+        "stability",
+        state
+        |> Map.take(
+          ~w(status since reasons transition_rate failure_episodes last_transition_at timeline history)
+        )
+        |> Map.put("sample_count", length(state["samples"] || []))
+      )
 
   defp stream_public(s, a, r, k, at) do
     Monitoring.public(s)

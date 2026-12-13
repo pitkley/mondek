@@ -140,6 +140,7 @@ test('numbered pages, result panels and configuration retain the original filter
   await expect(page).toHaveURL(url => (url.searchParams.get('page') || '1') === '1');
   await page.goBack();
   await expect(page).toHaveURL(secondURL);
+  await expect(pager(page).locator('[aria-current=page]')).toHaveText('2');
   expect(await visibleIDs(page)).toEqual(ids);
   await reconnect(page);
   await page.reload();
@@ -232,6 +233,36 @@ test('priority preserves a disconnected observers original Critical evidence whi
     expect((await allHostResults(request)).map((row) => row.id).sort()).toEqual(baseline.map((row) => row.id).sort());
     expect((await allHostResults(request)).every((row) => row.current.health === 'OK' && row.current.knowledge === 'fresh')).toBe(true);
     await checkpoint(page, testInfo, 'fresh-recovery-same-identities-320');
+  } finally {
+    await mode(request, { backlog: 2, offline_installations: [] });
+  }
+});
+
+test('healthy flapping results remain visible in Checks and investigations', async ({ page, request }, testInfo) => {
+  await mode(request, { backlog: 2, offline_installations: [] });
+  await healthy(request);
+  // Cross the recurring-failure threshold on two actual runner installations.
+  try {
+    for (let episode = 0; episode < 3; episode += 1) {
+      await mode(request, { backlog: 12 });
+      await expect.poll(async () => (await streams(request, { ...hostFilters, health: 'CRIT', freshness: 'fresh' })).total).toBe(2);
+      await mode(request, { backlog: 2 });
+      await healthy(request);
+    }
+    await page.goto('/checks?health=OK');
+    await connected(page);
+    await setFilter(page, 'stability', 'flapping');
+    await expect(rows(page)).toHaveCount(2);
+    await expect(rows(page).first()).toContainText('Flapping');
+    await expect(rows(page).first()).toContainText('Healthy');
+    await checkpoint(page, testInfo, 'flapping-healthy');
+    await page.setViewportSize({ width: 320, height: 740 });
+    await rows(page).first().getByRole('link').first().click();
+    const stability = page.locator('#overview-panel [id$="result-stability"]');
+    await expect(stability).toContainText('recurring failures');
+    await stability.getByText('Health intervals').click();
+    await expect(stability.locator('details[open] p').filter({ hasText: /Critical ·/ }).first()).toBeVisible();
+    await checkpoint(page, testInfo, 'flapping-timeline-320');
   } finally {
     await mode(request, { backlog: 2, offline_installations: [] });
   }

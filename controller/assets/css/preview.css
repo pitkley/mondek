@@ -758,3 +758,15 @@ button,input { font: inherit; }
 @media (max-width: 480px) {
   .consumer-state .preview-incident-fact-table :is(th, td) { padding: 8px; }
 }
+
+.result-stability { padding: 12px var(--preview-content-inset); display: grid; gap: 6px; font-size: 13px; overflow-wrap: anywhere; }
+.result-stability figure { margin: 4px 0 0; }
+.result-stability svg, .result-stability-key span::before { background: var(--health-color, var(--pf-t--global--border--color--default)); }
+.result-stability svg { display: block; margin-block: 4px; border-radius: 3px; }
+.result-stability [data-health="OK"] { --health-color: var(--pf-t--global--color--status--success--default); }
+.result-stability [data-health="WARN"] { --health-color: var(--pf-t--global--color--status--warning--default); }
+.result-stability [data-health="CRIT"] { --health-color: var(--pf-t--global--color--status--danger--default); }
+.result-stability rect { fill: var(--health-color); }
+.result-stability-key { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 6px; }
+.result-stability-key span::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; }
+.result-stability summary { cursor: pointer; }

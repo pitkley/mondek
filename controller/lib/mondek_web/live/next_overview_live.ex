@@ -668,6 +668,9 @@ defmodule MondekWeb.NextOverviewLive do
             <div>
               <h2 class="preview-summary-label">Monitoring</h2>
               <div class="preview-counts">
+                <.link navigate="/checks?stability=flapping">
+                  <strong>{@overview.health.flapping}</strong> Flapping
+                </.link>
                 <span><strong>{@snapshot["coverage"]["fresh"]} / {@snapshot["coverage"]["active"]}</strong>
                 observations fresh</span>
                 <span><strong>{@declarations["observed"]} / {@declarations["scopes"]}</strong>
@@ -942,6 +945,7 @@ defmodule MondekWeb.NextOverviewLive do
   defp filter_icon("environment"), do: "globe"
   defp filter_icon("target"), do: "map-pin"
   defp filter_icon("group"), do: "grid"
+  defp filter_icon("stability"), do: "pulse"
   defp filter_icon("health"), do: "pulse"
   defp filter_icon("freshness"), do: "clock"
   defp filter_icon("status"), do: "server"
@@ -1038,6 +1042,7 @@ defmodule MondekWeb.NextOverviewLive do
               <.state value={measured_health(row)} /><.state value={
                 get_in(row, ["current", "knowledge"])
               } />
+              <.state :if={row["flapping"]} value="flapping" />
               <time
                 :if={confirmed?(row)}
                 datetime={row["current"]["source_at"]}
@@ -1124,7 +1129,10 @@ defmodule MondekWeb.NextOverviewLive do
   defp state_text("missing"), do: "No selected runner"
   defp state_text(value), do: badge_text(value)
   defp state_tone(value) when value in ["CRIT", "unavailable"], do: "pf-m-red"
-  defp state_tone(value) when value in ["WARN", "stale", "missing", "awaiting"], do: "pf-m-orange"
+
+  defp state_tone(value) when value in ["WARN", "stale", "missing", "awaiting", "flapping"],
+    do: "pf-m-orange"
+
   defp state_tone("OK"), do: "pf-m-green"
   defp state_tone(_), do: ""
 

@@ -136,6 +136,12 @@ defmodule MondekWeb.PreviewResultDetail do
         </tr>
       </PreviewDetail.facts>
     </PreviewDetail.card>
+    <MondekWeb.ResultStability.card
+      id={@id_prefix <> "result-stability"}
+      level={if @full_page, do: 2, else: 3}
+      result={@result}
+      now={@now}
+    />
     <details
       id={@id_prefix <> "result-measurement-provenance"}
       class="preview-table-group"

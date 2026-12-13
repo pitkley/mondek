@@ -7,6 +7,80 @@ defmodule MondekWeb.ChecksPresentationLiveTest do
   alias Mondek.{Inventory, ResultStream}
   @endpoint MondekWeb.Endpoint
 
+  @tag :empty_source_fixture
+  test "fresh healthy results can flap, with the same evidence in both investigation surfaces" do
+    alias Mondek.CoverageFixtures
+    now = Monitoring.now()
+
+    [flapping, stable, pending] =
+      for {name, samples} <- [
+            {"Zulu", ~w(CRIT OK CRIT OK CRIT OK CRIT OK CRIT OK)},
+            {"Alpha", List.duplicate("OK", 10)},
+            {"Beta", ["OK"]}
+          ] do
+        check = CoverageFixtures.check(name, "production", name)
+        publication = CoverageFixtures.publication([CoverageFixtures.candidate(check)])
+        start = DateTime.add(now, -length(samples))
+        assert {:ok, _} = Monitoring.inventory(publication, start)
+        assert {:ok, _} = CoverageFixtures.activate(publication, start)
+
+        for {health, sequence} <- Enum.with_index(samples, 1) do
+          at = DateTime.add(start, sequence)
+
+          assert disposition(CoverageFixtures.sample(publication, health, sequence, at)) ==
+                   "current"
+        end
+
+        [assignment] = CoverageFixtures.assignments(publication)
+        Repo.get_by!(ResultStream, assignment_id: assignment.id)
+      end
+
+    {:ok, view, _} = live(build_conn(), "/checks?health=OK")
+    assert hd(rows(view)) == "result-row-" <> flapping.id
+    assert has_element?(view, "#result-row-#{flapping.id}", "Flapping")
+
+    for {filter, stream} <- [
+          {"stable", stable},
+          {"insufficient", pending},
+          {"flapping", flapping}
+        ] do
+      choose(view, "stability", filter)
+      assert rows(view) == ["result-row-" <> stream.id]
+    end
+
+    {:ok, overview, _} = live(build_conn(), "/")
+
+    assert has_element?(
+             overview,
+             "#preview-summary a[href='/checks?stability=flapping']",
+             "1 Flapping"
+           )
+
+    assert has_element?(overview, "#preview-attention #result-row-#{flapping.id}", "Healthy")
+    refute has_element?(overview, "#preview-healthy #result-row-#{flapping.id}")
+
+    for {path, body} <- [
+          {"/results/#{flapping.id}/full", "#preview-result-page"},
+          {"/checks?stability=flapping&inspect=result%3A#{flapping.id}", "#overview-panel"}
+        ] do
+      {:ok, detail, _} = live(build_conn(), path)
+      evidence = body <> " [id$='result-stability']"
+      assert has_element?(detail, body <> " .preview-result-measurement", "Healthy")
+      assert has_element?(detail, evidence, "rapid changes and recurring failures")
+      assert has_element?(detail, evidence, "100%")
+      assert has_element?(detail, evidence <> " rect[data-health='CRIT']")
+      assert has_element?(detail, evidence <> " rect[data-health='OK']")
+      assert has_element?(detail, evidence <> " details", "Flapping started")
+      assert has_element?(detail, body <> " a[href*='runner%3A']")
+
+      assert has_element?(
+               detail,
+               body <> " a[href*='stream_id=#{flapping.id}']",
+               "Schedule maintenance"
+             )
+    end
+  end
+
   test "one result table keeps measured health and collection gaps independent" do
     mixed_inventory()
     {:ok, view, _} = live(build_conn(), "/checks?search=presentation-")
