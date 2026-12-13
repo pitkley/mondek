@@ -12,6 +12,7 @@ defmodule MondekWeb.PreviewResult do
       Map.merge(observers, %{
         kind: :result,
         inspection: inspection,
+        notification_behavior: Mondek.NotificationBehavior.for_result(inspection, now),
         confirmed_configuration:
           Inspection.confirmed_configuration(
             stream["assignment_id"],

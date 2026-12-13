@@ -67,6 +67,38 @@ defmodule Mondek.ConditionDeliveryTest do
     assert Repo.one!(Occurrence).payload["requested_fact"]["key"] == "WARN"
   end
 
+  test "result notification behavior retains shared holds and historical ownership" do
+    {[warning, critical], group} = fire_pair()
+    assert {:ok, _} = Conditions.acknowledge(group.id, ack(group), "Known issue", at())
+    stream = Repo.get_by!(Mondek.ResultStream, assignment_id: warning.id)
+
+    inspect_behavior = fn ->
+      [row] =
+        Mondek.NotificationBehavior.for_result(
+          Monitoring.stream_inspection(stream.id, at()),
+          at()
+        ).recipients
+
+      row
+    end
+
+    shared = inspect_behavior.()
+    assert shared.incident_id == group.id
+
+    assert Enum.any?(
+             shared.reasons,
+             &String.contains?(&1, "shared acknowledgement with no scheduled expiry")
+           )
+
+    assert shared.flap == nil
+    send_sample(warning, "OK", 2, at())
+    send_sample(critical, "OK", 2, at())
+    historical = inspect_behavior.()
+    assert historical.incident_id == group.id
+    assert historical.latest.id == shared.latest.id
+    refute Enum.any?(historical.reasons, &String.contains?(&1, "no scheduled expiry"))
+  end
+
   test "the API lists one operator incident and applies reviewed shared acknowledgement to every contribution" do
     {_checks, group} = fire_pair()
     listed = build_conn() |> get("/api/v1/incidents/health") |> json_response(200)

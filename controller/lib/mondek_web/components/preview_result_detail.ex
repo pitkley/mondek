@@ -19,6 +19,7 @@ defmodule MondekWeb.PreviewResultDetail do
   attr :discovery_patch, :boolean, default: false
   attr :configuration_patch, :boolean, default: false
   attr :incident_path, :any, required: true
+  attr :notification_path, :any, required: true
   attr :peer_path, :any, required: true
   attr :runner_path, :any, default: nil
   attr :full_result_path, :string, default: nil
@@ -141,6 +142,25 @@ defmodule MondekWeb.PreviewResultDetail do
       level={if @full_page, do: 2, else: 3}
       result={@result}
       now={@now}
+    />
+    <MondekWeb.ResultNotificationBehavior.card
+      id={@id_prefix <> "result-notification-behavior"}
+      level={if @full_page, do: 2, else: 3}
+      behavior={@panel.notification_behavior}
+      now={@now}
+      incident_path={@incident_path}
+      notification_path={@notification_path}
+    />
+    <%!-- Inert rear-card fallbacks serialize HTML and cannot mount live components. --%>
+    <.live_component
+      :if={@id_prefix != "rear-"}
+      module={MondekWeb.ResultTimeline}
+      id={@id_prefix <> "result-timeline-" <> @result["id"]}
+      level={if @full_page, do: 2, else: 3}
+      result={@result}
+      now={@now}
+      incident_path={@incident_path}
+      notification_path={@notification_path}
     />
     <details
       id={@id_prefix <> "result-measurement-provenance"}

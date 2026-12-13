@@ -155,6 +155,18 @@ defmodule Mondek.CorrelationDeliveryTest do
     y = occurrence(b)
     assert {:ok, {:gated, 1}} = NotificationWorker.begin_attempt(x.id, at())
     batch = Repo.one!(CorrelationBatch)
+
+    behavior = fn ->
+      [row] =
+        Mondek.NotificationBehavior.for_result(
+          Monitoring.stream_inspection(a.stream_id, at()),
+          at()
+        ).recipients
+
+      row
+    end
+
+    assert behavior.().headline == "Waiting for case delivery"
     assert length(batch.payload["members"]) == 2
     assert batch.status == "pending"
     assert {:ok, {:send, _, attempt, payload}} = CorrelationDelivery.begin_attempt(batch.id, at())
@@ -171,6 +183,9 @@ defmodule Mondek.CorrelationDeliveryTest do
 
     assert Repo.get!(Occurrence, x.id).status == "superseded"
     assert Repo.get!(Occurrence, x.id).payload == x.payload
+    assert behavior.().headline == "Accepted in a case batch"
+    assert behavior.().latest.reason =~ "accepted this alert in a case batch"
+    refute behavior.().accepted
     assert Repo.aggregate(CorrelationReservation, :count) == 2
     assert {:ok, :superseded} = NotificationWorker.begin_attempt(y.id, at())
   end
