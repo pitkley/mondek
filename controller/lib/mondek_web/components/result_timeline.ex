@@ -162,13 +162,13 @@ defmodule MondekWeb.ResultTimeline do
           <% end %>
         </details>
       <% {:incident,id} -> %>
-        <.link patch={@incident_path.(id)}>View incident</.link>
+        <.link patch={@incident_path.(id)}>Open incident record</.link>
       <% {:notification,id} -> %>
-        <.link patch={@notification_path.(id)}>View notification · {String.slice(id, 0, 8)}</.link>
+        <.link patch={@notification_path.(id)}>Open notification · {String.slice(id, 0, 8)}</.link>
       <% {:maintenance,id} -> %>
-        <.link navigate={"/maintenance/#{id}/full"}>View maintenance</.link>
+        <.link navigate={"/maintenance/#{id}/full"}>Open maintenance record</.link>
       <% {:case,id} -> %>
-        <.link navigate={"/incidents/cases/#{id}"}>View case</.link>
+        <.link navigate={"/incidents/cases/#{id}"}>Open case record</.link>
     <% end %>
     """
   end
