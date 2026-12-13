@@ -33,6 +33,27 @@ defmodule Mondek.NotificationDelivery do
   end
 
   def snapshot(payload, label, summary, measured_health) do
+    summary =
+      case payload["flapping"] do
+        nil ->
+          summary
+
+        flap ->
+          failures =
+            case flap["failure_episodes"] do
+              1 -> "1 failure"
+              64 -> "At least 64 failures"
+              count -> "#{count} failures"
+            end
+
+          suppressed =
+            if flap["suppressed_count"] == 1,
+              do: "1 notification",
+              else: "#{flap["suppressed_count"]} notifications"
+
+          "Flapping #{flap["event"]}. Current health #{flap["health"]}. #{failures} in the last hour. #{suppressed} suppressed since #{flap["since"]}. #{summary}"
+      end
+
     if Application.get_env(:mondek, :notification_adapter, :webhook) == :smtp do
       options = Application.fetch_env!(:mondek, :smtp)
 
@@ -136,7 +157,11 @@ defmodule Mondek.NotificationDelivery do
     payload = occurrence.payload
     metadata = payload["email"]
     recipient = String.replace_prefix(occurrence.destination, "mailto:", "")
-    health = payload["health"] || payload["group_health_at_creation"] || "UNKNOWN"
+
+    health =
+      get_in(payload, ["flapping", "health"]) || payload["health"] ||
+        payload["group_health_at_creation"] || "UNKNOWN"
+
     heading = heading(payload)
     label = metadata["label"] || payload["result_key"] || "Monitoring condition"
 
@@ -259,6 +284,7 @@ defmodule Mondek.NotificationDelivery do
   defp severity_line(%{"incident_type" => "monitoring_loss"}, _health),
     do: "Monitoring visibility is affected; this is not a measured target-health failure."
 
+  defp severity_line(%{"flapping" => _}, health), do: "Current qualified health: #{health}"
   defp severity_line(%{"kind" => "resolved"}, health), do: "Previous incident severity: #{health}"
   defp severity_line(_, health), do: "Incident severity at notification creation: #{health}"
 
@@ -311,6 +337,9 @@ defmodule Mondek.NotificationDelivery do
   defp monitoring_reason("awaiting"), do: "Awaiting measurement"
   defp monitoring_reason("unavailable"), do: "Unavailable"
   defp monitoring_reason(_), do: "Measurement unavailable"
+
+  def heading(%{"flapping" => %{"event" => "started"}}), do: "FLAPPING DETECTED"
+  def heading(%{"flapping" => %{"event" => "ended"}}), do: "FLAPPING ENDED"
 
   def heading(%{
         "incident_type" => "monitoring_loss",

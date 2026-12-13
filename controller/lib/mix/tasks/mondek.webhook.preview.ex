@@ -26,7 +26,7 @@ defmodule Mix.Tasks.Mondek.Webhook.Preview do
   rescue
     _ ->
       Mix.raise(
-        "Cannot preview webhook: use --event problem|updated|recovered|closed|monitoring_lost|monitoring_restored, --template teams|PATH and/or --input DOCUMENT.json"
+        "Cannot preview webhook: use --event problem|updated|recovered|closed|flapping_detected|flapping_ended|monitoring_lost|monitoring_restored, --template teams|PATH and/or --input DOCUMENT.json"
       )
   end
 end

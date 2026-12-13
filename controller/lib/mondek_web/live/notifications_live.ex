@@ -365,6 +365,12 @@ defmodule MondekWeb.NotificationsLive do
                   </td>
                   <td class="pf-v6-c-table__td" data-label="Event">
                     {NotificationDetail.event(notice["kind"])}
+                    <span
+                      :if={get_in(notice, ["payload", "flapping"])}
+                      class="preview-caption notification-secondary"
+                    >
+                      {flapping_label(notice["payload"]["flapping"])}
+                    </span>
                   </td>
                   <td class="pf-v6-c-table__td" data-label="Channel">
                     {if String.starts_with?(notice["destination"] || "", "mailto:"),
@@ -419,6 +425,11 @@ defmodule MondekWeb.NotificationsLive do
     </div>
     """
   end
+
+  defp flapping_label(%{"suppressed" => true}), do: "Suppressed while flapping"
+  defp flapping_label(%{"event" => "started"}), do: "Flapping detected"
+  defp flapping_label(%{"event" => "ended"}), do: "Flapping ended"
+  defp flapping_label(_), do: "Flapping"
 
   defp flapping_settings(assigns) do
     {_, label, _} = List.keyfind(@policies, assigns.policy.mode, 0)

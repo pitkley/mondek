@@ -245,6 +245,9 @@ defmodule Mondek.RetentionSweeper do
     # of age. Only terminal history is eligible for deletion.
     terminal = """
     SELECT i.id FROM incidents i WHERE i.status = 'closed' AND i.closed_at < $1 AND i.condition_incident_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM result_streams s WHERE s.id=i.stream_id AND s.retired_at IS NULL
+      AND s.flap_delivery->>'incident_id'=i.id::text
+      AND (s.flapping->>'active'='true' OR s.flap_delivery->>'deferred'='ended'))
     AND NOT EXISTS (SELECT 1 FROM correlation_memberships m WHERE m.incident_id=i.id)
     AND NOT EXISTS (SELECT 1 FROM correlation_relationships r WHERE r.subject_incident_id=i.id OR r.target_incident_id=i.id)
     AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.incident_id=i.id AND o.status NOT IN ('delivered','superseded'))

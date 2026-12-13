@@ -860,11 +860,20 @@ defmodule Mondek.Monitoring do
         {sustain, effective_health} =
           Mondek.OutputSustain.reduce(stream, state, measured?, o, seconds, freshness, at)
 
-        raw_state = Mondek.DeferredOutput.project(raw_state, result, a, stream)
-        stream = change(stream, %{current: raw_state, sustain: sustain})
+        {flapping, event} =
+          Mondek.OutputFlapping.reduce(
+            stream.flapping,
+            raw_state,
+            raw_measured?,
+            a.freshness_seconds,
+            at
+          )
 
-        if effective_health do
-          if Conditions.identity(configuration.definition, stream.result_key) do
+        raw_state = Mondek.DeferredOutput.project(raw_state, result, a, stream)
+        stream = change(stream, %{current: raw_state, sustain: sustain, flapping: flapping})
+
+        if Conditions.identity(configuration.definition, stream.result_key) do
+          if effective_health do
             Conditions.observe!(
               a,
               stream,
@@ -873,10 +882,12 @@ defmodule Mondek.Monitoring do
               Map.put(state, "health", effective_health),
               at
             )
-          else
-            transition(a, effective_health, o, at, stream, configuration.definition)
-            nil
           end
+        else
+          if effective_health || event,
+            do: transition(a, effective_health, o, at, stream, configuration.definition, event)
+
+          nil
         end
       end
 
@@ -998,7 +1009,38 @@ defmodule Mondek.Monitoring do
     end
   end
 
-  defp transition(a, health, o, at, stream, definition) do
+  # A raw stability boundary cannot claim a severity while sustain is pending.
+  defp transition(_, nil, _, _, stream, _, event) do
+    if Mondek.NotificationDelivery.enabled?() and Mondek.FlappingPolicy.mode() != "observe" do
+      change(stream, %{
+        flap_delivery: Map.put(stream.flap_delivery, "deferred", Atom.to_string(event))
+      })
+    end
+  end
+
+  defp transition(a, health, o, at, stream, definition, event) do
+    {deferred, state} = Map.pop(stream.flap_delivery, "deferred")
+    stream = if deferred, do: change(stream, %{flap_delivery: state}), else: stream
+
+    event =
+      event ||
+        case deferred do
+          "started" -> :started
+          "ended" -> :ended
+          nil -> nil
+        end
+
+    {incident, kind} = reduce_incident(a, health, o, at, stream, definition)
+
+    if Mondek.NotificationDelivery.enabled?() do
+      case Mondek.FlapDelivery.plan(stream, incident, kind, event) do
+        nil -> :ok
+        {owner, kind, flap} -> occurrence(owner, kind, o, at, flap)
+      end
+    end
+  end
+
+  defp reduce_incident(a, health, o, at, stream, definition) do
     result = Enum.find(o.payload["results"], &(&1["key"] == stream.result_key))
     impacts = (result && result["impacts"]) || []
     impact_keys = impacts |> Enum.map(& &1["key"]) |> Enum.sort()
@@ -1028,7 +1070,7 @@ defmodule Mondek.Monitoring do
           })
 
         Mondek.CorrelationGrouping.enqueue_opening!(incident)
-        if Mondek.NotificationDelivery.enabled?(), do: occurrence(incident, "firing", o, at)
+        {incident, "firing"}
 
       health in ["WARN", "CRIT"] and
           (incident.health != health or
@@ -1066,7 +1108,7 @@ defmodule Mondek.Monitoring do
 
         incident = change(incident, attrs)
         supersede_firing(incident)
-        if Mondek.NotificationDelivery.enabled?(), do: occurrence(incident, "update", o, at)
+        {incident, "update"}
 
       health == "OK" and not is_nil(incident) ->
         reason =
@@ -1099,19 +1141,20 @@ defmodule Mondek.Monitoring do
             from t in Attempt,
               join: n in Occurrence,
               on: t.occurrence_id == n.id,
-              where: n.incident_id == ^incident.id and n.kind in ["firing", "update"]
+              where:
+                n.incident_id == ^incident.id and
+                  n.kind in ["firing", "update", "flapping_started", "flapping_ended"]
           )
 
         supersede_firing(incident)
 
-        if attempted? and Mondek.NotificationDelivery.enabled?(),
-          do: occurrence(incident, "resolved", o, at)
+        {incident, if(attempted?, do: "resolved", else: :unattempted)}
 
       health in ["WARN", "CRIT"] ->
-        change(incident, %{impacts: impacts, latest_failure_observation_id: o.id})
+        {change(incident, %{impacts: impacts, latest_failure_observation_id: o.id}), nil}
 
       true ->
-        :ok
+        {incident, nil}
     end
   end
 
@@ -1154,7 +1197,7 @@ defmodule Mondek.Monitoring do
     )
   end
 
-  defp occurrence(incident, kind, observation, at) do
+  defp occurrence(incident, kind, observation, at, flap) do
     id = Ecto.UUID.generate()
 
     payload = %{
@@ -1185,6 +1228,8 @@ defmodule Mondek.Monitoring do
 
     result = Enum.find(observation.payload["results"], &(&1["key"] == incident.result_key)) || %{}
     assignment = Repo.get!(Assignment, incident.assignment_id)
+    payload = if flap, do: Map.put(payload, "flapping", flap), else: payload
+    suppressed? = flap && flap["suppressed"]
 
     {payload, destination} =
       Mondek.NotificationDelivery.snapshot(
@@ -1199,13 +1244,14 @@ defmodule Mondek.Monitoring do
         id: id,
         incident_id: incident.id,
         kind: kind,
+        status: if(suppressed?, do: "superseded", else: "pending"),
         attention_revision: incident.attention_revision,
         payload: payload,
         destination: destination,
         inserted_at: at
       })
 
-    enqueue_notification!(o.id, destination)
+    unless suppressed?, do: enqueue_notification!(o.id, destination)
     o
   end
 
@@ -1800,8 +1846,12 @@ defmodule Mondek.Monitoring do
   # dispatch still takes the assignment/occurrence locks before acting on it.
   def delivery_eligibility(occurrence, incident, assignment, at, maintenance_windows \\ :load) do
     obsolete? =
-      occurrence.kind != "resolved" and
-        (incident.status != "open" or occurrence.attention_revision < incident.attention_revision)
+      occurrence.status not in ["delivered", "superseded"] and
+        ((occurrence.kind != "resolved" and
+            (occurrence.attention_revision < incident.attention_revision or
+               (incident.status != "open" and
+                  occurrence.kind not in ["flapping_started", "flapping_ended"]))) or
+           Mondek.FlapDelivery.obsolete?(occurrence))
 
     maintenance =
       cond do
@@ -2178,7 +2228,8 @@ defmodule Mondek.Monitoring do
   def public(%Assignment{} = assignment),
     do: public_record(assignment) |> Map.put("retired", not is_nil(assignment.retired_at))
 
-  def public(%ResultStream{} = stream), do: stream |> public_record() |> Map.delete("sustain")
+  def public(%ResultStream{} = stream),
+    do: stream |> public_record() |> Map.drop(~w(sustain flapping flap_delivery))
 
   def public(struct), do: public_record(struct)
 
