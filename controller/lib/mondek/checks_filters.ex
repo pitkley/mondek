@@ -13,6 +13,11 @@ defmodule Mondek.ChecksFilters do
       {"UNKNOWN", "Unknown"},
       {"not_measured", "Not measured"}
     ],
+    "stability" => [
+      {"flapping", "Flapping"},
+      {"stable", "Stable"},
+      {"insufficient", "Insufficient evidence"}
+    ],
     "freshness" => [
       {"fresh", "Fresh"},
       {"stale", "Overdue measurement"},
@@ -28,6 +33,7 @@ defmodule Mondek.ChecksFilters do
       [
         {"group", "Group"},
         {"health", "Health"},
+        {"stability", "Stability"},
         {"freshness", "Measurement"},
         {"status", "Inventory"}
       ]

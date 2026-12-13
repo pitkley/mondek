@@ -6,6 +6,12 @@ When a Condition changes for the same monitored output, **Measurement history** 
 
 For a sustaining output, **Qualified health** identifies the severity and observation used for incident handling. **Pending sustain** shows each threshold that is still accumulating fresh evidence. **Latest measurement** shows the reported result, including a failure that is still pending.
 
+## Stability
+
+**Stability** shows rapid changes and recurring failures in measured health, independently of qualified incident severity. A flapping result can have a healthy latest measurement. The counts reflect the latest accepted evidence. Overdue or missing evidence cannot establish recovery. Retired results show historical stability only.
+
+The timeline shows up to 64 recent intervals in proportion to elapsed time. It covers up to one hour and zooms in for shorter histories. Each interval ends at the next change, a collection gap or the measurement’s freshness limit. Gray indicates no evidence in this bounded view. Expand **Health intervals** for exact times and **Recent flapping events** for up to 20 starts and ends, including the health observed at each boundary.
+
 ## Health and collection are separate
 
 | Situation | What result detail shows |
