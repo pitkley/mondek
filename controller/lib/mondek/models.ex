@@ -353,6 +353,8 @@ defmodule Mondek.ResultStream do
     field :environment_label, :string
     field :current, :map, default: %{}
     field :sustain, :map, default: %{}
+    field :flapping, :map, default: %{}
+    field :flap_delivery, :map, default: %{}
     field :retired_at, :utc_datetime_usec
     field :retirement_reason, :string
   end
