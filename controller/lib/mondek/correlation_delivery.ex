@@ -241,13 +241,15 @@ defmodule Mondek.CorrelationDelivery do
   defp maybe_batch!(o, id, at) do
     c = Repo.get!(CorrelationCase, id)
 
-    if c.batching_enabled and o.kind != "resolved" and native_eligibility(o, at) == :eligible do
+    if c.batching_enabled and is_nil(o.payload["flapping"]) and o.kind != "resolved" and
+         native_eligibility(o, at) == :eligible do
       eligible =
         rows(id)
         |> Enum.filter(fn x ->
           credit = Repo.get(CorrelationCredit, x.id)
 
-          x.kind != "resolved" and x.status == "pending" and not is_nil(credit) and
+          is_nil(x.payload["flapping"]) and x.kind != "resolved" and x.status == "pending" and
+            not is_nil(credit) and
             credit.limit - credit.spent >= 2 and
             is_nil(credit.handover_until) and transport_key(x) == transport_key(o) and
             not Repo.exists?(from t in Attempt, where: t.occurrence_id == ^x.id) and

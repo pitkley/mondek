@@ -353,7 +353,9 @@ defmodule Mondek.WebhookNotificationTest do
       assert Enum.at(card["body"], 1)["text"] == document["notification"]["summary"]
       assert hd(card["actions"])["url"] == document["incident"]["url"]
 
-      if event == "recovered" do
+      assert document["notification"]["event"] == event
+
+      if event in ["recovered", "flapping_ended"] do
         facts = Enum.at(card["body"], 2)["facts"]
         assert hd(facts)["value"] == "OK"
       end

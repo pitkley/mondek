@@ -1,0 +1,187 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.FlapDelivery do
+  @moduledoc """
+  Plans individual notifications under the assignment lock. The episode spans
+  incident lifetimes. Only receiver acceptance advances its severity ceiling.
+  """
+  import Ecto.Query
+  alias Mondek.{Incident, Monitoring, Occurrence, Repo, ResultStream}
+
+  def plan(_, _, nil, nil), do: nil
+
+  def plan(stream, incident, kind, event) do
+    if stream.flapping["active"] || event do
+      case Mondek.FlappingPolicy.mode() do
+        "observe" when event == :ended and not is_nil(incident) and incident.status == "open" ->
+          # Changing modes must not strand an already suppressed outage.
+          if stream.flap_delivery["suppressed_incident"] == incident.id,
+            do: episode(stream, incident, kind, event, "observe"),
+            else: ordinary(incident, kind)
+
+        "observe" ->
+          ordinary(incident, kind)
+
+        mode ->
+          episode(stream, incident, kind, event, mode)
+      end
+    else
+      ordinary(incident, kind)
+    end
+  end
+
+  defp ordinary(_, kind) when kind in [nil, :unattempted], do: nil
+  defp ordinary(incident, kind), do: {incident, kind, nil}
+
+  defp episode(stream, incident, kind, event, mode) do
+    state = stream.flap_delivery
+    id = stream.flapping["episode_id"]
+
+    state =
+      if state["episode_id"] == id, do: state, else: %{"episode_id" => id, "suppressed" => 0}
+
+    # A stable OK sample can arrive long after the last incident closed.
+    owner =
+      incident || (state["incident_id"] && Repo.get(Incident, state["incident_id"])) ||
+        if event == :started and stream.current["health"] == "OK" and
+             not is_nil(stream.flapping["last_transition_observation_id"]) do
+          Repo.one(
+            from i in Incident,
+              where:
+                i.stream_id == ^stream.id and
+                  i.closing_observation_id == ^stream.flapping["last_transition_observation_id"] and
+                  i.closure_reason == "measured_recovery",
+              limit: 1
+          )
+        end
+
+    if owner do
+      decide(stream, owner, kind, event, mode, state)
+    end
+  end
+
+  defp decide(stream, owner, kind, event, mode, state) do
+    healthy = owner.status == "closed"
+    health = if healthy, do: "OK", else: owner.health
+    # A recovery or update can supersede an unattempted start in the
+    # very same upload. Carry the boundary onto the replacement notification.
+    event = if state["pending_start"] && is_nil(event), do: :started, else: event
+    pending = if event == :started, do: owner.id
+    state = Map.merge(state, %{"incident_id" => owner.id, "pending_start" => pending})
+
+    state =
+      if event == :started and (healthy or kind == "update"),
+        do: preceding(state, owner),
+        else: state
+
+    suppress =
+      mode == "suppress_repeats" and is_nil(event) and
+        (healthy or covered?(state, owner))
+
+    # A suppressed firing had no attempt. Record its matching suppression too,
+    # but never invent a normal recovery for an unattempted alert.
+    kind =
+      case {kind, event} do
+        {k, boundary} when k in [nil, :unattempted] and not is_nil(boundary) ->
+          "flapping_#{boundary}"
+
+        {:unattempted, _} ->
+          if suppress, do: "resolved"
+
+        _ ->
+          kind
+      end
+
+    state = if suppress && kind, do: Map.update!(state, "suppressed", &(&1 + 1)), else: state
+
+    state =
+      if suppress and not healthy,
+        do: Map.put(state, "suppressed_incident", owner.id),
+        else: state
+
+    Monitoring.change(stream, %{flap_delivery: state})
+
+    if kind do
+      flap = %{
+        "event" => if(event, do: Atom.to_string(event), else: "active"),
+        "episode_id" => state["episode_id"],
+        "since" => stream.flapping["since"],
+        "mode" => mode,
+        "health" => health,
+        "suppressed" => suppress,
+        "suppressed_count" => state["suppressed"],
+        "failure_episodes" => stream.flapping["failure_episodes"]
+      }
+
+      {owner, kind, flap}
+    end
+  end
+
+  defp preceding(state, owner) do
+    # Recovery can itself trigger detection. Only carry forward an accepted
+    # failure from that very incident, never an old unrelated critical alert.
+    payload =
+      Repo.one(
+        from o in Occurrence,
+          where:
+            o.incident_id == ^owner.id and
+              o.kind in ["firing", "update"] and o.status == "delivered",
+          order_by: [
+            desc: fragment("?->>'health' = 'CRIT'", o.payload),
+            desc: o.attention_revision
+          ],
+          limit: 1,
+          select: o.payload
+      )
+
+    if payload, do: cover(state, payload), else: state
+  end
+
+  defp covered?(state, owner) do
+    Monitoring.severity(owner.health) <= Monitoring.severity(state["highest"]) and
+      Enum.all?(owner.impacts, &(&1["key"] in (state["impacts"] || [])))
+  end
+
+  defp cover(state, payload) do
+    highest = Enum.max_by([state["highest"], payload["health"]], &Monitoring.severity/1)
+
+    Map.merge(state, %{
+      "highest" => highest,
+      "impacts" => Enum.map(payload["impacts"] || [], & &1["key"])
+    })
+  end
+
+  def accepted!(%{payload: %{"flapping" => %{"health" => health} = flap} = payload})
+      when health in ["OK", "WARN", "CRIT"] do
+    stream = Repo.get!(ResultStream, payload["stream_id"])
+
+    if stream.flap_delivery["episode_id"] == flap["episode_id"] do
+      state =
+        if health == "OK", do: stream.flap_delivery, else: cover(stream.flap_delivery, payload)
+
+      state =
+        if state["pending_start"] == payload["incident_id"],
+          do: Map.delete(state, "pending_start"),
+          else: state
+
+      Monitoring.change(stream, %{flap_delivery: state})
+    end
+  end
+
+  def accepted!(_), do: :ok
+
+  # A delayed boundary must not announce health that a newer episode or a
+  # reopened failure already contradicted while this work was held.
+  def obsolete?(%{payload: %{"flapping" => %{"event" => event} = flap} = payload})
+      when event in ["started", "ended"] do
+    stream = Repo.get!(ResultStream, payload["stream_id"])
+
+    not is_nil(stream.retired_at) or stream.flapping["episode_id"] != flap["episode_id"] or
+      stream.flapping["active"] != (event == "started") or
+      (event == "started" and stream.flap_delivery["incident_id"] != payload["incident_id"]) or
+      (flap["health"] == "OK" and
+         Repo.exists?(from i in Incident, where: i.stream_id == ^stream.id and i.status == "open"))
+  end
+
+  def obsolete?(_), do: false
+end

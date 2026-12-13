@@ -184,6 +184,8 @@ defmodule Mondek.NotificationWorker do
             delivered_at: if(success?, do: at, else: nil)
           })
 
+      if success?, do: Mondek.FlapDelivery.accepted!(current)
+
       if context.kind == :condition do
         if success?, do: Conditions.delivery_accepted!(current, at)
         Conditions.request_gate_wake!(context.incident.id)

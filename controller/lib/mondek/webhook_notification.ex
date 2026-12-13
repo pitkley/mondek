@@ -102,6 +102,18 @@ defmodule Mondek.WebhookNotification do
           {"recovered",
            %{"kind" => "resolved", "health" => "CRIT", "closure_reason" => "measured_recovery"}},
           {"closed", %{"kind" => "resolved", "closure_reason" => "configuration_changed"}},
+          {"flapping_detected",
+           %{
+             "kind" => "firing",
+             "health" => "CRIT",
+             "flapping" => %{"event" => "started", "health" => "CRIT"}
+           }},
+          {"flapping_ended",
+           %{
+             "kind" => "flapping_ended",
+             "health" => "CRIT",
+             "flapping" => %{"event" => "ended", "health" => "OK"}
+           }},
           {"monitoring_lost",
            %{"incident_type" => "monitoring_loss", "kind" => "firing", "member_count" => 3}},
           {"monitoring_restored",
@@ -136,7 +148,7 @@ defmodule Mondek.WebhookNotification do
          payload,
          "Example condition",
          "Example finding",
-         if(event == "recovered", do: "OK", else: nil),
+         get_in(payload, ["flapping", "health"]) || if(event == "recovered", do: "OK", else: nil),
          "https://mondek.example.invalid"
        )}
     end
@@ -201,14 +213,15 @@ defmodule Mondek.WebhookNotification do
           if(monitoring?, do: nil, else: payload["health"] || payload["group_health_at_creation"]),
         "measured_health" => measured_health,
         "display_health" =>
-          if(heading == "RECOVERED",
-            do: measured_health || "OK",
-            else:
-              if(monitoring?,
-                do: nil,
-                else: payload["health"] || payload["group_health_at_creation"]
-              )
-          ),
+          get_in(payload, ["flapping", "health"]) ||
+            if(heading == "RECOVERED",
+              do: measured_health || "OK",
+              else:
+                if(monitoring?,
+                  do: nil,
+                  else: payload["health"] || payload["group_health_at_creation"]
+                )
+            ),
         "source_at" => payload["source_at"],
         "environment" => payload["environment_label"] || payload["environment"],
         "target" => target(payload["target"]),

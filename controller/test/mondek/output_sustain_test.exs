@@ -549,6 +549,44 @@ defmodule Mondek.OutputSustainTest do
     end
   end
 
+  test "flapping ends on qualified failure without reporting the previous OK during sustain" do
+    check = declaration("link", %{"sustain_seconds" => 2}) |> Map.put("freshness_seconds", 15)
+    assert {:ok, _} = Monitoring.inventory(inventory([check]), @base)
+    assignment = Repo.one!(Assignment)
+    assert {:ok, _} = activate([assignment], @base)
+
+    for {second, health} <- [
+          {0, "CRIT"},
+          {2, "CRIT"},
+          {3, "OK"},
+          {4, "CRIT"},
+          {6, "CRIT"},
+          {7, "OK"},
+          {8, "CRIT"},
+          {10, "CRIT"},
+          {11, "OK"},
+          {3700, "CRIT"},
+          {3701, "CRIT"}
+        ] do
+      assert disposition(send_result(assignment, second + 1, second, health)) == "current"
+    end
+
+    refute Repo.one!(ResultStream).flapping["active"]
+    assert Repo.one!(ResultStream).flap_delivery["deferred"] == "ended"
+
+    refute Repo.exists?(
+             from o in Occurrence, where: fragment("?->'flapping'->>'event' = 'ended'", o.payload)
+           )
+
+    assert disposition(send_result(assignment, 3703, 3702, "CRIT")) == "current"
+
+    assert %{"flapping" => %{"event" => "ended", "health" => "CRIT"}} =
+             Repo.one!(
+               from o in Occurrence,
+                 where: o.inserted_at == ^tick(3702_000_000) and not is_nil(o.incident_id)
+             ).payload
+  end
+
   test "result fly-over and full page show the same qualified and raw state" do
     now = DateTime.utc_now()
     check = declaration("link", %{"sustain_seconds" => 5}) |> Map.put("freshness_seconds", 600)

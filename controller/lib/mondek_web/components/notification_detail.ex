@@ -57,6 +57,15 @@ defmodule MondekWeb.NotificationDetail do
                 {NotificationComponents.notification_explanation(@notice)}
               </td>
             </tr>
+            <% flap = get_in(@notice, ["payload", "flapping"]) %>
+            <tr :if={flap}>
+              <th scope="row">Flapping</th>
+              <td>
+                {EvidencePresentation.humanize(flap["event"])} · {flap["health"]} · {flap[
+                  "suppressed_count"
+                ]} notifications suppressed since {EvidencePresentation.time(flap["since"])}
+              </td>
+            </tr>
             <tr>
               <th scope="row">Receiver</th><td>{receiver(@notice)}</td>
             </tr>

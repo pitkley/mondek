@@ -9,6 +9,10 @@ defmodule MondekWeb.NotificationComponents do
       Enum.find(occurrences, &(&1["status"] not in ["delivered", "superseded"])) ||
         List.first(occurrences)
 
+  def notification_explanation(%{"payload" => %{"flapping" => %{"suppressed" => true}}}),
+    do:
+      "Suppressed while this result was flapping. Repeat failures and recoveries stay in history."
+
   def notification_explanation(%{"status" => "delivered"}),
     do: "The receiver accepted this notification. This does not mean a person read it."
 

@@ -145,6 +145,30 @@ defmodule Mondek.SMTPNotificationTest do
     assert request(receiver, "/state")["connections"] == 1
   end
 
+  test "flapping and the triggering failure share a single email" do
+    receiver = receiver()
+    connect()
+
+    for {health, t} <- Enum.with_index(~w(CRIT OK CRIT OK CRIT)) do
+      time = Monitoring.iso(DateTime.add(at(), t))
+
+      report =
+        measurement(health, t + 1, %{"evaluated_at" => time, "started_at" => time})
+        |> put_in(["results", Access.at(0), "source_at"], time)
+
+      assert disposition(ingest(report, DateTime.add(at(), t))) == "current"
+    end
+
+    for job <- Repo.all(from j in Oban.Job, where: j.worker == "Mondek.NotificationWorker") do
+      assert :ok = Worker.perform(job)
+    end
+
+    [record] = request(receiver, "/records")
+    assert record["subject"] =~ "FLAPPING DETECTED CRIT"
+    assert record["body"] =~ "3 failures in the last hour"
+    assert record["body"] =~ "Real sample in contract fixture"
+  end
+
   test "refusal is durable and sanitized; retry and measured recovery use real SMTP" do
     receiver = receiver()
     request(receiver, "/control", %{mode: "refuse"})
