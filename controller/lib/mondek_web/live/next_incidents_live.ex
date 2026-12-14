@@ -374,7 +374,9 @@ defmodule MondekWeb.NextIncidentsLive do
           do: "Acknowledged until " <> incident["acknowledged_until"],
           else: "Acknowledged until incident ends"
         ),
-      acknowledged: Monitoring.acknowledgement_active?(incident, now)
+      partial: incident["partial_acknowledgement"],
+      acknowledged:
+        Monitoring.acknowledgement_active?(incident, now) && !incident["partial_acknowledgement"]
     }
   end
 
@@ -550,6 +552,7 @@ defmodule MondekWeb.NextIncidentsLive do
                   status={row.status}
                   acknowledged={row.acknowledged}
                 />
+                <span :if={row.partial} class="preview-caption">Partially acknowledged</span>
               </td>
               <td class="pf-v6-c-table__td" data-label="Opened">
                 <time datetime={row.opened_at} title={time(row.opened_at)}>{age(row.opened_at, @now)}</time>

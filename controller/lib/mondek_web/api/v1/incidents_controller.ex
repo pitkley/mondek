@@ -12,6 +12,10 @@ defmodule MondekWeb.API.V1.IncidentsController do
     do: MondekWeb.API.Contract.operation(:monitoring_incident)
 
   def open_api_operation(:incident), do: MondekWeb.API.Contract.operation(:incident)
+
+  def open_api_operation(:acknowledge_loss),
+    do: MondekWeb.API.Contract.operation(:acknowledge_loss)
+
   def open_api_operation(:acknowledge), do: MondekWeb.API.Contract.operation(:acknowledge)
 
   def incidents(conn, params),
@@ -47,6 +51,24 @@ defmodule MondekWeb.API.V1.IncidentsController do
         conn,
         &Mondek.Investigation.health_detail(id, Map.drop(params, ["id"]), &1)
       )
+
+  def acknowledge_loss(conn, %{"id" => id} = p) do
+    at = Monitoring.now()
+
+    result =
+      case Mondek.MonitoringLoss.acknowledge(
+             id,
+             Map.drop(p, ["id", "note"]),
+             p["note"] || "Acknowledged locally",
+             at,
+             operator_actor(conn)
+           ) do
+        {:ok, incident} -> {:ok, Mondek.IncidentPresentation.loss(incident, at)}
+        error -> error
+      end
+
+    respond(conn, result)
+  end
 
   def acknowledge(conn, %{"id" => id} = p) do
     at = Monitoring.now()

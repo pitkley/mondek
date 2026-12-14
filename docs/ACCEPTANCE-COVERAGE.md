@@ -42,7 +42,7 @@ Each row below is also a focused command: `python3 tests/browser/run.py --suite 
 | --- | --- |
 | `lifecycle` | Measurement/configuration detail, failure/recovery, notification retry, original findings and reconnect |
 | `diagnostics` | Datasource failure versus controller transport, original-age evidence and investigation navigation |
-| `monitoring-loss` | Sustained missing evidence, acknowledgements, maintenance, actual controller restart and restoration |
+| `monitoring-loss` | Sustained missing evidence, default and selected acknowledgements, whole-incident coverage, maintenance, actual controller restart and restoration |
 | `fleet` | Fifty registered observers with real history, at most twelve live, runner inspection and delivery retry |
 | `empty` | Empty onboarding, code-first project setup, copyable agent guidance and packaged credits |
 | `parity` | 511-result inventory, independent observers, large target selections and 500-scope navigation |

@@ -311,6 +311,14 @@
             "nullable": true,
             "type": "integer"
           },
+          "acknowledgement_scope": {
+            "enum": [
+              "current",
+              "selected",
+              "episode"
+            ],
+            "type": "string"
+          },
           "attention_revision": {
             "nullable": true,
             "type": "integer"
@@ -331,6 +339,9 @@
           "closure_reason": {
             "nullable": true,
             "type": "string"
+          },
+          "covered_count": {
+            "type": "integer"
           },
           "display_title": {
             "type": "string"
@@ -370,6 +381,9 @@
           "opening_observation_id": {
             "nullable": true,
             "type": "string"
+          },
+          "partial_acknowledgement": {
+            "type": "boolean"
           },
           "result_label": {
             "nullable": true,
@@ -1074,6 +1088,9 @@
       "LossMember": {
         "additionalProperties": false,
         "properties": {
+          "acknowledged": {
+            "type": "boolean"
+          },
           "assignment_id": {
             "nullable": true,
             "type": "string"
@@ -1094,6 +1111,10 @@
           },
           "environment": {
             "nullable": true,
+            "type": "string"
+          },
+          "gap_id": {
+            "format": "uuid",
             "type": "string"
           },
           "key": {
@@ -3171,6 +3192,12 @@
           },
           "kind": {
             "nullable": true,
+            "type": "string"
+          },
+          "loss_gap_count": {
+            "type": "integer"
+          },
+          "loss_scope": {
             "type": "string"
           },
           "monitoring_incident_id": {
@@ -9253,6 +9280,190 @@
         "summary": "Notifications",
         "tags": [
           "Notifications"
+        ]
+      }
+    },
+    "/api/v1/incidents/monitoring-loss/{id}/acknowledge": {
+      "post": {
+        "callbacks": {},
+        "deprecated": false,
+        "description": "Experimental same-release contract. Review tokens and revisions retain their domain scope; source and definition revisions are not Git revisions.",
+        "operationId": "acknowledgeMonitoringLossIncident",
+        "parameters": [
+          {
+            "description": "Opaque id; preserve the exact supplied identity.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "attention_revision": {
+                    "type": "integer"
+                  },
+                  "expires_at": {
+                    "type": "string"
+                  },
+                  "gap_ids": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "mode": {
+                    "enum": [
+                      "end",
+                      "duration",
+                      "until",
+                      "until_incident_ends"
+                    ],
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "integer"
+                  },
+                  "scope": {
+                    "enum": [
+                      "current",
+                      "selected",
+                      "episode"
+                    ],
+                    "type": "string"
+                  },
+                  "seconds": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "mode",
+                  "revision",
+                  "attention_revision"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "Operation input. Reviewed and runner semantics are enforced by the domain context.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitoringLossIncident"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Acknowledge loss",
+        "tags": [
+          "Incidents"
         ]
       }
     },
@@ -22481,6 +22692,9 @@
                           "nullable": true,
                           "type": "string"
                         },
+                        "partial_acknowledgement": {
+                          "type": "boolean"
+                        },
                         "latest_observation_id": {
                           "nullable": true,
                           "type": "string"
@@ -22492,6 +22706,14 @@
                         },
                         "status": {
                           "nullable": true,
+                          "type": "string"
+                        },
+                        "acknowledgement_scope": {
+                          "enum": [
+                            "current",
+                            "selected",
+                            "episode"
+                          ],
                           "type": "string"
                         },
                         "environment_label": {
@@ -22549,6 +22771,9 @@
                         "closure_reason": {
                           "nullable": true,
                           "type": "string"
+                        },
+                        "covered_count": {
+                          "type": "integer"
                         },
                         "closing_observation_id": {
                           "nullable": true,

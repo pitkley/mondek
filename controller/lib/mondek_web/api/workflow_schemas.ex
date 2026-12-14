@@ -286,7 +286,8 @@ defmodule MondekWeb.API.WorkflowSchemas do
       "Control" =>
         obj(
           "id assignment_id incident_id monitoring_incident_id condition_incident_id stream_id occurrence_id kind actor reason until acknowledgement_impacts acknowledgement_mode acknowledgement_revision acknowledgement_ceiling inserted_at"
-        ),
+        )
+        |> with_properties(%{loss_scope: S.string(), loss_gap_count: S.integer()}),
       "HistoricalReport" =>
         obj(
           "id assignment_id installation_id session_id generation sequence started_at evaluated_at received_at disposition payload included_result_keys excerpt original_result_count omitted_result_count"
@@ -296,6 +297,8 @@ defmodule MondekWeb.API.WorkflowSchemas do
           "key stream_id assignment_id label source_id source_key environment knowledge observation_id source_at coverage_id runner_id since_at ready_at target"
         )
         |> with_properties(%{
+          gap_id: S.uuid(),
+          acknowledged: S.boolean(),
           deferral: S.ref("DeferredOutputClaim"),
           deferral_active: S.boolean()
         }),
@@ -320,8 +323,16 @@ defmodule MondekWeb.API.WorkflowSchemas do
           "id scope_key scope_kind runner_id source_id label display_title check_label result_label environment_label runner_label acknowledgement_active status opened_at closed_at closure_reason member_count opening_observation_id latest_observation_id closing_observation_id acknowledgement_revision attention_revision acknowledgement_mode acknowledged_until acknowledged_at acknowledgement_note"
         )
         |> incident_summary_schema()
+        |> with_properties(loss_fields())
     }
   end
+
+  defp loss_fields,
+    do: %{
+      acknowledgement_scope: S.enum(~w(current selected episode)),
+      covered_count: S.integer(),
+      partial_acknowledgement: S.boolean()
+    }
 
   def response(action) do
     case action do
@@ -358,6 +369,9 @@ defmodule MondekWeb.API.WorkflowSchemas do
       :rule ->
         S.ref("ConfigurationRule")
 
+      :acknowledge_loss ->
+        S.ref("MonitoringLossIncident")
+
       :monitoring_incidents ->
         S.array(S.ref("MonitoringLossIncident"))
 
@@ -366,6 +380,7 @@ defmodule MondekWeb.API.WorkflowSchemas do
           "id scope_key scope_kind runner_id source_id label display_title check_label result_label environment_label runner_label status opened_at closed_at closure_reason member_count member_snapshot opening_observation_id latest_observation_id closing_observation_id acknowledgement_revision attention_revision acknowledgement_mode acknowledged_until acknowledged_at acknowledgement_note members occurrences controls limits acknowledgement_active maintenance_windows gates"
         )
         |> incident_summary_schema()
+        |> with_properties(loss_fields())
         |> with_properties(%{closing_evidence: S.array(S.ref("LossClosingEvidence"))})
 
       :configuration_revision ->

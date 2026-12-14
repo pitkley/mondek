@@ -29,11 +29,15 @@ On upgrade, previously visible gaps become eligible to notify. For example, decl
 
 ## Acknowledgement and maintenance
 
-Acknowledging a monitoring-loss incident explicitly covers the named runner's or source's monitoring for that episode, including later affected results. It does not acknowledge any target-health incident. Use a long expiry or “until the incident ends”; ending or expiring the acknowledgement resumes eligible unsent delivery with the same notification and retry budget.
+Open the incident and click **Save acknowledgement**. The default covers every current interruption across all pages, with no scheduled expiry. Each interruption leaves the acknowledgement when monitoring returns or its expectation ends. New losses can alert, including another interruption of the same result after restoration. Health acknowledgements remain independent.
 
-Existing check, selection and logical-target maintenance applies to matching affected results, including a concrete declared target without an installed assignment. Only complete maintenance coverage holds the group's failure notification. If even one affected result remains outside maintenance, the group can notify. Collection and gap tracking continue throughout maintenance; a new uncovered member wakes held delivery.
+Open **Change scope** only if you want to choose individual results or cover the entire incident. **Selected results only** keeps your selection as you page through affected results. **Entire incident** also covers future interruptions on that runner or source while this incident remains open. Use this for a known outage affecting the whole scope. You can set an expiry for any option.
 
-Each episode has one immutable problem notification. Its initial affected-result snapshot remains unchanged through retries; the live incident shows current membership. Late members update the investigation, without sending a notification for every missing check. A restored episode ends its acknowledgement. A later interruption is a new episode and can notify again.
+An incident with some uncovered results stays in **Unacknowledged**. The detail shows how many interruptions are covered and marks each acknowledged result. A replacement applies a single new selection, lifetime and note to this incident. To cover the remaining results, save the default replacement. If membership changed while you were editing, review the new membership before saving.
+
+Each incident starts with one problem notification. After a current or selected acknowledgement, new interruptions detected together get a separate notification on the same incident. They cannot release the original held message. If a selection divides a queued notification before its first attempt, Mondek supersedes it and queues separate messages for the held and uncovered results. Once attempted, a notification keeps its original snapshot, destination and retry budget. A retry can still include previously reported members if any member of that notification remains eligible. Ending or expiring an acknowledgement resumes eligible work. Restoration produces at most one terminal notification for the incident, only if a problem notification was attempted.
+
+Maintenance and valid deferrals continue to hold the results they cover. A notification remains held when every live member of that notification is covered by acknowledgement, maintenance or deferral. Collection continues throughout. The incident and the affected result’s notification explanation show acknowledgement coverage.
 
 ## Restoration and withdrawal
 

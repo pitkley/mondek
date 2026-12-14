@@ -456,6 +456,11 @@ defmodule MondekWeb.InvestigationStack do
         put_state(socket, %{
           state
           | review: PreviewIncidentControls.revision(incident),
+            draft:
+              if(state.draft["scope"] == "selected",
+                do: Map.delete(state.draft, "gap_ids"),
+                else: state.draft
+              ),
             feedback: nil
         }),
       else: socket
