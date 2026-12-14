@@ -82,6 +82,21 @@ defmodule Mondek.FlapDeliveryTest do
     assert %{"kind" => "resolved"} = deliver(sample("OK", 3710))
   end
 
+  test "a second episode on the same incident cannot inherit the first Critical peak" do
+    deliver(start_flapping())
+    deliver(sample("CRIT", 5))
+    suppressed(sample("WARN", 6))
+    refute sample("WARN", 3700)
+    assert %{"flapping" => %{"event" => "ended"}} = deliver(sample("WARN", 3701))
+    for t <- 3702..3705, do: refute(sample("WARN", t))
+    sample("CRIT", 3706)
+    sample("WARN", 3707)
+    sample("CRIT", 3708)
+    assert %{"flapping" => %{"event" => "started"}} = deliver(sample("WARN", 3709))
+    suppressed(sample("OK", 3710))
+    assert %{"health" => "CRIT"} = deliver(sample("CRIT", 3711))
+  end
+
   test "stable healthy notification closes the retained incident" do
     deliver(start_flapping())
     suppressed(sample("OK", 5))

@@ -89,7 +89,7 @@ defmodule Mondek.FlapDelivery do
 
     state =
       if event == :started and (healthy or kind == "update"),
-        do: preceding(state, owner),
+        do: preceding(state, owner, stream.flapping["history"] || []),
         else: state
 
     suppress =
@@ -139,15 +139,20 @@ defmodule Mondek.FlapDelivery do
     end
   end
 
-  defp preceding(state, owner) do
-    # Recovery can itself trigger detection. Only carry forward an accepted
-    # failure from that very incident, never an old unrelated critical alert.
+  defp preceding(state, owner, history) do
+    # Stable failure can leave one incident spanning several episodes.
+    # A previous episode's accepted peak cannot cover a fresh escalation.
+    last_end = Enum.find(history, &(&1["event"] == "ended"))
+    since = if last_end, do: Monitoring.parse!(last_end["at"]), else: owner.opened_at
+
     payload =
       Repo.one(
         from o in Occurrence,
           where:
-            o.incident_id == ^owner.id and
-              o.kind in ["firing", "update"] and o.status == "delivered",
+            o.incident_id == ^owner.id and o.inserted_at >= ^since and
+              o.kind in ["firing", "update", "flapping_ended"] and
+              fragment("?->'flapping'->>'health' IS DISTINCT FROM 'OK'", o.payload) and
+              o.status == "delivered",
           order_by: [
             desc: fragment("?->>'health' = 'CRIT'", o.payload),
             desc: o.attention_revision
