@@ -406,7 +406,9 @@ defmodule Mondek.Conditions do
     requested =
       Repo.all(
         from o in Mondek.NotificationOwnership.for_recipient(Occurrence, recipient),
-          where: o.condition_incident_id == ^group.id and not is_nil(o.condition_fact_id),
+          join: f in ConditionFact,
+          on: f.id == o.condition_fact_id,
+          where: o.condition_incident_id == ^group.id and is_nil(f.ended_at),
           select: o.condition_fact_id
       )
       |> MapSet.new()
@@ -640,7 +642,9 @@ defmodule Mondek.Conditions do
   defp covered?(%{kind: "severity", key: "WARN"} = fact, recipient) do
     Repo.exists?(
       from o in Mondek.NotificationOwnership.for_recipient(Occurrence, recipient),
-        where: o.covered_warn_fact_id == ^fact.id,
+        where:
+          o.condition_incident_id == ^fact.condition_incident_id and
+            o.covered_warn_fact_id == ^fact.id,
         where:
           fragment(
             "EXISTS (SELECT 1 FROM attempts WHERE occurrence_id=? AND status='accepted') OR EXISTS (SELECT 1 FROM correlation_reservations WHERE occurrence_id=? AND status='accepted')",
