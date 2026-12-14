@@ -286,7 +286,7 @@ defmodule MondekWeb.API.Contract do
         )
 
       name == "notification_event" ->
-        S.enum(~w(firing update resolved))
+        S.enum(~w(firing update flapping_recovery flapping_started flapping_ended resolved))
 
       name == "notification_channel" ->
         S.enum(~w(email webhook))

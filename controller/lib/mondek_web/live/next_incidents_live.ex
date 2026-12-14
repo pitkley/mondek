@@ -366,6 +366,7 @@ defmodule MondekWeb.NextIncidentsLive do
       context: context(incident),
       contribution_count: incident["contribution_count"],
       health: incident["health"],
+      provisional_recovery: Mondek.Incident.provisional_recovery?(incident),
       status: incident["status"],
       opened_at: incident["opened_at"],
       acknowledgement_label:
@@ -539,6 +540,7 @@ defmodule MondekWeb.NextIncidentsLive do
                   data-overview-open
                   class="preview-result-link"
                 >{row.title}</.link>
+                <span :if={row.provisional_recovery} class="preview-caption"> · Flapping · Last qualified OK, awaiting stability</span>
                 <.shared_incident_badge :if={row.contribution_count} count={row.contribution_count} />
                 <span :if={row.context != ""} class="preview-caption">{row.context}</span>
               </td>

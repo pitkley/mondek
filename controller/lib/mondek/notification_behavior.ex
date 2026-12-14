@@ -305,6 +305,10 @@ defmodule Mondek.NotificationBehavior do
         do:
           "Shared alerts depend on all supporting results. Flapping on this result cannot suppress them."
       ),
+      if(Incident.provisional_recovery?(c.open),
+        do:
+          "The last qualified measurement was healthy. After flapping, the incident stays open until stability is confirmed."
+      ),
       if(!c.open and c.pending != [], do: "No incident has qualified yet."),
       if(c.latest && c.latest["status"] == "exhausted",
         do: "Automatic retries for the recorded notification have stopped."

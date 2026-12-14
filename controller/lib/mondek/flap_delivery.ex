@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.FlapDelivery do
   @moduledoc """
-  Plans individual notifications under the assignment lock. The episode spans
-  incident lifetimes. Only receiver acceptance advances its severity ceiling.
+  Plans individual notifications under the assignment lock. An episode can outlive
+  a previously closed incident. Only receiver acceptance advances its severity ceiling.
   """
   import Ecto.Query
   alias Mondek.{Incident, Monitoring, Occurrence, Repo, ResultStream}
@@ -11,7 +11,8 @@ defmodule Mondek.FlapDelivery do
   def suppression(%{"suppressed" => true, "episode_id" => id}, kind) do
     %{
       "policy" => "flapping",
-      "reason" => if(kind == "resolved", do: "recovery", else: "repeat_failure"),
+      "reason" =>
+        if(kind in ["resolved", "flapping_recovery"], do: "recovery", else: "repeat_failure"),
       "episode_id" => id
     }
   end
@@ -25,9 +26,10 @@ defmodule Mondek.FlapDelivery do
       case Mondek.FlappingPolicy.mode() do
         "observe" when event == :ended and not is_nil(incident) and incident.status == "open" ->
           # Changing modes must not strand an already suppressed outage.
-          if stream.flap_delivery["suppressed_incident"] == incident.id,
-            do: episode(stream, incident, kind, event, "observe"),
-            else: ordinary(incident, kind)
+          if stream.flap_delivery["suppressed_incident"] == incident.id and
+               stream.flap_delivery["suppressed_revision"] in [nil, incident.attention_revision],
+             do: episode(stream, incident, kind, event, "observe"),
+             else: ordinary(incident, kind)
 
         "observe" ->
           ordinary(incident, kind)
@@ -71,13 +73,19 @@ defmodule Mondek.FlapDelivery do
   end
 
   defp decide(stream, owner, kind, event, mode, state) do
-    healthy = owner.status == "closed"
+    healthy = owner.status == "closed" or Incident.provisional_recovery?(owner)
     health = if healthy, do: "OK", else: owner.health
     # A recovery or update can supersede an unattempted start in the
     # very same upload. Carry the boundary onto the replacement notification.
     event = if state["pending_start"] && is_nil(event), do: :started, else: event
     pending = if event == :started, do: owner.id
-    state = Map.merge(state, %{"incident_id" => owner.id, "pending_start" => pending})
+
+    state =
+      Map.merge(state, %{
+        "incident_id" => owner.id,
+        "pending_start" => pending,
+        "pending_revision" => if(pending, do: owner.attention_revision)
+      })
 
     state =
       if event == :started and (healthy or kind == "update"),
@@ -96,7 +104,7 @@ defmodule Mondek.FlapDelivery do
           "flapping_#{boundary}"
 
         {:unattempted, _} ->
-          if suppress, do: "resolved"
+          if suppress, do: "flapping_recovery"
 
         _ ->
           kind
@@ -106,7 +114,11 @@ defmodule Mondek.FlapDelivery do
 
     state =
       if suppress and not healthy,
-        do: Map.put(state, "suppressed_incident", owner.id),
+        do:
+          Map.merge(state, %{
+            "suppressed_incident" => owner.id,
+            "suppressed_revision" => owner.attention_revision
+          }),
         else: state
 
     Monitoring.change(stream, %{flap_delivery: state})
@@ -165,9 +177,10 @@ defmodule Mondek.FlapDelivery do
         if health == "OK", do: stream.flap_delivery, else: cover(stream.flap_delivery, payload)
 
       state =
-        if state["pending_start"] == payload["incident_id"],
-          do: Map.delete(state, "pending_start"),
-          else: state
+        if state["pending_start"] == payload["incident_id"] and
+             state["pending_revision"] in [nil, payload["attention_revision"]],
+           do: Map.drop(state, ["pending_start", "pending_revision"]),
+           else: state
 
       Monitoring.change(stream, %{flap_delivery: state})
     end
@@ -185,7 +198,12 @@ defmodule Mondek.FlapDelivery do
       stream.flapping["active"] != (event == "started") or
       (event == "started" and stream.flap_delivery["incident_id"] != payload["incident_id"]) or
       (flap["health"] == "OK" and
-         Repo.exists?(from i in Incident, where: i.stream_id == ^stream.id and i.status == "open"))
+         Repo.exists?(
+           from i in Incident,
+             where:
+               i.stream_id == ^stream.id and i.status == "open" and
+                 i.id != ^payload["incident_id"]
+         ))
   end
 
   def obsolete?(_), do: false

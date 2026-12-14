@@ -275,7 +275,7 @@ defmodule Mondek.ResultTimeline do
     recorded =
       for n <- notices,
           is_nil(n.group),
-          n.kind in ["firing", "update", "resolved"],
+          n.kind in ["firing", "update", "resolved", "flapping_recovery"],
           n.observation do
         event("incidents", n.at, 20, n.id, :qualified,
           observation: n.observation,

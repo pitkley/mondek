@@ -350,6 +350,7 @@ defmodule Mondek.NotificationDelivery do
 
   def heading(%{"incident_type" => "monitoring_loss", "kind" => "resolved"}), do: "CLOSED"
   def heading(%{"incident_type" => "monitoring_loss"}), do: "MONITORING LOST"
+  def heading(%{"kind" => "flapping_recovery"}), do: "RECOVERED"
   def heading(%{"kind" => "resolved", "closure_reason" => "measured_recovery"}), do: "RECOVERED"
   def heading(%{"kind" => "resolved"}), do: "CLOSED"
   def heading(%{"kind" => "update"}), do: "UPDATED"
@@ -367,6 +368,9 @@ defmodule Mondek.NotificationDelivery do
   defp closure(%{"incident_type" => "monitoring_loss", "kind" => "resolved"}),
     do:
       "\nClosure: Monitoring scope withdrawn. This administrative closure does not establish restored monitoring or target recovery."
+
+  defp closure(%{"kind" => "flapping_recovery"}),
+    do: "\nThe result measured OK. The incident remains open while flapping."
 
   defp closure(%{"kind" => "resolved", "closure_reason" => "measured_recovery"}),
     do: "\nClosure: Measured recovery."

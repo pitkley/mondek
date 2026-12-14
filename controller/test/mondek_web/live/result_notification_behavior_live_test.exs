@@ -61,7 +61,9 @@ defmodule MondekWeb.ResultNotificationBehaviorLiveTest do
     assert :ok = NotificationWorker.perform(job)
     assert_receive {:webhook, _, true}
     sample.("OK", 6)
-    suppressed = Repo.get_by!(Occurrence, kind: "resolved", incident_id: firing.incident_id)
+
+    suppressed =
+      Repo.get_by!(Occurrence, kind: "flapping_recovery", incident_id: firing.incident_id)
 
     surfaces(stream.id, fn view, scope ->
       assert has_element?(view, scope, "Repeated notifications suppressed")

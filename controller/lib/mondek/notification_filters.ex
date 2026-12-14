@@ -16,7 +16,10 @@ defmodule Mondek.NotificationFilters do
     ],
     "notification_event" => [
       {"firing", "Failure"},
-      {"update", "Severity change"},
+      {"update", "Failure update"},
+      {"flapping_recovery", "Temporary recovery"},
+      {"flapping_started", "Flapping started"},
+      {"flapping_ended", "Flapping ended"},
       {"resolved", "Incident ended"}
     ],
     "notification_channel" => [{"email", "Email"}, {"webhook", "Webhook"}],

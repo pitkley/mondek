@@ -1182,6 +1182,7 @@ defmodule MondekWeb.NextOverviewLive do
                 data-overview-open
                 class="preview-result-link"
               >{row.title}</.link>
+              <span :if={row.provisional_recovery} class="preview-caption"> · Flapping · Last qualified OK, awaiting stability</span>
               <span :if={row.contribution_count} class="preview-caption">
                 · {count_label(row.contribution_count, "affected result")}
               </span>

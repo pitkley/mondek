@@ -284,7 +284,8 @@ defmodule MondekWeb.NotificationDetail do
   end
 
   def event("firing"), do: "Failure"
-  def event("update"), do: "Severity change"
+  def event("update"), do: "Failure update"
+  def event("flapping_recovery"), do: "Temporary recovery"
   def event("resolved"), do: "Incident ended"
   def event(value), do: EvidencePresentation.badge_text(value)
   def status_label("delivered"), do: "Receiver accepted"

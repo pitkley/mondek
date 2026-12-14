@@ -1,3 +1,7 @@
+# Unreleased
+
+Individual incidents now keep their ID and [acknowledgement](ACKNOWLEDGEMENTS.md#temporary-recovery-during-flapping) across temporary recoveries during flapping. Overview and Incidents distinguish a healthy reading from the last failure. Existing closed incidents stay closed. API clients should handle the new [temporary recovery event](HTTP-API.md) and renewed failures on the same ID. No database migration or SDK change is required.
+
 # Mondek 0.0.15
 
 Controller and SDK versions are both `0.0.15`, with Git tag `v0.0.15` and controller image tag `0.0.15`. Mondek remains experimental. Run matching controller and SDK versions.
