@@ -133,3 +133,5 @@ An individual incident can now span several temporary recoveries while flapping.
 ## Notification ownership after 0.0.16
 
 Stop older controllers and back up PostgreSQL before upgrading. Startup rebuilds the occurrence uniqueness indexes using each frozen destination. Allow time and disk space for index creation. Existing IDs, jobs, budgets, attempts, batch reservations and payloads stay in place. The migration carries forward flapping coverage when accepted evidence identifies one recipient. Ambiguous history can produce a fresh alert instead of muting the wrong destination. Keep the original webhook ID and URL or SMTP transport available for outstanding notices. Restore the backup to downgrade once multiple recipients have records for the same event.
+
+The [flapping history migration](RETENTION.md#flapping) adds a partial index and an empty summary table. The first retention passes compact existing open incidents gradually. Older suppressed notification IDs and their details cannot be recovered from a summary. Export any required detail before upgrading.

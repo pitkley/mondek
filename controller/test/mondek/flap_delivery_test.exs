@@ -102,6 +102,71 @@ defmodule Mondek.FlapDeliveryTest do
     assert deliver(resolved)["kind"] == "resolved"
   end
 
+  test "bounded detail preserves the acknowledgement, accepted peak and outstanding recovery" do
+    start = start_flapping()
+    deliver(start)
+    acknowledge(start.incident_id)
+
+    rows =
+      for t <- 5..74 do
+        o = sample(if(rem(t, 2) == 1, do: "OK", else: "WARN"), t)
+        suppressed(o)
+        o
+      end
+
+    incident = Repo.get!(Incident, start.incident_id)
+    stream_id = incident.stream_id
+    now = DateTime.add(at(), 74)
+
+    # A busy owner is skipped, including when a delivery holds the lock.
+    Repo.transaction(fn ->
+      Monitoring.lock_assignment(incident.assignment_id)
+
+      assert {:ok, 0} =
+               Task.async(fn -> Repo.transaction(fn -> Mondek.FlapHistory.prune!(100) end) end)
+               |> Task.await()
+    end)
+
+    assert {:ok, %{deleted: %{flap_suppressions: 2}, more?: true}} =
+             Mondek.RetentionSweeper.sweep(now, 2)
+
+    assert {:ok, %{deleted: %{flap_suppressions: 4}}} = Mondek.RetentionSweeper.sweep(now)
+    assert {:ok, %{deleted: %{flap_suppressions: 0}}} = Mondek.RetentionSweeper.sweep(now)
+    assert Mondek.FlapHistory.omitted(stream_id) == 6
+    assert {:ok, _} = Mondek.RetentionSweeper.sweep(DateTime.add(now, 10 * 86_400))
+    refute Repo.get(Observation, hd(rows).payload["observation_id"])
+    assert Repo.get!(Observation, incident.opening_observation_id)
+    assert Repo.get!(Incident, incident.id) == incident
+    assert Repo.get!(Occurrence, start.id).status == "delivered"
+    assert Repo.get!(Observation, incident.latest_failure_observation_id)
+
+    assert Enum.map(Enum.drop(rows, 6), & &1.id) ==
+             Repo.all(
+               from o in Occurrence,
+                 where: o.status == "suppressed",
+                 order_by: o.attention_revision,
+                 select: o.id
+             )
+
+    for path <- ["/results/#{stream_id}", "/results/#{stream_id}/full"] do
+      {:ok, view, _} = live(build_conn(), path)
+
+      for selector <- ["[data-result-timeline]", "[data-result-notifications]"] do
+        assert has_element?(view, selector, "6 older flapping suppressions")
+      end
+    end
+
+    suppressed(sample("OK", 75))
+    :ok = FlappingPolicy.save("observe", 0)
+    for t <- 3700..3708, do: refute(sample("OK", t))
+    assert deliver(sample("OK", 3709))["kind"] == "resolved"
+    assert Repo.get!(Incident, incident.id).status == "closed"
+    Repo.update_all(Oban.Job, set: [state: "completed", completed_at: now])
+    assert {:ok, _} = Mondek.RetentionSweeper.sweep(DateTime.add(now, 40 * 86_400))
+    refute Repo.get(Incident, incident.id)
+    assert Mondek.FlapHistory.omitted(stream_id) == 0
+  end
+
   test "accepted severity survives recovery, escalates once and reports stable failure" do
     start = start_flapping()
     assert %{"kind" => "firing", "flapping" => %{"event" => "started"}} = deliver(start)

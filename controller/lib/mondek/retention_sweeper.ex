@@ -56,6 +56,7 @@ defmodule Mondek.RetentionSweeper do
 
     results = [
       exhaustion: step(fn -> exhaust!(limit) end),
+      flap_suppressions: step(fn -> Mondek.FlapHistory.prune!(limit) end),
       sustain: step(fn -> clear_sustain!(at, limit) end),
       correlation_relationships:
         step(fn -> Mondek.CorrelationRelationships.prune!(cutoff, limit) end),

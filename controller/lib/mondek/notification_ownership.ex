@@ -61,29 +61,47 @@ defmodule Mondek.NotificationOwnership do
         where: r.incident_id == ^id,
         where:
           r.kind == "flapping_recovery" or fragment("?->'flapping'->>'health' = 'OK'", r.payload),
-        where:
-          fragment(
-            "mondek_recipient(?,?) = mondek_recipient(?,?)",
-            r.destination,
-            r.payload,
-            parent_as(:failure).destination,
-            parent_as(:failure).payload
-          ),
-        select: coalesce(max(r.attention_revision), 0)
+        group_by: fragment("mondek_recipient(?,?)", r.destination, r.payload),
+        select: %{
+          recipient: fragment("mondek_recipient(?,?)", r.destination, r.payload),
+          revision: max(r.attention_revision)
+        }
 
     recoveries =
       if scope == :unresolved,
-        do: from(r in recoveries, where: r.status == "delivered"),
+        do:
+          from(r in recoveries,
+            where:
+              r.status == "delivered" or
+                fragment(
+                  "EXISTS (SELECT 1 FROM attempts WHERE occurrence_id=? AND status='accepted')",
+                  r.id
+                )
+          ),
         else: recoveries
 
-    from(o in Occurrence,
-      as: :failure,
-      where:
-        o.incident_id == ^id and
-          o.kind in ["firing", "update", "flapping_started", "flapping_ended"],
-      where: fragment("?->'flapping'->>'health' IS DISTINCT FROM 'OK'", o.payload),
-      where: o.attention_revision > subquery(recoveries)
-    )
+    failures =
+      from o in Occurrence,
+        left_join: r in subquery(recoveries),
+        on: r.recipient == fragment("mondek_recipient(?,?)", o.destination, o.payload),
+        where:
+          o.incident_id == ^id and
+            o.kind in ["firing", "update", "flapping_started", "flapping_ended"],
+        where: fragment("?->'flapping'->>'health' IS DISTINCT FROM 'OK'", o.payload),
+        where: o.attention_revision > coalesce(r.revision, 0)
+
+    case scope do
+      :unresolved ->
+        failures
+
+      :current_cycle ->
+        from o in failures,
+          left_join: s in "flap_summaries",
+          on:
+            s.incident_id == o.incident_id and
+              s.recipient == fragment("mondek_recipient(?,?)", o.destination, o.payload),
+          where: o.attention_revision > coalesce(s.last_recovery, 0)
+    end
     |> recipients()
   end
 
