@@ -1190,7 +1190,9 @@ defmodule Mondek.Inspection do
             where:
               gap.key == fragment("?::text", parent_as(:stream).id) and
                 coalesce(owner.ready_at, gap.ready_at) <= ^at and
-                acknowledgement_active_sql(episode, ^at),
+                acknowledgement_active_sql(episode, ^at) and
+                (is_nil(episode.covered_gap_ids) or
+                   coalesce(owner.identity, gap.identity) in episode.covered_gap_ids),
             select: 1
 
         # Health and collection are independent problems on one result. A hold
@@ -1545,7 +1547,10 @@ defmodule Mondek.Inspection do
               id: i.id,
               kind: type(^"loss", :string),
               grouped: type(^false, :boolean),
-              acknowledgement_active: acknowledgement_active_sql(i, ^at),
+              acknowledgement_active:
+                acknowledgement_active_sql(i, ^at) and
+                  (is_nil(i.covered_gap_ids) or
+                     fragment("cardinality(?)", i.covered_gap_ids) == i.member_count),
               priority: type(^1, :integer),
               opened_at: i.opened_at
             }

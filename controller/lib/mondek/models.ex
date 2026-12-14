@@ -413,6 +413,8 @@ defmodule Mondek.Control do
   use Ecto.Schema
 
   schema "controls" do
+    field :loss_scope, :string
+    field :loss_gap_ids, {:array, Ecto.UUID}
     field :monitoring_incident_id, Ecto.UUID
     field :condition_incident_id, Ecto.UUID
     field :acknowledgement_impacts, {:array, :string}, default: []
@@ -435,6 +437,7 @@ defmodule Mondek.MonitoringGap do
   use Ecto.Schema
   @primary_key {:key, :string, autogenerate: false}
   schema "monitoring_gaps" do
+    field :notice_revision, :integer, default: 1
     field :identity, Ecto.UUID, autogenerate: true
     field :scope_key, :string
     field :details, :map
@@ -447,6 +450,9 @@ defmodule Mondek.MonitoringIncident do
   use Ecto.Schema
   @primary_key {:id, :binary_id, autogenerate: true}
   schema "monitoring_incidents" do
+    field :active_gap_ids, {:array, Ecto.UUID}
+    field :covered_gap_ids, {:array, Ecto.UUID}
+    field :acknowledgement_scope, :string, default: "episode"
     field :scope_key, :string
     field :scope_kind, :string
     field :runner_id, Ecto.UUID

@@ -2238,6 +2238,32 @@ defmodule Mondek.Monitoring do
   def public(%ResultStream{} = stream),
     do: stream |> public_record() |> Map.drop(~w(sustain flapping flap_delivery))
 
+  def public(%Mondek.MonitoringIncident{} = incident) do
+    incident
+    |> public_record()
+    |> Map.drop(~w(active_gap_ids covered_gap_ids))
+    |> Map.put(
+      "covered_count",
+      if(incident.covered_gap_ids,
+        do: length(incident.covered_gap_ids),
+        else: incident.member_count
+      )
+    )
+  end
+
+  def public(%Mondek.Control{} = control) do
+    record = Map.drop(public_record(control), ~w(loss_gap_ids loss_scope))
+
+    if control.loss_scope do
+      Map.merge(record, %{
+        "loss_scope" => control.loss_scope,
+        "loss_gap_count" => length(control.loss_gap_ids || [])
+      })
+    else
+      record
+    end
+  end
+
   def public(struct), do: public_record(struct)
 
   defp public_record(struct) do

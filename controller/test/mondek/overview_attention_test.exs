@@ -141,7 +141,7 @@ defmodule Mondek.OverviewAttentionTest do
     assert keys(attention(time(6))) == ["elastic"]
   end
 
-  test "a runner acknowledgement covers actual late episode members after grace and expires exactly" do
+  test "a current acknowledgement leaves later interruptions visible and expires exactly" do
     observer = install(["alpha", "beta"])
     sample(observer, "alpha", "UNKNOWN", 1, 1)
     sample(observer, "beta", "OK", 1, 1)
@@ -162,8 +162,8 @@ defmodule Mondek.OverviewAttentionTest do
     assert keys(attention(time(11))) == ["beta"]
     tick(12)
     assert Repo.get!(MonitoringIncident, loss.id).member_count == 2
-    assert attention(time(12)).total == 0
-    assert attention(DateTime.add(time(13), -1, :microsecond)).total == 0
+    assert keys(attention(time(12))) == ["beta"]
+    assert keys(attention(DateTime.add(time(13), -1, :microsecond))) == ["beta"]
     assert attention(time(13)).total == 2
     acknowledge_loss(Repo.get!(MonitoringIncident, loss.id), time(13))
     assert attention(time(13)).total == 0

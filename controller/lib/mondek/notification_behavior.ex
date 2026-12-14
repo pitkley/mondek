@@ -70,7 +70,9 @@ defmodule Mondek.NotificationBehavior do
       label: if(shared, do: "Shared condition", else: "Individual result"),
       headline: headline,
       next: next,
-      reasons: reasons(context, result),
+      reasons:
+        List.wrap(Mondek.MonitoringLoss.result_acknowledgement(stream.id, at)) ++
+          reasons(context, result),
       incident_id:
         group || (open && open.id) ||
           (latest && (latest["condition_incident_id"] || latest["incident_id"])),
