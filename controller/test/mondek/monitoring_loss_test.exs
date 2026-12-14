@@ -301,6 +301,74 @@ defmodule Mondek.MonitoringLossTest do
              MonitoringLoss.delivery_eligibility(opening, episode(), time(15))
   end
 
+  test "an unchanged destination receives the final membership of a growing episode" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    opening = Repo.one!(Occurrence)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(opening.id, time(6))
+    tick(14)
+    tick(15)
+    sample("OK", 2, 16)
+
+    for id <- ["10000000-0000-4000-8000-000000000002", "10000000-0000-4000-8000-000000000003"] do
+      assert {:ok, _} = withdraw_source_fixture(id, "End expectation", time(17))
+    end
+
+    tick(18)
+    terminal = Repo.get_by!(Occurrence, kind: "resolved")
+
+    assert terminal.payload["member_snapshot"] ==
+             Repo.get!(MonitoringIncident, opening.monitoring_incident_id).member_snapshot
+
+    refute terminal.payload["member_snapshot"] == opening.payload["member_snapshot"]
+  end
+
+  test "a former destination does not receive later interruptions owned by another destination" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    opening = Repo.one!(Occurrence)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(opening.id, time(6))
+    opts = %{"mode" => "until_incident_ends", "revision" => 0, "attention_revision" => 1}
+    assert {:ok, _} = MonitoringLoss.acknowledge(episode().id, opts, "Current losses", time(6))
+    original = opening.destination
+    on_exit(fn -> Application.put_env(:mondek, :webhook_url, original) end)
+    Application.put_env(:mondek, :webhook_url, original <> "/next")
+    tick(14)
+    tick(15)
+    later = Repo.one!(from o in Occurrence, where: o.id != ^opening.id)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(later.id, time(15))
+    sample("OK", 2, 16)
+
+    # A second interruption of the first stream has a different start.
+    # Its eventual restoration must not be attributed to the old recipient.
+    sample("UNKNOWN", 3, 17)
+    tick(22)
+
+    for {id, key} <- [
+          {"10000000-0000-4000-8000-000000000002", "readiness"},
+          {"10000000-0000-4000-8000-000000000003", "backlog"}
+        ] do
+      report =
+        sample_report("OK", 1, 23)
+        |> Map.put("assignment_id", id)
+        |> put_in(["results", Access.at(0), "key"], key)
+
+      assert disposition(ingest(report, time(23))) == "current"
+    end
+
+    sample("OK", 4, 24)
+    assert [_] = Repo.get!(MonitoringIncident, opening.monitoring_incident_id).closing_evidence
+
+    for notice <- [opening, later] do
+      terminal = Repo.get_by!(Occurrence, kind: "resolved", destination: notice.destination)
+      assert terminal.payload["closing_evidence"] == []
+      assert terminal.payload["member_count"] == notice.payload["member_count"]
+      assert terminal.payload["member_snapshot"] == notice.payload["member_snapshot"]
+    end
+  end
+
   for attempted <- [false, true] do
     @attempted attempted
     test "new gaps coalesce independently of original delivery, attempted=#{attempted}" do
