@@ -518,7 +518,7 @@ db.close()
             "stale_CRIT_preserved_until_measured_recovery": True,
         }
 
-    def thresholds(self) -> dict:
+    def healthy_disk_baseline(self) -> dict:
         # Hosted runners can already exceed the demo's 80% warning threshold.
         # Establish a measured healthy baseline before testing a deliberate failure.
         initial = self.assignment("filesystem")
@@ -537,7 +537,10 @@ db.close()
                 and row["current"]["knowledge"] == "fresh"
             ),
         )
-        original = self.assignment("filesystem")
+        return self.assignment("filesystem")
+
+    def thresholds(self) -> dict:
+        original = self.healthy_disk_baseline()
         invalid = original["params"] | {"warn_percent": 95, "crit_percent": 80}
         self.request(
             f"/api/v1/assignments/{self.assignment('filesystem')['id']}/configuration",
@@ -1030,8 +1033,10 @@ db.close()
         )
         self.mode(ready=True)
         self.eventually(
-            "rejected episode closes", lambda: self.incident("http") is None
+            "third HTTP failure recovers provisionally",
+            lambda: self.assignment("http")["current"]["health"] == "OK",
         )
+        assert self.incident("http")["id"] == rejected["id"]
         self.mode(webhook="ok")
         self.eventually(
             "obsolete firing work is terminal after measured recovery",
@@ -1041,10 +1046,12 @@ db.close()
             ),
         )
         self.eventually(
-            "terminal notification eventually follows rejected firing",
+            "a healthy flapping start replaces rejected firing",
             lambda: any(
                 r["payload"].get("incident_id") == rejected["id"]
-                and r["payload"].get("kind") == "resolved"
+                and r["payload"].get("kind") == "flapping_recovery"
+                and r["payload"]["flapping"]["health"] == "OK"
+                and r["payload"]["flapping"]["event"] == "started"
                 for r in self.records()
             ),
         )
@@ -1061,9 +1068,17 @@ db.close()
 
     def gates(self) -> dict:
         self.reviewed_maintenance("http", 45, "acceptance local planned work")
+        incident = self.incident("http")
         self.mode(ready=False)
-        incident = self.eventually(
-            "failure still observed in maintenance", lambda: self.incident("http")
+        self.eventually(
+            "renewed failure still observed in maintenance",
+            lambda: self.assignment("http")["current"]["health"] == "CRIT",
+        )
+        assert self.incident("http")["id"] == incident["id"]
+        update = next(
+            o
+            for o in self.snapshot()["occurrences"]
+            if o["incident_id"] == incident["id"] and o["kind"] == "update"
         )
         self.reviewed_acknowledgement(
             incident["id"], 10, "acceptance operator acknowledgement"
@@ -1079,20 +1094,44 @@ db.close()
         assert self.assignment("http")["current"]["health"] == "CRIT"
         assert self.assignment("http")["last_sequence"] > first_sequence
         assert not any(
-            r["payload"].get("incident_id") == incident["id"] for r in self.records()
+            r["payload"].get("occurrence_id") == update["id"] for r in self.records()
         )
         self.eventually(
             "acknowledgement expiry wakes durable pending attention",
             lambda: any(
-                r["payload"].get("incident_id") == incident["id"]
+                r["payload"].get("occurrence_id") == update["id"]
                 for r in self.records()
             ),
             timeout=35,
         )
+        ack = self.reviewed_acknowledgement(
+            incident["id"], 3600, "Investigate the flapping service"
+        )
         self.mode(ready=True)
         self.eventually(
-            "recovery ends acknowledged episode", lambda: self.incident("http") is None
+            "temporary recovery on the acknowledged incident",
+            lambda: self.assignment("http")["current"]["health"] == "OK",
         )
+        self.compose("restart", "controller")
+        self.eventually(
+            "controller returns", lambda: self.request("/health").get("status") == "ok"
+        )
+        self.mode(ready=False)
+        self.eventually(
+            "failure recurs after restart",
+            lambda: self.assignment("http")["current"]["health"] == "CRIT",
+        )
+        resumed = self.incident("http")
+        assert resumed["id"] == incident["id"]
+        assert resumed["acknowledged_until"] == ack["acknowledged_until"]
+        assert resumed["acknowledgement_revision"] == ack["acknowledgement_revision"]
+        assert any(
+            o["incident_id"] == resumed["id"]
+            and o["payload"]["attention_revision"] == resumed["attention_revision"]
+            and o["status"] == "suppressed"
+            for o in self.snapshot()["occurrences"]
+        )
+        self.mode(ready=True)
 
         # HTTP is now flapping with an accepted Critical. Use an independent
         # result so repeat suppression cannot mask the maintenance expiry.

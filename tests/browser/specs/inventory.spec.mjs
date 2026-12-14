@@ -258,6 +258,30 @@ test('healthy flapping results remain visible in Checks and investigations', asy
       await mode(request, { backlog: 2 });
       await healthy(request);
     }
+    const open = (await snapshot(request)).incidents.find((i) => i.status === 'open' && i.result_key === 'signal-059');
+    expect(open).toBeTruthy();
+    const ack = await request.post(`/api/v1/incidents/health/${open.id}/acknowledge`, { data: {
+      mode: 'until_incident_ends', note: 'Investigating a recurring failure',
+      revision: open.acknowledgement_revision, attention_revision: open.attention_revision,
+    } });
+    expect(ack.ok(), await ack.text()).toBe(true);
+    await page.goto('/');
+    await connected(page);
+    const acknowledged = page.locator(`#overview-acknowledged-incidents #overview-incident-health-${open.id}`);
+    await expect(acknowledged).toBeVisible();
+    await expect(acknowledged.locator('..')).toContainText('awaiting stability');
+    await acknowledged.click();
+    await expect(page.locator('#overview-panel')).toContainText('Severity reflects the last failure');
+    await checkpoint(page, testInfo, 'flapping-acknowledged');
+    await mode(request, { backlog: 12 });
+    await expect.poll(async () => (await streams(request, { ...hostFilters, health: 'CRIT', freshness: 'fresh' })).total).toBe(2);
+    await page.reload();
+    await connected(page);
+    await expect(acknowledged).toBeAttached();
+    await expect(page.locator('#overview-panel')).toContainText('Investigating a recurring failure');
+    await expect(page.locator('#overview-panel')).not.toContainText('Severity reflects the last failure');
+    await mode(request, { backlog: 2 });
+    await healthy(request);
     await page.goto('/checks?health=OK');
     await connected(page);
     await setFilter(page, 'stability', 'flapping');

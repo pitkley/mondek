@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -225,7 +226,7 @@ class AcknowledgementAcceptance(Acceptance):
             o
             for o in self.snapshot()["occurrences"]
             if o["incident_id"] == incident["id"]
-            and o["attention_revision"] > escalated["attention_revision"]
+            and o["payload"]["attention_revision"] > escalated["attention_revision"]
         ]
         assert len(updates) == 2 and all(o["attempt_count"] == 0 for o in updates)
         self.mode(backlog=2)
@@ -299,25 +300,11 @@ class AcknowledgementAcceptance(Acceptance):
             "obsolete_firing_not_sent": True,
         }
 
-    def run(self) -> None:
+    def run_scenarios(self, *scenarios: tuple[str, Callable[[], dict]]) -> None:
         success = False
         try:
-            for label, scenario in [
-                ("packaged startup and three fresh checks", self.clean_start),
-                (
-                    "indefinite hold survives restart and cancellation preserves maintenance",
-                    self.indefinite_restart_and_cancel,
-                ),
-                (
-                    "long duration, stale cancellation and explicit shortened expiry",
-                    self.long_duration_and_expiry,
-                ),
-                ("severity ceiling and measured recovery", self.severity_and_recovery),
-                (
-                    "existing retries resume and recovered held alerts stay obsolete",
-                    self.retry_and_suppressed_recovery,
-                ),
-            ]:
+            self.run_step("packaged startup and three fresh checks", self.clean_start)
+            for label, scenario in scenarios:
                 self.run_step(label, scenario)
             success = True
         finally:
@@ -326,4 +313,24 @@ class AcknowledgementAcceptance(Acceptance):
 
 
 if __name__ == "__main__":
-    AcknowledgementAcceptance().run()
+    # Isolate unrelated scenarios so repeated fixture failures do not start
+    # a real flapping episode and change recovery or delivery expectations.
+    suite = AcknowledgementAcceptance()
+    suite.run_scenarios(
+        (
+            "indefinite hold survives restart and cancellation preserves maintenance",
+            suite.indefinite_restart_and_cancel,
+        ),
+        (
+            "long duration, stale cancellation and explicit shortened expiry",
+            suite.long_duration_and_expiry,
+        ),
+        ("severity ceiling and measured recovery", suite.severity_and_recovery),
+    )
+    suite = AcknowledgementAcceptance()
+    suite.run_scenarios(
+        (
+            "existing retries resume and recovered held alerts stay obsolete",
+            suite.retry_and_suppressed_recovery,
+        ),
+    )
