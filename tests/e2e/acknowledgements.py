@@ -250,6 +250,19 @@ class AcknowledgementAcceptance(Acceptance):
             "recovery_cleared_hold": True,
         }
 
+    def healthy_interval(self, assignment: str) -> None:
+        # Keep two independent outages below rapid detection (four changes
+        # across the first ten samples would otherwise trigger flapping).
+        readings: set[str] = set()
+
+        def measured() -> bool:
+            current = self.assignment(assignment)["current"]
+            if current["health"] == "OK" and current["knowledge"] == "fresh":
+                readings.add(current["confirmed_observation_id"])
+            return len(readings) >= 10
+
+        self.eventually("ten fresh healthy observations between outages", measured)
+
     def retry_and_suppressed_recovery(self) -> dict:
         self.mode(ready=False, webhook="reject")
         incident = self.eventually(
@@ -279,6 +292,7 @@ class AcknowledgementAcceptance(Acceptance):
         assert delivered["attempt_count"] == held["attempt_count"] + 1
         self.mode(ready=True)
         self.eventually("retry episode recovers", lambda: self.incident("http") is None)
+        self.healthy_interval("http")
 
         self.maintenance("http", 7200)
         self.mode(ready=False)

@@ -652,6 +652,7 @@ class MaintenanceAcceptance(MaintenanceClient, AcknowledgementAcceptance):
                 for r in self.receipts(incident["id"])
             ),
         )
+        self.healthy_interval("http")
         self.mode(ready=False)
         suppressed = self.eventually(
             "new fully held episode", lambda: self.incident("http")
