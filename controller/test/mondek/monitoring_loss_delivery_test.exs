@@ -50,6 +50,9 @@ defmodule Mondek.MonitoringLossDeliveryTest do
   test "an attempted unavailable episode gets administrative closure when retired before the next dispatch" do
     {incident, occurrence, clock} = fire()
     assert {:ok, {_, _}} = NotificationWorker.begin_attempt(occurrence.id, clock)
+    previous = Application.fetch_env!(:mondek, :webhook_url)
+    on_exit(fn -> Application.put_env(:mondek, :webhook_url, previous) end)
+    Application.put_env(:mondek, :webhook_url, previous <> "/other")
     retired_at = DateTime.add(clock, 1)
 
     assert {:ok, _} =
@@ -62,6 +65,7 @@ defmodule Mondek.MonitoringLossDeliveryTest do
     assert {:ok, :superseded} = NotificationWorker.begin_attempt(occurrence.id, retired_at)
     assert Repo.get!(MonitoringIncident, incident.id).closure_reason == "scope_withdrawn"
     terminal = Repo.one!(from o in Occurrence, where: o.kind == "resolved")
+    assert terminal.destination == occurrence.destination
     assert terminal.monitoring_incident_id == incident.id
     assert terminal.payload["closure_reason"] == "scope_withdrawn"
     assert Repo.aggregate(Attempt, :count) == 1

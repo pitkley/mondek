@@ -32,7 +32,7 @@ defmodule Mondek.NotificationDelivery do
     options
   end
 
-  def snapshot(payload, label, summary, measured_health) do
+  def snapshot(payload, label, summary, measured_health, original \\ nil) do
     summary =
       case payload["flapping"] do
         nil ->
@@ -54,39 +54,67 @@ defmodule Mondek.NotificationDelivery do
           "Flapping #{flap["event"]}. Current health #{flap["health"]}. #{failures} in the last hour. #{suppressed} suppressed since #{flap["since"]}. #{summary}"
       end
 
-    if Application.get_env(:mondek, :notification_adapter, :webhook) == :smtp do
-      options = Application.fetch_env!(:mondek, :smtp)
+    cond do
+      original && original.payload["webhook_delivery"] ->
+        Mondek.WebhookNotification.snapshot_for(
+          payload,
+          label,
+          summary,
+          measured_health,
+          original.payload["webhook_delivery"]
+        )
 
-      metadata = %{
-        "from" => options[:from],
-        "public_url" => Application.get_env(:mondek, :public_url) || MondekWeb.Endpoint.url(),
+      original && original.payload["email"] ->
+        email(
+          payload,
+          label,
+          summary,
+          measured_health,
+          original.destination,
+          original.payload["email"]
+        )
+
+      original ->
+        {payload, original.destination}
+
+      Application.get_env(:mondek, :notification_adapter, :webhook) == :smtp ->
+        options = Application.fetch_env!(:mondek, :smtp)
+
+        email(payload, label, summary, measured_health, "mailto:" <> options[:to], %{
+          "from" => options[:from],
+          "public_url" => Application.get_env(:mondek, :public_url) || MondekWeb.Endpoint.url()
+        })
+
+      Application.get_env(:mondek, :webhook) ->
+        Mondek.WebhookNotification.snapshot(payload, label, summary, measured_health)
+
+      true ->
+        {payload, Application.fetch_env!(:mondek, :webhook_url)}
+    end
+  end
+
+  defp email(payload, label, summary, measured_health, destination, address) do
+    metadata =
+      Map.merge(Map.take(address, ~w(from public_url)), %{
         "label" => label,
         "summary" => summary,
         "measured_health" => measured_health
-      }
+      })
 
-      destination = "mailto:" <> options[:to]
-      payload = Map.put(payload, "email", metadata)
-      {:ok, inserted_at, _} = DateTime.from_iso8601(payload["created_at"])
+    payload = Map.put(payload, "email", metadata)
+    {:ok, inserted_at, _} = DateTime.from_iso8601(payload["created_at"])
 
-      # Persist the rendered message as well as its provenance. A later code
-      # upgrade must not rewrite an already attempted notification on retry.
-      frozen =
-        message(%{
-          payload: payload,
-          id: payload["occurrence_id"],
-          destination: destination,
-          inserted_at: inserted_at
-        })
+    # Persist the rendered message as well as its provenance. A later code
+    # upgrade must not rewrite an already attempted notification on retry.
+    frozen =
+      message(%{
+        payload: payload,
+        id: payload["occurrence_id"],
+        destination: destination,
+        inserted_at: inserted_at
+      })
 
-      {put_in(payload, ["email", "message"], frozen), destination}
-    else
-      if Application.get_env(:mondek, :webhook) do
-        Mondek.WebhookNotification.snapshot(payload, label, summary, measured_health)
-      else
-        {payload, Application.fetch_env!(:mondek, :webhook_url)}
-      end
-    end
+    {put_in(payload, ["email", "message"], frozen), destination}
   end
 
   def deliver(%{destination: "mailto:" <> recipient} = occurrence) do

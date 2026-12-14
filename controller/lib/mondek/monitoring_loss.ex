@@ -13,7 +13,6 @@ defmodule Mondek.MonitoringLoss do
     ResultStream,
     Runner,
     Occurrence,
-    Attempt,
     Control,
     Maintenance
   }
@@ -621,14 +620,6 @@ defmodule Mondek.MonitoringLoss do
   defp close!(incident, reason, at) do
     evidence = if reason == "monitoring_restored", do: closing_evidence(incident, at), else: []
 
-    previous_attempt? =
-      Repo.exists?(
-        from t in Attempt,
-          join: o in Occurrence,
-          on: o.id == t.occurrence_id,
-          where: o.monitoring_incident_id == ^incident.id and o.kind == "firing"
-      )
-
     if incident.acknowledgement_mode do
       control!(incident, "acknowledgement_ended", "Incident ended: " <> reason, at, "Mondek", %{
         acknowledgement_mode: "ended",
@@ -661,11 +652,14 @@ defmodule Mondek.MonitoringLoss do
 
     wake!(incident.id)
 
-    if previous_attempt? and Mondek.NotificationDelivery.enabled?(),
-      do: occurrence!(incident, "resolved", at)
+    if Mondek.NotificationDelivery.enabled?() do
+      for original <- Mondek.NotificationOwnership.attempted(:monitoring_incident_id, incident.id) do
+        occurrence!(incident, "resolved", at, original)
+      end
+    end
   end
 
-  defp occurrence!(incident, kind, at) do
+  defp occurrence!(incident, kind, at, original \\ nil) do
     id = Ecto.UUID.generate()
 
     payload = %{
@@ -688,7 +682,13 @@ defmodule Mondek.MonitoringLoss do
     }
 
     {payload, destination} =
-      Mondek.NotificationDelivery.snapshot(payload, incident.label, payload["summary"], nil)
+      Mondek.NotificationDelivery.snapshot(
+        payload,
+        incident.label,
+        payload["summary"],
+        nil,
+        original
+      )
 
     Repo.insert!(%Occurrence{
       id: id,

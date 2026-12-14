@@ -257,28 +257,35 @@ defmodule Mondek.WebhookNotification do
     config = Application.fetch_env!(:mondek, :webhook)
     destination = Map.fetch!(config.destinations, config.active)
     public_url = Application.get_env(:mondek, :public_url) || MondekWeb.Endpoint.url()
-    document = document(payload, label, summary, measured_health, public_url)
+
+    snapshot_for(payload, label, summary, measured_health, %{
+      "template" => destination.template,
+      "public_url" => public_url,
+      "destination_id" => config.active,
+      "destination_hash" => fingerprint(destination.url)
+    })
+  end
+
+  def snapshot_for(payload, label, summary, measured_health, address) do
+    document = document(payload, label, summary, measured_health, address["public_url"])
 
     {body, render_error} =
       try do
-        {render!(destination.template, document), false}
+        {render!(address["template"], document), false}
       rescue
         _ -> {nil, true}
       end
 
-    envelope = %{
-      "version" => 1,
-      "template" => destination.template,
-      "public_url" => public_url,
-      "destination_id" => config.active,
-      "destination_hash" => fingerprint(destination.url),
-      "document" => document,
-      "body" => body,
-      "render_error" => render_error,
-      "content_type" => "application/json"
-    }
+    envelope =
+      Map.merge(Map.take(address, ~w(template public_url destination_id destination_hash)), %{
+        "version" => 1,
+        "document" => document,
+        "body" => body,
+        "render_error" => render_error,
+        "content_type" => "application/json"
+      })
 
-    {Map.put(payload, "webhook_delivery", envelope), "webhook:" <> config.active}
+    {Map.put(payload, "webhook_delivery", envelope), "webhook:" <> address["destination_id"]}
   end
 
   def render!(nil, document) do
@@ -306,7 +313,7 @@ defmodule Mondek.WebhookNotification do
     end
   end
 
-  defp fingerprint(url), do: :crypto.hash(:sha256, url) |> Base.encode16(case: :lower)
+  def fingerprint(url), do: :crypto.hash(:sha256, url) |> Base.encode16(case: :lower)
 
   defp retry_after(headers) do
     value =

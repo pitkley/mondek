@@ -60,6 +60,48 @@ defmodule Mondek.FlapDeliveryTest do
     sample("WARN", 4)
   end
 
+  test "a replacement recipient cannot inherit coverage and both original attempts own recovery" do
+    first = start_flapping()
+    deliver(first)
+    suppressed(sample("OK", 5))
+    second_url = first.destination <> "/second"
+    Application.put_env(:mondek, :webhook_url, second_url)
+    second = sample("WARN", 6)
+    assert second.status == "pending"
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(second.id, DateTime.add(at(), 6))
+    suppressed(sample("OK", 7))
+    assert sample("WARN", 8).status == "pending"
+    suppressed(sample("OK", 9))
+    Application.put_env(:mondek, :webhook_url, first.destination)
+    suppressed(sample("WARN", 10))
+    suppressed(sample("OK", 11))
+    Application.put_env(:mondek, :webhook_url, first.destination <> "/third")
+
+    for t <- 3700..3712 do
+      time = Monitoring.iso(DateTime.add(at(), t))
+
+      r =
+        measurement("OK", t + 1, %{"evaluated_at" => time, "started_at" => time})
+        |> put_in(["results", Access.at(0), "source_at"], time)
+
+      assert disposition(ingest(r, DateTime.add(at(), t))) == "current"
+    end
+
+    destinations =
+      Repo.all(from o in Occurrence, where: o.kind == "flapping_ended", select: o.destination)
+
+    assert Enum.sort(destinations) == Enum.sort([first.destination, second_url])
+  end
+
+  test "a recovery keeps the attempted destination across a configuration edit" do
+    original = sample("CRIT", 0)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(original.id, at())
+    Application.put_env(:mondek, :webhook_url, original.destination <> "/other")
+    resolved = sample("OK", 1)
+    assert resolved.destination == original.destination
+    assert deliver(resolved)["kind"] == "resolved"
+  end
+
   test "accepted severity survives recovery, escalates once and reports stable failure" do
     start = start_flapping()
     assert %{"kind" => "firing", "flapping" => %{"event" => "started"}} = deliver(start)
