@@ -88,6 +88,20 @@ defmodule Mondek.MonitoringLossTest do
     assert Repo.aggregate(Occurrence, :count) == 1
   end
 
+  test "acknowledged flapping health never holds a monitoring loss" do
+    single()
+    for {h, n} <- Enum.with_index(~w(CRIT OK CRIT OK CRIT), 2), do: sample(h, n, n)
+    health = Repo.get_by!(Incident, status: "open")
+    assert Repo.get!(ResultStream, health.stream_id).flapping["active"]
+    assert {:ok, _} = reviewed_acknowledgement_fixture(health.id, 600, "Flapping", time(6))
+    sample("UNKNOWN", 7, 7)
+    tick(12)
+    loss = episode()
+    notice = Repo.get_by!(Occurrence, monitoring_incident_id: loss.id)
+    assert :eligible = MonitoringLoss.delivery_eligibility(notice, loss, time(12))
+    assert Monitoring.acknowledgement_active?(Repo.reload!(health), time(12))
+  end
+
   test "short interruption clears before grace and starts the next candidate afresh" do
     single()
     sample("UNKNOWN", 2, 2)
@@ -225,6 +239,92 @@ defmodule Mondek.MonitoringLossTest do
     refute Repo.exists?(MonitoringGap)
   end
 
+  test "a gap admitted while delivery is off never releases older held work" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    loss = episode()
+    opening = Repo.one!(Occurrence)
+
+    assert {:ok, _} =
+             reviewed_monitoring_acknowledgement_fixture(loss.id, 600, "Investigating", time(6))
+
+    set_notification_adapter(:off)
+    tick(14)
+    Application.put_env(:mondek, :notification_adapter, :webhook)
+    tick(15)
+    assert Repo.aggregate(Occurrence, :count) == 1
+
+    assert {:gated, ["acknowledgement"], _} =
+             MonitoringLoss.delivery_eligibility(opening, episode(), time(15))
+  end
+
+  for attempted <- [false, true] do
+    @attempted attempted
+    test "new gaps coalesce independently of original delivery, attempted=#{attempted}" do
+      connect()
+      sample("UNKNOWN", 1, 1)
+      tick(6)
+      loss = episode()
+      opening = Repo.one!(Occurrence)
+
+      if @attempted do
+        assert {:ok, {_, _}} = NotificationWorker.begin_attempt(opening.id, time(6))
+        Monitoring.change(opening, %{status: "delivered", delivered_at: time(6)})
+      end
+
+      opts = %{"mode" => "until_incident_ends", "revision" => 0, "attention_revision" => 1}
+      assert {:ok, _} = MonitoringLoss.acknowledge(loss.id, opts, "Current losses", time(6))
+      tick(14)
+      tick(15)
+      current = episode()
+      assert current.id == loss.id
+      assert current.member_count == 3
+      assert Repo.aggregate(Occurrence, :count) == 2
+      later = Repo.one!(from o in Occurrence, where: o.id != ^opening.id)
+      assert later.payload["member_count"] == 2
+      refute hd(opening.payload["member_snapshot"]) in later.payload["member_snapshot"]
+      assert :eligible = MonitoringLoss.delivery_eligibility(later, current, time(15))
+
+      if @attempted do
+        assert Repo.reload!(opening).status == "delivered"
+      else
+        assert {:gated, ["acknowledgement"], nil} =
+                 MonitoringLoss.delivery_eligibility(opening, current, time(15))
+      end
+
+      assert MonitoringLoss.counts(time(15))["unacknowledged_count"] == 1
+      assert MonitoringLoss.list(%{"acknowledgement" => "acknowledged"}, time(15))["total"] == 0
+      assert Mondek.Inspection.overview_incident_pages(%{}, time(15))["unacknowledged"].total == 1
+      detail = MonitoringLoss.detail(loss.id, time(15))
+      assert detail["partial_acknowledgement"]
+      assert detail["covered_count"] == 1
+
+      for member <- detail["members"]["items"] do
+        explanation = MonitoringLoss.result_acknowledgement(member["stream_id"], time(15))
+
+        if member["acknowledged"],
+          do: assert(explanation =~ "is acknowledged"),
+          else: assert(explanation =~ "is unacknowledged")
+      end
+
+      assert Enum.count(detail["members"]["items"], & &1["acknowledged"]) == 1
+
+      assert {:error, :stale} =
+               MonitoringLoss.acknowledge(loss.id, %{opts | "revision" => 1}, "Stale", time(15))
+
+      sample("OK", 2, 16)
+      assert is_nil(episode().acknowledgement_mode)
+      sample("UNKNOWN", 3, 17)
+      tick(22)
+      assert episode().id == loss.id
+      assert Repo.aggregate(Occurrence, :count) == 3
+      fresh = Repo.one!(from o in Occurrence, order_by: [desc: o.inserted_at], limit: 1)
+      assert :eligible = MonitoringLoss.delivery_eligibility(fresh, episode(), time(22))
+      assert fresh.payload["member_count"] == 1
+    end
+  end
+
   test "runner acknowledgement covers late members and expiry/end uses the same delivery" do
     connect()
     sample("UNKNOWN", 1, 1)
@@ -235,7 +335,12 @@ defmodule Mondek.MonitoringLossTest do
     assert {:ok, _} =
              reviewed_monitoring_acknowledgement_fixture(
                loss.id,
-               %{"mode" => "until_incident_ends", "revision" => 0, "attention_revision" => 1},
+               %{
+                 "mode" => "until_incident_ends",
+                 "scope" => "episode",
+                 "revision" => 0,
+                 "attention_revision" => 1
+               },
                "Investigating this runner",
                time(6)
              )
@@ -340,5 +445,59 @@ defmodule Mondek.MonitoringLossTest do
            |> length() == 25
 
     assert length(MonitoringLoss.detail(loss.id, time(8))["members"]["items"]) == 25
+    opts = %{"mode" => "until_incident_ends", "revision" => 0, "attention_revision" => 1}
+
+    last =
+      List.last(
+        MonitoringLoss.detail(loss.id, time(8), %{"members_page" => "12"})["members"]["items"]
+      )
+
+    assert {:error, :stale} =
+             MonitoringLoss.acknowledge(
+               loss.id,
+               Map.merge(opts, %{"scope" => "selected", "gap_ids" => [Ecto.UUID.generate()]}),
+               "Foreign gap",
+               time(8)
+             )
+
+    assert {:ok, _} =
+             MonitoringLoss.acknowledge(
+               loss.id,
+               Map.merge(opts, %{"scope" => "selected", "gap_ids" => [last["gap_id"]]}),
+               "One interruption",
+               time(8)
+             )
+
+    assert List.last(
+             MonitoringLoss.detail(loss.id, time(8), %{"members_page" => "12"})["members"][
+               "items"
+             ]
+           )["acknowledged"]
+
+    assert MonitoringLoss.counts(time(8))["unacknowledged_count"] == 1
+
+    [held, free] =
+      Repo.all(from o in Occurrence, where: o.status == "pending", order_by: o.attention_revision)
+
+    assert held.payload["member_count"] == 1
+    assert hd(held.payload["member_snapshot"])["key"] == last["key"]
+    assert free.payload["member_count"] == 299
+    assert length(free.payload["member_snapshot"]) == 100
+
+    assert {:gated, ["acknowledgement"], nil} =
+             MonitoringLoss.delivery_eligibility(held, episode(), time(8))
+
+    assert :eligible = MonitoringLoss.delivery_eligibility(free, episode(), time(8))
+
+    assert {:ok, _} =
+             MonitoringLoss.acknowledge(
+               loss.id,
+               %{opts | "revision" => 1, "attention_revision" => episode().attention_revision},
+               "All current",
+               time(8)
+             )
+
+    assert length(episode().covered_gap_ids) == 300
+    assert MonitoringLoss.counts(time(8))["acknowledged_count"] == 1
   end
 end

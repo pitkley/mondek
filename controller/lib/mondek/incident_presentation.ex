@@ -33,13 +33,18 @@ defmodule Mondek.IncidentPresentation do
   end
 
   def loss(row, at, runner_label \\ nil) do
+    active = Monitoring.acknowledgement_active?(row, at)
+    count = if active, do: row["covered_count"] || row["member_count"], else: 0
+
     row
     |> Map.merge(%{
       "check_label" => nil,
       "result_label" => nil,
       "environment_label" => nil,
       "runner_label" => runner_label,
-      "acknowledgement_active" => Monitoring.acknowledgement_active?(row, at)
+      "covered_count" => count,
+      "partial_acknowledgement" => active and count < row["member_count"],
+      "acknowledgement_active" => active and count == row["member_count"]
     })
     |> with_title()
   end

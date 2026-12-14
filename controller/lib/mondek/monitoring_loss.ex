@@ -361,6 +361,36 @@ defmodule Mondek.MonitoringLoss do
         order_by: [asc: g.since_at, asc: g.key]
       )
 
+  @doc "Explain the interruption separately from target health, including adopted coverage."
+  def result_acknowledgement(stream_id, at) do
+    query =
+      from gap in MonitoringGap,
+        left_join: owner in MonitoringGap,
+        on: owner.identity == fragment("(?->>'suppressed_by')::uuid", gap.details),
+        join: incident in MonitoringIncident,
+        on: incident.scope_key == coalesce(owner.scope_key, gap.scope_key),
+        where:
+          gap.key == ^stream_id and coalesce(owner.ready_at, gap.ready_at) <= ^at and
+            incident.status == "open",
+        select: {incident, coalesce(owner.identity, gap.identity)}
+
+    case Repo.one(query) do
+      nil ->
+        nil
+
+      {incident, identity} ->
+        if covered?(incident, identity, at),
+          do: "This monitoring interruption is acknowledged separately from target health.",
+          else:
+            "This monitoring interruption is unacknowledged. Target health controls and flapping do not suppress monitoring loss."
+    end
+  end
+
+  defp covered?(incident, identity, at) do
+    Monitoring.acknowledgement_active?(incident, at) and
+      (is_nil(incident.covered_gap_ids) or identity in incident.covered_gap_ids)
+  end
+
   defp member(g),
     do:
       Map.merge(g.details, %{
@@ -370,7 +400,8 @@ defmodule Mondek.MonitoringLoss do
 
   defp reduce_scope!(scope, kind, runner_id, source_id, label, at, withdrew?) do
     query = active_gaps(scope, at)
-    count = Repo.aggregate(exclude(query, :order_by), :count)
+    ids = Repo.all(from g in query, select: g.identity)
+    count = length(ids)
     claims_changed? = count > 0 and kind == "runner" and refresh_deferrals!(query, at)
     members = Repo.all(from g in query, limit: @snapshot_limit)
 
@@ -389,6 +420,7 @@ defmodule Mondek.MonitoringLoss do
             source_id: source_id,
             label: label,
             opened_at: at,
+            active_gap_ids: ids,
             member_count: count,
             member_snapshot: snapshot
           })
@@ -396,13 +428,55 @@ defmodule Mondek.MonitoringLoss do
         if Mondek.NotificationDelivery.enabled?(), do: occurrence!(incident, "firing", at)
 
       count > 0 ->
-        if episode.member_count != count or episode.member_snapshot != snapshot or withdrew? or
-             claims_changed? do
-          Monitoring.change(episode, %{
-            member_count: count,
-            member_snapshot: snapshot,
-            had_withdrawals: episode.had_withdrawals or withdrew?
-          })
+        changed = episode.active_gap_ids != ids
+
+        if changed or episode.member_snapshot != snapshot or withdrew? or claims_changed? do
+          previous = MapSet.new(episode.active_gap_ids || ids)
+          added = Enum.reject(ids, &MapSet.member?(previous, &1))
+
+          revision =
+            episode.attention_revision + if(changed && episode.active_gap_ids, do: 1, else: 0)
+
+          covered = episode.covered_gap_ids && MapSet.new(episode.covered_gap_ids)
+          remaining = covered && Enum.filter(ids, &MapSet.member?(covered, &1))
+
+          updated =
+            Monitoring.change(episode, %{
+              active_gap_ids: ids,
+              covered_gap_ids: remaining,
+              attention_revision: revision,
+              member_count: count,
+              member_snapshot: snapshot,
+              had_withdrawals: episode.had_withdrawals or withdrew?
+            })
+
+          if remaining == [] and not is_nil(updated.acknowledgement_mode) do
+            next = updated.acknowledgement_revision + 1
+
+            control!(
+              updated,
+              "acknowledgement_ended",
+              "All acknowledged interruptions ended",
+              at,
+              "Mondek",
+              %{
+                acknowledgement_mode: "ended",
+                acknowledgement_revision: next
+              }
+            )
+
+            Monitoring.change(updated, %{
+              acknowledgement_mode: nil,
+              acknowledged_until: nil,
+              acknowledgement_revision: next
+            })
+          end
+
+          # A scoped hold must never release the frozen notification for an
+          # older gap just because another result lost monitoring.
+          if added != [] and episode.acknowledgement_scope != "episode" do
+            batch!(updated, added, at)
+          end
 
           wake!(episode.id)
         end
@@ -419,6 +493,76 @@ defmodule Mondek.MonitoringLoss do
 
       true ->
         :ok
+    end
+  end
+
+  # Only an unattempted notice can be replaced when a selection divides
+  # its membership. Once attempted, retries keep the exact original evidence.
+  defp partition_pending!(incident, at) do
+    if incident.acknowledgement_scope == "selected" and
+         not is_nil(incident.covered_gap_ids) and
+         length(incident.covered_gap_ids) < incident.member_count and
+         Mondek.NotificationDelivery.enabled?() do
+      covered = MapSet.new(incident.covered_gap_ids)
+
+      groups =
+        Repo.all(
+          from g in active_gaps(incident.scope_key, at), select: {g.notice_revision, g.identity}
+        )
+        |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+
+      pending =
+        Repo.all(
+          from o in Occurrence,
+            where:
+              o.monitoring_incident_id == ^incident.id and o.kind == "firing" and
+                o.status == "pending",
+            where: fragment("NOT EXISTS (SELECT 1 FROM attempts WHERE occurrence_id=?)", o.id),
+            order_by: o.attention_revision
+        )
+
+      Enum.reduce(pending, incident, fn notice, owner ->
+        case Enum.split_with(
+               groups[notice.attention_revision] || [],
+               &MapSet.member?(covered, &1)
+             ) do
+          {[_ | _] = held, [_ | _] = free} ->
+            Monitoring.change(notice, %{status: "superseded"})
+
+            updated =
+              Monitoring.change(owner, %{attention_revision: owner.attention_revision + 2})
+
+            batch!(%{owner | attention_revision: owner.attention_revision + 1}, held, at)
+            batch!(updated, free, at)
+            updated
+
+          _ ->
+            owner
+        end
+      end)
+    else
+      incident
+    end
+  end
+
+  defp batch!(incident, ids, at) do
+    revision = incident.attention_revision
+
+    Repo.update_all(from(g in MonitoringGap, where: g.identity in ^ids),
+      set: [notice_revision: revision]
+    )
+
+    # Even with delivery disabled these gaps must not inherit revision 1
+    # and release an unrelated held notice when delivery resumes.
+    if Mondek.NotificationDelivery.enabled?() do
+      query = active_gaps(incident.scope_key, at)
+      snapshot = Repo.all(from g in query, where: g.identity in ^ids, limit: @snapshot_limit)
+
+      occurrence!(
+        %{incident | member_snapshot: Enum.map(snapshot, &member/1), member_count: length(ids)},
+        "firing",
+        at
+      )
     end
   end
 
@@ -463,6 +607,8 @@ defmodule Mondek.MonitoringLoss do
         closed_at: at,
         closure_reason: reason,
         closing_evidence: evidence,
+        active_gap_ids: nil,
+        covered_gap_ids: nil,
         acknowledgement_mode: nil,
         acknowledged_until: nil,
         acknowledgement_revision:
@@ -561,15 +707,17 @@ defmodule Mondek.MonitoringLoss do
 
   defp collection_holds(incident, at) do
     rows = Repo.all(active_gaps(incident.scope_key, at)) |> Enum.map(&member/1)
+    holds(rows, at)
+  end
+
+  defp holds(rows, at) do
     maintenance = Maintenance.active_for_rows(rows, at)
     deferred = Mondek.DeferredOutput.covering_until(rows, at)
-
     holds = Enum.map(rows, &{Map.get(maintenance, &1["key"], []), deferred[&1["key"]]})
 
     if Enum.all?(holds, fn {windows, until} -> windows != [] or not is_nil(until) end) do
       windows = Enum.flat_map(holds, &elem(&1, 0)) |> Enum.uniq_by(& &1.id)
-      deferral_ends = for {[], until} <- holds, do: until
-      {windows, deferral_ends}
+      {windows, for({[], until} <- holds, do: until)}
     else
       {[], []}
     end
@@ -587,35 +735,80 @@ defmodule Mondek.MonitoringLoss do
         :eligible
 
       true ->
-        ack? = Monitoring.acknowledgement_active?(incident, at)
-        {windows, deferral_ends} = collection_holds(incident, at)
+        query = active_gaps(incident.scope_key, at)
+        gaps = Repo.all(from g in query, where: g.notice_revision == ^o.attention_revision)
+        if gaps == [], do: :superseded, else: delivery_holds(gaps, incident, at)
+    end
+  end
 
-        gates =
-          if(ack?, do: ["acknowledgement"], else: []) ++
-            if(windows != [], do: ["maintenance"], else: []) ++
-            if(deferral_ends != [], do: ["deferral"], else: [])
+  defp delivery_holds(gaps, incident, at) do
+    active = Monitoring.acknowledgement_active?(incident, at)
+    covered = incident.covered_gap_ids && MapSet.new(incident.covered_gap_ids)
 
-        # Re-evaluate each minute as membership and overlapping windows evolve.
-        # The durable gate revision also wakes edits promptly without a new budget.
-        until =
-          if ack? and is_nil(incident.acknowledged_until) do
-            nil
-          else
-            ([DateTime.add(at, 60)] ++
-               Enum.map(windows, & &1.ends_at) ++
-               deferral_ends ++
-               if(ack?, do: [incident.acknowledged_until], else: []))
-            |> Enum.min(DateTime)
-          end
+    uncovered =
+      Enum.reject(gaps, fn gap ->
+        active and (is_nil(covered) or MapSet.member?(covered, gap.identity))
+      end)
 
-        if gates == [], do: :eligible, else: {:gated, gates, until}
+    {windows, deferrals} =
+      holds(Enum.map(if(uncovered == [], do: gaps, else: uncovered), &member/1), at)
+
+    if uncovered != [] and windows == [] and deferrals == [] do
+      :eligible
+    else
+      ack = length(uncovered) < length(gaps)
+
+      gates =
+        if(ack, do: ["acknowledgement"], else: []) ++
+          if(windows != [], do: ["maintenance"], else: []) ++
+          if(deferrals != [], do: ["deferral"], else: [])
+
+      until =
+        unless uncovered == [] and is_nil(incident.acknowledged_until) do
+          ([DateTime.add(at, 60)] ++
+             Enum.map(windows, & &1.ends_at) ++
+             deferrals ++
+             if(ack && incident.acknowledged_until, do: [incident.acknowledged_until], else: []))
+          |> Enum.min(DateTime)
+        end
+
+      {:gated, gates, until}
+    end
+  end
+
+  defp selection!(incident, at, scope, selected) do
+    ids = Repo.all(from g in active_gaps(incident.scope_key, at), select: g.identity)
+
+    if length(ids) != incident.member_count or
+         (not is_nil(incident.active_gap_ids) and incident.active_gap_ids != ids),
+       do: Repo.rollback(:stale)
+
+    case {scope, selected} do
+      {"episode", nil} ->
+        {ids, nil}
+
+      {"current", nil} when ids != [] ->
+        {ids, ids}
+
+      {"selected", [_ | _] = selection} ->
+        chosen = MapSet.new(selection)
+        matches = Enum.filter(ids, &MapSet.member?(chosen, &1))
+        if length(matches) != length(selection), do: Repo.rollback(:stale)
+        {ids, matches}
+
+      _ ->
+        Repo.rollback({:invalid, "Choose at least one current interruption or a valid scope."})
     end
   end
 
   def acknowledge(id, options, note, at \\ Monitoring.now(), actor \\ "Local operator") do
     with {:ok, _} <- Ecto.UUID.cast(id),
          :ok <- Monitoring.validate_acknowledgement_note(note),
-         {:ok, mode, until, revisions} <- Monitoring.acknowledgement_options(options, at) do
+         {:ok, mode, until, revisions} <-
+           Monitoring.acknowledgement_options(
+             if(is_map(options), do: Map.drop(options, ~w(scope gap_ids)), else: options),
+             at
+           ) do
       result =
         Repo.transaction(fn ->
           incident = lock_incident!(id)
@@ -629,6 +822,20 @@ defmodule Mondek.MonitoringLoss do
             do: Repo.rollback({:invalid, "Only an open incident can be acknowledged."})
 
           ended? = mode == "end"
+
+          if ended? and (Map.has_key?(options, "scope") or Map.has_key?(options, "gap_ids")),
+            do: Repo.rollback({:invalid, "End applies to the saved acknowledgement."})
+
+          scope =
+            if ended?,
+              do: incident.acknowledgement_scope,
+              else: Map.get(options, "scope", "current")
+
+          {ids, covered} =
+            if ended?,
+              do: {incident.active_gap_ids, nil},
+              else: selection!(incident, at, scope, options["gap_ids"])
+
           revision = incident.acknowledgement_revision + 1
 
           control!(
@@ -640,6 +847,8 @@ defmodule Mondek.MonitoringLoss do
             %{
               acknowledgement_mode: if(ended?, do: "ended", else: mode),
               acknowledgement_revision: revision,
+              loss_scope: scope,
+              loss_gap_ids: covered,
               until: if(ended?, do: at, else: until)
             }
           )
@@ -649,10 +858,14 @@ defmodule Mondek.MonitoringLoss do
               acknowledgement_mode: if(ended?, do: nil, else: mode),
               acknowledged_until: if(ended?, do: nil, else: until),
               acknowledgement_revision: revision,
+              acknowledgement_scope: scope,
+              active_gap_ids: ids,
+              covered_gap_ids: covered,
               acknowledgement_note: note,
               acknowledged_by: actor
             })
 
+          updated = partition_pending!(updated, at)
           wake!(id)
           Monitoring.public(updated)
         end)
@@ -697,8 +910,10 @@ defmodule Mondek.MonitoringLoss do
             {count(),
              filter(
                count(),
-               i.acknowledgement_mode == "until_incident_ends" or
-                 (i.acknowledgement_mode == "until" and i.acknowledged_until > ^at)
+               (is_nil(i.covered_gap_ids) or
+                  fragment("cardinality(?)", i.covered_gap_ids) == i.member_count) and
+                 (i.acknowledgement_mode == "until_incident_ends" or
+                    (i.acknowledgement_mode == "until" and i.acknowledged_until > ^at))
              )}
       )
 
@@ -708,7 +923,10 @@ defmodule Mondek.MonitoringLoss do
   defmacrop acknowledged(i, at) do
     quote do
       fragment(
-        "COALESCE(?='open' AND (?='until_incident_ends' OR (?='until' AND ?>?)), false)",
+        "COALESCE((? IS NULL OR cardinality(?)=?) AND ?='open' AND (?='until_incident_ends' OR (?='until' AND ?>?)), false)",
+        unquote(i).covered_gap_ids,
+        unquote(i).covered_gap_ids,
+        unquote(i).member_count,
         unquote(i).status,
         unquote(i).acknowledgement_mode,
         unquote(i).acknowledgement_mode,
@@ -836,7 +1054,11 @@ defmodule Mondek.MonitoringLoss do
           %{
             "items" =>
               Repo.all(from g in query, limit: @page_size, offset: ^((page - 1) * @page_size))
-              |> Enum.map(&member/1),
+              |> Enum.map(fn gap ->
+                covered = covered?(incident, gap.identity, at)
+
+                Map.merge(member(gap), %{"gap_id" => gap.identity, "acknowledged" => covered})
+              end),
             "total" => total,
             "page" => page,
             "page_size" => @page_size
