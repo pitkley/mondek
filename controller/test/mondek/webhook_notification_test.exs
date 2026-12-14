@@ -123,6 +123,25 @@ defmodule Mondek.WebhookNotificationTest do
     assert Repo.one!(Attempt).http_status == 204
   end
 
+  test "a repointed webhook cannot acquire a recovery for its predecessor", %{
+    directory: directory
+  } do
+    url = receiver()
+    original = configure(directory, url)
+    notice = fire()
+    assert Mondek.NotificationOwnership.current() == Mondek.NotificationOwnership.key(notice)
+    assert {:ok, {_, _}} = Mondek.NotificationWorker.begin_attempt(notice.id, at())
+    configure(directory, url <> "replacement")
+    refute Mondek.NotificationOwnership.current() == Mondek.NotificationOwnership.key(notice)
+    ingest(measurement("OK", 2))
+    recovery = Repo.get_by!(Occurrence, kind: "resolved")
+    assert Mondek.NotificationOwnership.key(recovery) == Mondek.NotificationOwnership.key(notice)
+    assert {:error, :webhook_configuration_unavailable} = NotificationDelivery.deliver(recovery)
+    Application.put_env(:mondek, :webhook, original)
+    assert {:ok, {{_, 204, _}, _, _}} = NotificationDelivery.deliver(recovery)
+    assert_receive {:received, _, _, _}
+  end
+
   test "changed URLs fail closed and retained destinations drain after active selection changes",
        %{directory: directory} do
     url = receiver()
