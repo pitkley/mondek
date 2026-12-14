@@ -163,7 +163,8 @@ defmodule Mondek.CorrelationDelivery do
         on: cr.occurrence_id == o.id,
         where:
           (o.incident_id in ^ids or o.condition_incident_id in ^groups) and o.status == "pending" and
-            o.kind != "resolved" and cr.limit - cr.spent >= 2 and is_nil(cr.handover_until),
+            o.kind not in ["resolved", "flapping_recovery"] and cr.limit - cr.spent >= 2 and
+            is_nil(cr.handover_until),
         where: fragment("NOT EXISTS (SELECT 1 FROM attempts t WHERE t.occurrence_id=?)", o.id),
         order_by: o.id,
         limit: 100
@@ -216,7 +217,7 @@ defmodule Mondek.CorrelationDelivery do
       true ->
         CaseControls.reconcile!(id, at)
 
-        if o.kind != "resolved" and CaseControls.data(id, at).active,
+        if o.kind not in ["resolved", "flapping_recovery"] and CaseControls.data(id, at).active,
           do: {:gated, ["case_acknowledgement"], CaseControls.latest(id).until},
           else: maybe_batch!(o, id, at)
     end
@@ -241,14 +242,16 @@ defmodule Mondek.CorrelationDelivery do
   defp maybe_batch!(o, id, at) do
     c = Repo.get!(CorrelationCase, id)
 
-    if c.batching_enabled and is_nil(o.payload["flapping"]) and o.kind != "resolved" and
+    if c.batching_enabled and is_nil(o.payload["flapping"]) and
+         o.kind not in ["resolved", "flapping_recovery"] and
          native_eligibility(o, at) == :eligible do
       eligible =
         rows(id)
         |> Enum.filter(fn x ->
           credit = Repo.get(CorrelationCredit, x.id)
 
-          is_nil(x.payload["flapping"]) and x.kind != "resolved" and x.status == "pending" and
+          is_nil(x.payload["flapping"]) and x.kind not in ["resolved", "flapping_recovery"] and
+            x.status == "pending" and
             not is_nil(credit) and
             credit.limit - credit.spent >= 2 and
             is_nil(credit.handover_until) and transport_key(x) == transport_key(o) and
@@ -636,9 +639,10 @@ defmodule Mondek.CorrelationDelivery do
       true ->
         a = association(o)
 
-        if a && o.kind != "resolved" && CaseControls.data(a["case_id"], at).active,
-          do: {:gated, ["case_acknowledgement"], CaseControls.latest(a["case_id"]).until},
-          else: :eligible
+        if a && o.kind not in ["resolved", "flapping_recovery"] &&
+             CaseControls.data(a["case_id"], at).active,
+           do: {:gated, ["case_acknowledgement"], CaseControls.latest(a["case_id"]).until},
+           else: :eligible
     end
   end
 

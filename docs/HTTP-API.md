@@ -6,6 +6,8 @@ Open `/api/docs` for the operation viewer or download `/api/v1/openapi.json`. Th
 
 ## Investigate monitoring
 
+For individual incidents, `notification_event=flapping_recovery` selects temporary OK transitions while the incident remains open. Its payload has `health=OK` and a null `closure_reason`. A renewed failure on the same incident is an `update`. Standalone boundaries use `flapping_started` and `flapping_ended`. A boundary carried by another event keeps that event’s kind and records the boundary in `payload.flapping.event`.
+
 Use `GET /api/v1/notifications?notification_status=suppressed` for policy decisions, newest first. In list and detail responses, a suppressed notification has `status=suppressed` and a `suppression` object with `policy=flapping`, `reason=repeat_failure|recovery` and `episode_id`. Other records return `suppression=null`. Suppression excludes work from the outstanding count and prevents retry. A direct retry returns HTTP 409 with code `suppressed` when delivery is enabled. See [notification settings](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings).
 
 ```sh

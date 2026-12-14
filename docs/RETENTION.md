@@ -75,4 +75,4 @@ The count boundary still reads up to the configured count in the index. Long pro
 
 ## Flapping
 
-An active result stream retains the last incident needed to announce stabilization while flapping or awaiting a qualified end. Normal retention resumes after stabilization or retirement. Per-stream detection retains at most 20 recent readings, 64 failure starts, 64 timeline segments and 20 boundary events. Suppressed notifications follow terminal incident history retention.
+An active result stream retains the last incident needed to announce stabilization while flapping or awaiting a qualified end. Normal retention resumes after stabilization or retirement. Per-stream detection retains at most 20 recent readings, 64 failure starts, 64 timeline segments and 20 boundary events. Suppressed notifications follow terminal incident history retention. A continuously flapping incident can remain open indefinitely. Its suppressed notifications and referenced measurements can therefore grow beyond the detector’s bounded history. Account for these protected rows when sizing storage.

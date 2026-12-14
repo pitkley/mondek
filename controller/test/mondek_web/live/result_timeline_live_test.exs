@@ -133,7 +133,8 @@ defmodule MondekWeb.ResultTimelineLiveTest do
     history = ResultTimeline.load(s.id, DateTime.add(at(), 101))
     assert history.bounded
     assert Enum.count(history.events, &(&1.type == :measurement)) == 100
-    assert Enum.count(history.events, &(&1.type == :opened)) == 51
+    assert Enum.count(history.events, &(&1.type == :opened)) == 3
+    assert Enum.count(history.events, &(&1.type == :closed)) == 2
     refute Enum.any?(history.events, &(&1.type == :queued))
   end
 

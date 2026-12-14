@@ -22,7 +22,7 @@ defmodule Mondek.FlapDeliveryTest do
     :ok
   end
 
-  defp sample(health, second) do
+  defp sample(health, second, impacts \\ []) do
     now = DateTime.add(at(), second, :second)
     time = Monitoring.iso(now)
 
@@ -30,6 +30,7 @@ defmodule Mondek.FlapDeliveryTest do
       measurement(health, second + 1, %{"evaluated_at" => time, "started_at" => time})
       |> put_in(["results", Access.at(0), "source_at"], time)
 
+    r = if impacts == [], do: r, else: put_in(r, ["results", Access.at(0), "impacts"], impacts)
     assert disposition(ingest(r, now)) == "current"
     Repo.one(from o in Occurrence, where: o.inserted_at == ^now and not is_nil(o.incident_id))
   end
@@ -67,7 +68,8 @@ defmodule Mondek.FlapDeliveryTest do
     assert %{"kind" => "update", "health" => "CRIT"} = deliver(sample("CRIT", 7))
     suppressed(sample("OK", 8))
     suppressed(sample("CRIT", 9))
-    assert Repo.aggregate(Incident, :count) == 5
+    assert Repo.aggregate(Incident, :count) == 3
+    assert Repo.get_by!(Incident, status: "open").id == start.incident_id
     assert is_nil(sample("CRIT", 3700))
     for t <- 3701..3708, do: assert(is_nil(sample("CRIT", t)))
 
@@ -80,7 +82,7 @@ defmodule Mondek.FlapDeliveryTest do
     assert %{"kind" => "resolved"} = deliver(sample("OK", 3710))
   end
 
-  test "stable healthy notification belongs to the last closed incident" do
+  test "stable healthy notification closes the retained incident" do
     deliver(start_flapping())
     suppressed(sample("OK", 5))
     assert is_nil(sample("OK", 3700))
@@ -132,7 +134,7 @@ defmodule Mondek.FlapDeliveryTest do
     assert sample("OK", future + 1).kind == "flapping_ended"
   end
 
-  test "a start follows a new incident when the entire cycle precedes dispatch" do
+  test "a start follows a new revision when the entire cycle precedes dispatch" do
     first = start_flapping()
     recovery = sample("OK", 5)
     next = sample("CRIT", 6)
@@ -151,6 +153,33 @@ defmodule Mondek.FlapDeliveryTest do
 
     assert %{"flapping" => %{"event" => "ended", "health" => "WARN"}} =
              deliver(sample("WARN", 3701))
+  end
+
+  test "observe does not repeat an accepted escalation from a later revision" do
+    deliver(start_flapping())
+    suppressed(sample("OK", 5))
+    suppressed(sample("WARN", 6))
+    assert :ok = FlappingPolicy.save("observe", 0)
+
+    assert %{"kind" => "update", "health" => "CRIT", "stream_id" => stream_id} =
+             deliver(sample("CRIT", 7))
+
+    refute sample("CRIT", 3700)
+    refute sample("CRIT", 3701)
+    assert Repo.get!(ResultStream, stream_id).flapping["active"] == false
+  end
+
+  test "a healthy start alone cannot authorize recovery of a held failure" do
+    start = start_flapping()
+    assert %{"kind" => "flapping_started", "health" => "OK"} = deliver(sample("OK", 5))
+    assert :ok = FlappingPolicy.save("observe", 0)
+    acknowledge(start.incident_id, 5)
+    held = sample("WARN", 6)
+    assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(held.id, DateTime.add(at(), 6))
+    refute sample("OK", 7)
+    refute sample("OK", 3700)
+    refute sample("OK", 3701)
+    assert Repo.get!(Incident, start.incident_id).status == "closed"
   end
 
   test "suppression explanation and history match in panel and page" do
@@ -206,6 +235,14 @@ defmodule Mondek.FlapDeliveryTest do
       get(build_conn(), "/api/v1/notifications?notification_status=suppressed")
       |> json_response(200)
 
+    only_recovery =
+      get(
+        build_conn(),
+        "/api/v1/notifications?notification_status=suppressed&notification_event=flapping_recovery"
+      )
+      |> json_response(200)
+
+    assert Enum.map(only_recovery["data"]["occurrences"], & &1["id"]) == [recovery.id]
     assert filtered["data"]["notification_page"]["total"] == 2
     assert filtered["data"]["notification_backlog"]["total"] == 0
     assert Enum.map(filtered["data"]["occurrences"], & &1["id"]) == [repeat.id, recovery.id]
@@ -252,11 +289,208 @@ defmodule Mondek.FlapDeliveryTest do
     assert :ok = FlappingPolicy.save("notify", 0)
     deliver(start_flapping())
 
-    assert %{"kind" => "resolved", "flapping" => %{"suppressed" => false}} =
+    assert %{"kind" => "flapping_recovery", "flapping" => %{"suppressed" => false}} =
              deliver(sample("OK", 5))
 
     assert :ok = FlappingPolicy.save("observe", 1)
     refute deliver(sample("WARN", 6))["flapping"]
     refute deliver(sample("OK", 7))["flapping"]
+  end
+
+  defp acknowledge(id, second \\ 4) do
+    incident = Repo.get!(Incident, id)
+
+    assert {:ok, _} =
+             reviewed_acknowledgement_fixture(
+               id,
+               %{
+                 "mode" => "until_incident_ends",
+                 "revision" => incident.acknowledgement_revision,
+                 "attention_revision" => incident.attention_revision
+               },
+               "Investigating recurring failures",
+               DateTime.add(at(), second)
+             )
+  end
+
+  test "brief recoveries preserve acknowledgement, evidence and overview counts until stable" do
+    start = start_flapping()
+    deliver(start)
+    id = start.incident_id
+    acknowledge(id)
+
+    for {h, t} <- Enum.with_index(~w(OK WARN OK WARN OK), 5) do
+      o = sample(h, t)
+      suppressed(o)
+      assert o.incident_id == id
+      assert o.payload["health"] == h
+      row = Repo.get_by!(Incident, status: "open")
+      assert row.id == id
+      assert row.acknowledgement_revision == 1
+      assert is_nil(row.closing_observation_id)
+      assert row.latest_observation_id == o.payload["observation_id"]
+      assert Repo.get!(ResultStream, row.stream_id).current["health"] == h
+      now = DateTime.add(at(), t)
+      pages = Mondek.Inspection.overview_incident_pages(%{}, now)
+      assert pages["unacknowledged"].total == 0
+      assert [{"health", %{"id" => ^id}}] = pages["acknowledged"].items
+      assert Mondek.Inspection.navigation_counts(now)["unacknowledged_incident_count"] == 0
+    end
+
+    for t <- 3700..3708, do: refute(sample("OK", t))
+    assert Repo.get!(Incident, id).status == "open"
+    final = sample("OK", 3709)
+    assert final.incident_id == id
+    assert Repo.get!(Incident, id).closing_observation_id == final.payload["observation_id"]
+    assert Repo.get!(Incident, id).acknowledgement_mode == nil
+    assert %{"flapping" => %{"event" => "ended"}} = deliver(final)
+    refute sample("OK", 3710)
+    fresh = sample("WARN", 3711)
+    refute fresh.incident_id == id
+    assert Repo.get!(Incident, fresh.incident_id).acknowledgement_mode == nil
+  end
+
+  test "an OK that first crosses the rapid threshold preserves the open incident" do
+    for {h, t} <- Enum.with_index(~w(OK WARN WARN CRIT WARN WARN WARN WARN WARN)) do
+      if o = sample(h, t), do: deliver(o)
+    end
+
+    i = Repo.one!(Incident)
+    acknowledge(i.id, 8)
+    boundary = sample("OK", 9)
+    assert boundary.payload["flapping"]["event"] == "started"
+    assert boundary.payload["health"] == "OK"
+    assert Repo.reload!(i).acknowledgement_mode == "until_incident_ends"
+    assert Repo.reload!(i).latest_failure_observation_id == i.latest_failure_observation_id
+    assert Repo.reload!(i).status == "open"
+  end
+
+  test "escalation and new impacts after temporary OK still end the reviewed acknowledgement" do
+    start = start_flapping()
+    deliver(start)
+    id = start.incident_id
+    acknowledge(id)
+    suppressed(sample("OK", 5))
+    crit = sample("CRIT", 6)
+    assert crit.incident_id == id
+    assert Repo.get!(Incident, id).acknowledgement_mode == nil
+    deliver(crit)
+    acknowledge(id)
+    suppressed(sample("OK", 7))
+    impact = sample("CRIT", 8, [%{"key" => "writes", "label" => "Writes blocked"}])
+    assert impact.incident_id == id
+    assert Repo.get!(Incident, id).acknowledgement_mode == nil
+    assert deliver(impact)["health"] == "CRIT"
+  end
+
+  test "a late start receipt cannot clear a newer pending start on the same incident" do
+    old = start_flapping()
+    sample("OK", 5)
+    next = sample("WARN", 6)
+    Mondek.FlapDelivery.accepted!(old)
+
+    assert Repo.get_by!(ResultStream, result_key: "capacity").flap_delivery["pending_revision"] ==
+             next.attention_revision
+
+    deliver(next)
+    refute Repo.get_by!(ResultStream, result_key: "capacity").flap_delivery["pending_start"]
+  end
+
+  test "observe delivers a recovery still pending when stability returns" do
+    :ok = FlappingPolicy.save("observe", 0)
+    deliver(start_flapping())
+    temporary = sample("OK", 5)
+    refute sample("OK", 3700)
+    final = sample("OK", 3701)
+    assert Repo.reload!(temporary).status == "superseded"
+    assert deliver(final)["kind"] == "resolved"
+  end
+
+  test "observe does not duplicate a delivered temporary recovery at stability" do
+    :ok = FlappingPolicy.save("observe", 0)
+    deliver(start_flapping())
+    assert deliver(sample("OK", 5))["kind"] == "flapping_recovery"
+    refute sample("OK", 3700)
+    refute sample("OK", 3701)
+    refute Repo.get_by(Incident, status: "open")
+  end
+
+  test "healthy periods keep timed and removable controls on the original incident" do
+    start = start_flapping()
+    deliver(start)
+    id = start.incident_id
+
+    assert {:ok, _} =
+             reviewed_acknowledgement_fixture(id, 10, "Investigating", DateTime.add(at(), 4))
+
+    suppressed(sample("OK", 5))
+    assert Monitoring.acknowledgement_active?(Repo.get!(Incident, id), DateTime.add(at(), 13))
+    refute Monitoring.acknowledgement_active?(Repo.get!(Incident, id), DateTime.add(at(), 14))
+
+    assert {:ok, _} =
+             reviewed_acknowledgement_fixture(id, 60, "Investigating", DateTime.add(at(), 15))
+
+    assert {:ok, _} = reviewed_acknowledgement_fixture(id, 0, "Done", DateTime.add(at(), 16))
+    assert sample("WARN", 17).incident_id == id
+    assert Repo.get!(Incident, id).acknowledgement_mode == nil
+  end
+
+  test "remaining unhealthy at stability keeps the same acknowledgement and gates delivery" do
+    start = start_flapping()
+    deliver(start)
+    acknowledge(start.incident_id)
+    suppressed(sample("OK", 5))
+    suppressed(sample("WARN", 6))
+    refute sample("WARN", 3700)
+    final = sample("WARN", 3701)
+    assert final.incident_id == start.incident_id
+    assert final.payload["flapping"]["event"] == "ended"
+
+    assert {:ok, {:gated, 86_400}} =
+             NotificationWorker.begin_attempt(final.id, DateTime.add(at(), 3701))
+
+    assert {:ok, _} =
+             reviewed_acknowledgement_fixture(
+               start.incident_id,
+               0,
+               "Done",
+               DateTime.add(at(), 3701)
+             )
+
+    deliver(final)
+  end
+
+  test "a gated stability notice leaves the original failure owed a recovery" do
+    start = start_flapping()
+    deliver(start)
+    acknowledge(start.incident_id)
+    suppressed(sample("OK", 5))
+    suppressed(sample("WARN", 6))
+    refute sample("WARN", 3700)
+    final = sample("WARN", 3701)
+
+    assert {:ok, {:gated, _}} =
+             NotificationWorker.begin_attempt(final.id, DateTime.add(at(), 3701))
+
+    assert deliver(sample("OK", 3702))["kind"] == "resolved"
+    assert Repo.get!(Occurrence, final.id).status == "superseded"
+  end
+
+  test "temporary recovery and acknowledgement agree in both incident views" do
+    start = start_flapping()
+    deliver(start)
+    acknowledge(start.incident_id)
+    suppressed(sample("OK", 5))
+
+    for suffix <- ["", "/full"] do
+      {:ok, view, _} = live(build_conn(), "/incidents/health/#{start.incident_id}#{suffix}")
+      assert has_element?(view, ".preview-caption", "Severity reflects the last failure")
+
+      assert has_element?(
+               view,
+               ".preview-acknowledged-section",
+               "Investigating recurring failures"
+             )
+    end
   end
 end

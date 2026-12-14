@@ -184,7 +184,7 @@ defmodule MondekWeb.NotificationsLiveTest do
       for suffix <- ["", "/full"] do
         {:ok, view, _} = live(build_conn(), "/notifications/#{item.id}#{suffix}")
         assert has_element?(view, "[data-notification-body] td", label)
-        assert has_element?(view, "[data-notification-body]", "Severity change")
+        assert has_element?(view, "[data-notification-body]", "Failure update")
         assert has_element?(view, "[data-notification-body]", "Volume #{n}")
         assert has_element?(view, "[data-notification-body]", "result-#{n}")
 

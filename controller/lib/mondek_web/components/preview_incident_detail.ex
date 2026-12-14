@@ -66,6 +66,10 @@ defmodule MondekWeb.PreviewIncidentDetail do
           acknowledged={Monitoring.acknowledgement_active?(@incident, @now)}
         />
       </div>
+      <p :if={Mondek.Incident.provisional_recovery?(@incident)} class="preview-caption">
+        The last qualified measurement was healthy. After flapping, this incident stays open until stability is confirmed.
+        Severity reflects the last failure.
+      </p>
       <aside
         :if={@incident && Monitoring.acknowledgement_active?(@incident, @now)}
         class="preview-acknowledged-section"

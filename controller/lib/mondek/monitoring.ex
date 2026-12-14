@@ -1054,6 +1054,8 @@ defmodule Mondek.Monitoring do
           lock: "FOR UPDATE"
       )
 
+    recovering? = Incident.provisional_recovery?(incident)
+
     cond do
       health in ["WARN", "CRIT"] and is_nil(incident) ->
         incident =
@@ -1068,6 +1070,7 @@ defmodule Mondek.Monitoring do
             opened_at: at,
             opening_generation: o.generation,
             opening_observation_id: o.id,
+            latest_observation_id: o.id,
             latest_failure_observation_id: o.id
           })
 
@@ -1075,7 +1078,7 @@ defmodule Mondek.Monitoring do
         {incident, "firing"}
 
       health in ["WARN", "CRIT"] and
-          (incident.health != health or
+          (recovering? or incident.health != health or
              Enum.sort(Enum.map(incident.impacts, & &1["key"])) != impact_keys) ->
         invalid_ack? =
           not is_nil(incident.acknowledgement_mode) and
@@ -1086,6 +1089,7 @@ defmodule Mondek.Monitoring do
         attrs = %{
           health: health,
           impacts: impacts,
+          latest_observation_id: o.id,
           latest_failure_observation_id: o.id,
           attention_revision: incident.attention_revision + 1
         }
@@ -1112,6 +1116,25 @@ defmodule Mondek.Monitoring do
         supersede_firing(incident)
         {incident, "update"}
 
+      health == "OK" and not is_nil(incident) and stream.flapping["active"] == true and
+          same_recovery_contract?(a.id, incident.opening_generation, o.generation) ->
+        if recovering? do
+          {change(incident, %{latest_observation_id: o.id}), nil}
+        else
+          # Invalidate held failure work and stale operator reviews once per
+          # transition, without clearing the acknowledgement or its scope.
+          incident =
+            change(incident, %{
+              latest_observation_id: o.id,
+              attention_revision: incident.attention_revision + 1
+            })
+
+          supersede_firing(incident)
+
+          {incident,
+           if(failure_attempted?(incident), do: "flapping_recovery", else: :unattempted)}
+        end
+
       health == "OK" and not is_nil(incident) ->
         reason =
           if same_recovery_contract?(a.id, incident.opening_generation, o.generation),
@@ -1132,32 +1155,63 @@ defmodule Mondek.Monitoring do
                 closed_at: at,
                 closure_reason: reason,
                 closing_observation_id: o.id,
+                latest_observation_id: o.id,
                 attention_revision: incident.attention_revision + 1,
                 acknowledged_until: nil
               }
             )
           )
 
+        # A suppressed recovery does not settle a previously attempted failure.
+        # At stable OK the episode planner owns the boundary outside Observe.
         attempted? =
-          Repo.exists?(
-            from t in Attempt,
-              join: n in Occurrence,
-              on: t.occurrence_id == n.id,
-              where:
-                n.incident_id == ^incident.id and
-                  n.kind in ["firing", "update", "flapping_started", "flapping_ended"]
-          )
+          (not recovering? or Mondek.FlappingPolicy.mode() == "observe") and
+            failure_attempted?(incident, :unresolved)
 
         supersede_firing(incident)
 
         {incident, if(attempted?, do: "resolved", else: :unattempted)}
 
       health in ["WARN", "CRIT"] ->
-        {change(incident, %{impacts: impacts, latest_failure_observation_id: o.id}), nil}
+        {change(incident, %{
+           impacts: impacts,
+           latest_observation_id: o.id,
+           latest_failure_observation_id: o.id
+         }), nil}
 
       true ->
         {incident, nil}
     end
+  end
+
+  defp failure_attempted?(incident, scope \\ :current_cycle) do
+    # A previous cycle's attempt cannot authorize a recovery for a later
+    # failure held throughout. When stabilizing in Observe mode, replace a
+    # still-owed recovery if its temporary notice never reached the receiver.
+    recoveries =
+      from n in Occurrence,
+        where:
+          n.incident_id == ^incident.id and
+            (n.kind == "flapping_recovery" or
+               fragment("?->'flapping'->>'health' = 'OK'", n.payload))
+
+    recoveries =
+      if scope == :unresolved,
+        do: from(n in recoveries, where: n.status == "delivered"),
+        else: recoveries
+
+    last_recovery = from n in recoveries, select: coalesce(max(n.attention_revision), 0)
+
+    Repo.exists?(
+      from t in Attempt,
+        join: n in Occurrence,
+        on: t.occurrence_id == n.id,
+        where:
+          n.incident_id == ^incident.id and
+            n.kind in ["firing", "update", "flapping_started", "flapping_ended"] and
+            fragment("?->'flapping'->>'health' IS DISTINCT FROM 'OK'", n.payload) and
+            n.attention_revision > subquery(last_recovery)
+    )
   end
 
   @doc false
@@ -1208,7 +1262,7 @@ defmodule Mondek.Monitoring do
       "incident_id" => incident.id,
       "assignment_id" => incident.assignment_id,
       "kind" => kind,
-      "health" => incident.health,
+      "health" => if(Incident.provisional_recovery?(incident), do: "OK", else: incident.health),
       "attention_revision" => incident.attention_revision,
       "observation_id" => observation.id,
       "generation" => observation.generation,
@@ -1226,7 +1280,9 @@ defmodule Mondek.Monitoring do
     }
 
     payload =
-      if incident.impacts == [], do: payload, else: Map.put(payload, "impacts", incident.impacts)
+      if incident.impacts == [] or Incident.provisional_recovery?(incident),
+        do: payload,
+        else: Map.put(payload, "impacts", incident.impacts)
 
     result = Enum.find(observation.payload["results"], &(&1["key"] == incident.result_key)) || %{}
     assignment = Repo.get!(Assignment, incident.assignment_id)

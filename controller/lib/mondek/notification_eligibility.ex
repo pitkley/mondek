@@ -16,7 +16,7 @@ defmodule Mondek.NotificationEligibility do
       assignment.retired_at || obsolete?(occurrence, incident) ->
         :superseded
 
-      occurrence.kind == "resolved" ->
+      occurrence.kind in ["resolved", "flapping_recovery"] ->
         :eligible
 
       true ->

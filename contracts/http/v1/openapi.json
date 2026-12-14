@@ -9042,6 +9042,9 @@
               "enum": [
                 "firing",
                 "update",
+                "flapping_recovery",
+                "flapping_started",
+                "flapping_ended",
                 "resolved"
               ],
               "type": "string"

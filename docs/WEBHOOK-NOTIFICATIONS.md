@@ -84,6 +84,8 @@ Events are `problem`, `updated`, `recovered`, `closed`, `flapping_detected`, `fl
 
 Opt-in correlation batch documents also include `batch.scope`, `batch.members` and `batch.failure_batch_id`. The members identify the exact episodes covered by that immutable batch. Terminal documents describe those episodes ending, not recovery of the whole case. Existing native notifications retain their frozen documents. Before enabling batching, update custom webhook receivers and templates to handle correlation documents and their aggregate scope; see [exact batch delivery](EXACT-BATCH-DELIVERY.md).
 
+During flapping, a `recovered` event with a null `incident.closure_reason` reports a temporary OK reading. Keep the incident ID available for subsequent `updated` events. A final measured closure has reason `measured_recovery` when included in the notification. A temporary recovery already delivered in Observe mode may be the last message. Query the incident for its current status.
+
 For [flapping](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings) boundaries, use `display_health` for current qualified health. A check can stabilize at Critical. The summary includes the suppression count and the start time. A boundary and a coincident incident transition share one notification.
 
 The title is bounded to a 240-character label plus its event heading, summary to 4000 characters and target label to 512 characters. The document intentionally exposes a stable notification view rather than internal reducer payloads. Fields may be added compatibly to v1; incompatible meaning or shape changes require a new version. Receivers should ignore additional fields. Group details and full monitoring scope remain available through the incident link.

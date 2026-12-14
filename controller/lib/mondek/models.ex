@@ -254,6 +254,21 @@ defmodule Mondek.Incident do
     field :acknowledged_by, :string
     field :acknowledgement_ceiling, :string
   end
+
+  # Individual incidents keep the last failure for severity, impact and
+  # acknowledgement scope. A later qualified OK is provisional until stable.
+  # Older individual rows have no latest_observation_id.
+  def provisional_recovery?(
+        %__MODULE__{status: "open", condition_incident_id: nil, latest_observation_id: id} = i
+      )
+      when not is_nil(id), do: id != i.latest_failure_observation_id
+
+  def provisional_recovery?(
+        %{"status" => "open", "condition_incident_id" => nil, "latest_observation_id" => id} = i
+      )
+      when not is_nil(id), do: id != i["latest_failure_observation_id"]
+
+  def provisional_recovery?(_), do: false
 end
 
 defmodule Mondek.SourceInventory do
