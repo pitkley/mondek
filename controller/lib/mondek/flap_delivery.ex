@@ -6,7 +6,7 @@ defmodule Mondek.FlapDelivery do
   a previously closed incident. Only receiver acceptance advances its severity ceiling.
   """
   import Ecto.Query
-  alias Mondek.{Incident, Monitoring, Occurrence, Repo, ResultStream}
+  alias Mondek.{Incident, Monitoring, NotificationOwnership, Occurrence, Repo, ResultStream}
 
   def suppression(%{"suppressed" => true, "episode_id" => id}, kind) do
     %{
@@ -94,7 +94,8 @@ defmodule Mondek.FlapDelivery do
 
     suppress =
       mode == "suppress_repeats" and is_nil(event) and
-        (healthy or Mondek.NotificationEligibility.repeat?(state, owner.health, owner.impacts))
+        (healthy or
+           Mondek.NotificationEligibility.repeat?(coverage(state), owner.health, owner.impacts))
 
     # A suppressed firing had no attempt. Record its matching suppression too,
     # but never invent a normal recovery for an unattempted alert.
@@ -147,7 +148,7 @@ defmodule Mondek.FlapDelivery do
 
     payload =
       Repo.one(
-        from o in Occurrence,
+        from o in NotificationOwnership.for_recipient(Occurrence, NotificationOwnership.current()),
           where:
             o.incident_id == ^owner.id and o.inserted_at >= ^since and
               o.kind in ["firing", "update", "flapping_ended"] and
@@ -161,25 +162,35 @@ defmodule Mondek.FlapDelivery do
           select: o.payload
       )
 
-    if payload, do: cover(state, payload), else: state
+    if payload, do: cover(state, payload, NotificationOwnership.current()), else: state
   end
 
-  defp cover(state, payload) do
-    highest = Enum.max_by([state["highest"], payload["health"]], &Monitoring.severity/1)
+  def coverage(state) do
+    Map.get(state["recipients"] || %{}, NotificationOwnership.current(), %{})
+  end
 
-    Map.merge(state, %{
+  defp cover(state, payload, key) do
+    recipients = state["recipients"] || %{}
+    previous = Map.get(recipients, key, %{})
+    highest = Enum.max_by([previous["highest"], payload["health"]], &Monitoring.severity/1)
+
+    receipt = %{
       "highest" => highest,
       "impacts" => Enum.map(payload["impacts"] || [], & &1["key"])
-    })
+    }
+
+    Map.put(state, "recipients", Map.put(recipients, key, receipt))
   end
 
-  def accepted!(%{payload: %{"flapping" => %{"health" => health} = flap} = payload})
+  def accepted!(%{payload: %{"flapping" => %{"health" => health} = flap} = payload} = occurrence)
       when health in ["OK", "WARN", "CRIT"] do
     stream = Repo.get!(ResultStream, payload["stream_id"])
 
     if stream.flap_delivery["episode_id"] == flap["episode_id"] do
       state =
-        if health == "OK", do: stream.flap_delivery, else: cover(stream.flap_delivery, payload)
+        if health == "OK",
+          do: stream.flap_delivery,
+          else: cover(stream.flap_delivery, payload, NotificationOwnership.key(occurrence))
 
       state =
         if state["pending_start"] == payload["incident_id"] and

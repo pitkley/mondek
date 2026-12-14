@@ -129,3 +129,7 @@ A subsequent startup migration adds the `suppression` decision to notification h
 The scoped [monitoring-loss acknowledgement](MONITORING-LOSS.md#acknowledgement-and-maintenance) migration runs at controller startup. Existing acknowledgements keep their original whole-incident scope. New acknowledgements default to current interruptions. Existing notifications retain their payloads and retry budgets. Before rolling back to a controller that assumes whole-incident coverage, restore a matching backup so partial acknowledgements cannot silently expand.
 
 An individual incident can now span several temporary recoveries while flapping. Clients should handle `flapping_recovery` on an open incident and subsequent failure updates with the same incident ID. [Webhook event semantics](WEBHOOK-NOTIFICATIONS.md) explain how to distinguish a temporary OK from a final recovery.
+
+## Notification ownership after 0.0.16
+
+Stop older controllers and back up PostgreSQL before upgrading. Startup rebuilds the occurrence uniqueness indexes using each frozen destination. Allow time and disk space for index creation. Existing IDs, jobs, budgets, attempts, batch reservations and payloads stay in place. The migration carries forward flapping coverage when accepted evidence identifies one recipient. Ambiguous history can produce a fresh alert instead of muting the wrong destination. Keep the original webhook ID and URL or SMTP transport available for outstanding notices. Restore the backup to downgrade once multiple recipients have records for the same event.

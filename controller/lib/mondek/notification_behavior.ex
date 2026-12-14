@@ -160,8 +160,15 @@ defmodule Mondek.NotificationBehavior do
             )
           )
 
+    recipient = Mondek.NotificationOwnership.current()
+
+    query =
+      if recipient,
+        do: Mondek.NotificationOwnership.for_recipient(Occurrence, recipient),
+        else: Occurrence
+
     Repo.one(
-      from o in Occurrence,
+      from o in query,
         join: t in Attempt,
         on: t.occurrence_id == o.id,
         where: ^scope,
@@ -198,11 +205,12 @@ defmodule Mondek.NotificationBehavior do
   defp flapping(stream, notices, enabled, controls) do
     episode = stream.flapping["episode_id"]
     state = if stream.flap_delivery["episode_id"] == episode, do: stream.flap_delivery, else: %{}
+    coverage = Mondek.FlapDelivery.coverage(state)
     mode = FlappingPolicy.mode()
 
     covered =
       mode == "suppress_repeats" and is_nil(state["pending_start"]) and
-        NotificationEligibility.repeat?(state, "CRIT", [])
+        NotificationEligibility.repeat?(coverage, "CRIT", [])
 
     critical =
       cond do
@@ -229,7 +237,7 @@ defmodule Mondek.NotificationBehavior do
     %{
       mode: mode,
       since: stream.flapping["since"],
-      highest: if(!state["pending_start"], do: state["highest"]),
+      highest: if(!state["pending_start"], do: coverage["highest"]),
       suppressed: state["suppressed"] || 0,
       critical: critical,
       suppressed_id: suppressed && suppressed["id"]

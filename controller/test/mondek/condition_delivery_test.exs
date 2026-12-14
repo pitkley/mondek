@@ -292,6 +292,22 @@ defmodule Mondek.ConditionDeliveryTest do
            ) == MapSet.new([critical.id, warning.id])
   end
 
+  test "accepted critical cannot cover another recipient's warning or redirect closure" do
+    receiver(204)
+    {[warning, critical], group} = fire_pair()
+    first = occurrence("CRIT")
+    assert :ok = NotificationWorker.perform(job(first))
+    second = first.destination <> "/other"
+    Application.put_env(:mondek, :webhook_url, second)
+    send_sample(critical, "OK", 2, DateTime.add(at(), 1))
+    next = Repo.get_by!(Occurrence, condition_incident_id: group.id, destination: second)
+    assert next.payload["requested_fact"]["key"] == "WARN"
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(next.id, DateTime.add(at(), 1))
+    send_sample(warning, "OK", 2, DateTime.add(at(), 2))
+    terminals = Repo.all(from o in Occurrence, where: o.kind == "resolved", select: o.destination)
+    assert Enum.sort(terminals) == Enum.sort([first.destination, second])
+  end
+
   test "late accepted critical receipt covers only its original warning lifetime" do
     receiver(204, true)
     {checks, old_group} = fire_pair()

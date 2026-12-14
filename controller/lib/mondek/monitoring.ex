@@ -1035,9 +1035,15 @@ defmodule Mondek.Monitoring do
     {incident, kind} = reduce_incident(a, health, o, at, stream, definition)
 
     if Mondek.NotificationDelivery.enabled?() do
+      {kind, originals} = recovery_targets(incident, kind)
+
       case Mondek.FlapDelivery.plan(stream, incident, kind, event) do
-        nil -> :ok
-        {owner, kind, flap} -> occurrence(owner, kind, o, at, flap)
+        nil ->
+          :ok
+
+        {owner, notice, flap} ->
+          targets = if originals == [] or (flap && flap["suppressed"]), do: [nil], else: originals
+          for original <- targets, do: occurrence(owner, notice, o, at, flap, original)
       end
     end
   end
@@ -1131,8 +1137,7 @@ defmodule Mondek.Monitoring do
 
           supersede_firing(incident)
 
-          {incident,
-           if(failure_attempted?(incident), do: "flapping_recovery", else: :unattempted)}
+          {incident, :temporary_recovery}
         end
 
       health == "OK" and not is_nil(incident) ->
@@ -1164,13 +1169,8 @@ defmodule Mondek.Monitoring do
 
         # A suppressed recovery does not settle a previously attempted failure.
         # At stable OK the episode planner owns the boundary outside Observe.
-        attempted? =
-          (not recovering? or Mondek.FlappingPolicy.mode() == "observe") and
-            failure_attempted?(incident, :unresolved)
-
         supersede_firing(incident)
-
-        {incident, if(attempted?, do: "resolved", else: :unattempted)}
+        {incident, {:closure, recovering?}}
 
       health in ["WARN", "CRIT"] ->
         {change(incident, %{
@@ -1184,35 +1184,18 @@ defmodule Mondek.Monitoring do
     end
   end
 
-  defp failure_attempted?(incident, scope \\ :current_cycle) do
-    # A previous cycle's attempt cannot authorize a recovery for a later
-    # failure held throughout. When stabilizing in Observe mode, replace a
-    # still-owed recovery if its temporary notice never reached the receiver.
-    recoveries =
-      from n in Occurrence,
-        where:
-          n.incident_id == ^incident.id and
-            (n.kind == "flapping_recovery" or
-               fragment("?->'flapping'->>'health' = 'OK'", n.payload))
-
-    recoveries =
-      if scope == :unresolved,
-        do: from(n in recoveries, where: n.status == "delivered"),
-        else: recoveries
-
-    last_recovery = from n in recoveries, select: coalesce(max(n.attention_revision), 0)
-
-    Repo.exists?(
-      from t in Attempt,
-        join: n in Occurrence,
-        on: t.occurrence_id == n.id,
-        where:
-          n.incident_id == ^incident.id and
-            n.kind in ["firing", "update", "flapping_started", "flapping_ended"] and
-            fragment("?->'flapping'->>'health' IS DISTINCT FROM 'OK'", n.payload) and
-            n.attention_revision > subquery(last_recovery)
-    )
+  defp recovery_targets(incident, :temporary_recovery) do
+    targets = Mondek.NotificationOwnership.recoveries(incident.id, :current_cycle)
+    {if(targets == [], do: :unattempted, else: "flapping_recovery"), targets}
   end
+
+  defp recovery_targets(incident, {:closure, recovering?}) do
+    targets = Mondek.NotificationOwnership.recoveries(incident.id, :unresolved)
+    resolved = targets != [] and (not recovering? or Mondek.FlappingPolicy.mode() == "observe")
+    {if(resolved, do: "resolved", else: :unattempted), targets}
+  end
+
+  defp recovery_targets(_, kind), do: {kind, []}
 
   @doc false
   def same_recovery_contract?(_assignment_id, generation, generation), do: true
@@ -1253,7 +1236,7 @@ defmodule Mondek.Monitoring do
     )
   end
 
-  defp occurrence(incident, kind, observation, at, flap) do
+  defp occurrence(incident, kind, observation, at, flap, original) do
     id = Ecto.UUID.generate()
 
     payload = %{
@@ -1294,7 +1277,8 @@ defmodule Mondek.Monitoring do
         payload,
         assignment.label,
         result["summary"],
-        result["health"]
+        result["health"],
+        original
       )
 
     o =

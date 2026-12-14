@@ -12,7 +12,6 @@ defmodule Mondek.Conditions do
     Incident,
     Observation,
     Occurrence,
-    Attempt,
     Control,
     ConditionIncident,
     ConditionFact,
@@ -356,16 +355,11 @@ defmodule Mondek.Conditions do
     )
     |> Enum.each(&end_fact!(&1, "condition_ended", at))
 
-    attempted? =
-      Repo.exists?(
-        from t in Attempt,
-          join: o in Occurrence,
-          on: o.id == t.occurrence_id,
-          where: o.condition_incident_id == ^group.id and o.kind != "resolved"
-      )
-
-    if attempted? and Mondek.NotificationDelivery.enabled?(),
-      do: create_occurrence!(group, nil, closing_member, nil, at)
+    if Mondek.NotificationDelivery.enabled?() do
+      for original <- Mondek.NotificationOwnership.attempted(:condition_incident_id, group.id) do
+        create_occurrence!(group, nil, closing_member, nil, at, original)
+      end
+    end
 
     request_gate_wake!(group.id)
     group
@@ -406,14 +400,13 @@ defmodule Mondek.Conditions do
   end
 
   defp request_facts!(group, members, facts, at) do
+    recipient = Mondek.NotificationOwnership.current()
     warn = Enum.find(facts, &(&1.kind == "severity" and &1.key == "WARN"))
 
     requested =
       Repo.all(
-        from o in Occurrence,
-          join: f in ConditionFact,
-          on: f.id == o.condition_fact_id,
-          where: f.condition_incident_id == ^group.id and is_nil(f.ended_at),
+        from o in Mondek.NotificationOwnership.for_recipient(Occurrence, recipient),
+          where: o.condition_incident_id == ^group.id and not is_nil(o.condition_fact_id),
           select: o.condition_fact_id
       )
       |> MapSet.new()
@@ -425,7 +418,7 @@ defmodule Mondek.Conditions do
           do: Enum.find(members, &(&1.health == "WARN")),
           else: Enum.find(members, &supports?(&1, fact.kind, fact.key))
 
-      if member && is_nil(fact.covered_by_occurrence_id) && not MapSet.member?(requested, fact.id) do
+      if member && not MapSet.member?(requested, fact.id) && !covered?(fact, recipient) do
         covers = if fact.kind == "severity" and fact.key == "CRIT", do: warn.id, else: nil
         create_occurrence!(group, fact, member, covers, at)
       end
@@ -455,7 +448,7 @@ defmodule Mondek.Conditions do
     )
   end
 
-  defp create_occurrence!(group, fact, member, covers, at) do
+  defp create_occurrence!(group, fact, member, covers, at, original \\ nil) do
     id = Ecto.UUID.generate()
     observation_id = if fact, do: member.latest_observation_id, else: group.closing_observation_id
     observation = if observation_id, do: Repo.get!(Observation, observation_id)
@@ -494,7 +487,8 @@ defmodule Mondek.Conditions do
         payload,
         group.label,
         result && result["summary"],
-        result && result["health"]
+        result && result["health"],
+        original
       )
 
     occurrence =
@@ -545,7 +539,7 @@ defmodule Mondek.Conditions do
         fact = Repo.get!(ConditionFact, occurrence.condition_fact_id)
 
         cond do
-          fact.ended_at || fact.covered_by_occurrence_id ->
+          fact.ended_at || covered?(fact, Mondek.NotificationOwnership.key(occurrence)) ->
             :superseded
 
           true ->
@@ -553,7 +547,13 @@ defmodule Mondek.Conditions do
             base = fact_eligibility(fact, group, context, at)
 
             if base == :eligible and fact.kind == "severity" and fact.key == "WARN",
-              do: defer_to_critical(group, context, at),
+              do:
+                defer_to_critical(
+                  group,
+                  context,
+                  at,
+                  Mondek.NotificationOwnership.key(occurrence)
+                ),
               else: base
         end
     end
@@ -637,10 +637,25 @@ defmodule Mondek.Conditions do
     end
   end
 
-  defp defer_to_critical(group, context, at) do
+  defp covered?(%{kind: "severity", key: "WARN"} = fact, recipient) do
+    Repo.exists?(
+      from o in Mondek.NotificationOwnership.for_recipient(Occurrence, recipient),
+        where: o.covered_warn_fact_id == ^fact.id,
+        where:
+          fragment(
+            "EXISTS (SELECT 1 FROM attempts WHERE occurrence_id=? AND status='accepted') OR EXISTS (SELECT 1 FROM correlation_reservations WHERE occurrence_id=? AND status='accepted')",
+            o.id,
+            o.id
+          )
+    )
+  end
+
+  defp covered?(_, _), do: false
+
+  defp defer_to_critical(group, context, at, recipient) do
     higher =
       Repo.one(
-        from o in Occurrence,
+        from o in Mondek.NotificationOwnership.for_recipient(Occurrence, recipient),
           join: f in ConditionFact,
           on: f.id == o.condition_fact_id,
           where:
@@ -678,14 +693,18 @@ defmodule Mondek.Conditions do
 
       if is_nil(fact.covered_by_occurrence_id) do
         Monitoring.change(fact, %{covered_by_occurrence_id: occurrence.id, covered_at: at})
-
-        Repo.update_all(
-          from(o in Occurrence,
-            where: o.condition_fact_id == ^fact.id and o.status not in ^@terminal
-          ),
-          set: [status: "superseded"]
-        )
       end
+
+      Repo.update_all(
+        from(
+          o in Mondek.NotificationOwnership.for_recipient(
+            Occurrence,
+            Mondek.NotificationOwnership.key(occurrence)
+          ),
+          where: o.condition_fact_id == ^fact.id and o.status not in ^@terminal
+        ),
+        set: [status: "superseded"]
+      )
     end
 
     request_gate_wake!(occurrence.condition_incident_id)
