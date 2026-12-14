@@ -60,6 +60,21 @@ defmodule Mondek.FlapDeliveryTest do
     sample("WARN", 4)
   end
 
+  test "a suppressed recovery ends the original recipient's cycle after a destination change" do
+    first = start_flapping()
+    deliver(first)
+    Application.put_env(:mondek, :webhook_url, first.destination <> "/next")
+    recovery = sample("OK", 5)
+    suppressed(recovery)
+    assert recovery.destination == first.destination
+    assert Mondek.NotificationOwnership.recoveries(first.incident_id, :current_cycle) == []
+
+    assert [%{destination: address}] =
+             Mondek.NotificationOwnership.recoveries(first.incident_id, :unresolved)
+
+    assert address == first.destination
+  end
+
   test "a replacement recipient cannot inherit coverage and both original attempts own recovery" do
     first = start_flapping()
     deliver(first)
