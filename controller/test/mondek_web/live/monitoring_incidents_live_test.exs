@@ -260,6 +260,36 @@ defmodule MondekWeb.MonitoringIncidentsLiveTest do
     refute render(safe) =~ "href=\"//other.invalid"
   end
 
+  test "whole-incident acknowledgement can be reviewed and ended after membership changes" do
+    record = incident()
+    member(record, 1)
+    {:ok, view, _} = live(build_conn(), path(record))
+    view |> form("#preview-incident-ack-form", scope: "episode") |> render_submit()
+    member(record, 2)
+    Monitoring.change(Repo.reload!(record), %{member_count: 2, attention_revision: 2})
+    send(view.pid, :tick)
+    assert has_element?(view, "button[phx-click=end_acknowledgement][disabled]")
+    view |> element("button", "Review current incident") |> render_click()
+    view |> element("button", "End acknowledgement") |> render_click()
+    assert Repo.reload!(record).acknowledgement_mode == nil
+  end
+
+  test "same-label selections identify their checks" do
+    record = incident(%{member_count: 2})
+
+    for n <- [1, 2],
+        do:
+          member(record, n, %{
+            "label" => "status",
+            "target" => %{"label" => "Host"},
+            "source_key" => "service-#{n}"
+          })
+
+    {:ok, view, _} = live(build_conn(), path(record))
+    view |> form("#preview-incident-ack-form", scope: "selected") |> render_change()
+    for n <- [1, 2], do: assert(has_element?(view, "#preview-loss-scope label", "service-#{n}"))
+  end
+
   test "selected interruptions survive paging without adding unseen rows" do
     record = incident(%{member_count: 27})
     for index <- 1..27, do: member(record, index)
@@ -301,6 +331,18 @@ defmodule MondekWeb.MonitoringIncidentsLiveTest do
     saved = submit.() |> json_response(200)
     assert saved["partial_acknowledgement"]
     assert saved["covered_count"] == 1
+
+    inspection =
+      Mondek.Investigation.incident(
+        %{"kind" => "monitoring_loss", "incident_id" => record.id},
+        Monitoring.now()
+      )
+
+    assert inspection["incident"]["partial_acknowledgement"]
+    assert inspection["incident"]["acknowledgement_scope"] == "selected"
+    assert inspection["incident"]["covered_count"] == 1
+    assert Enum.map(inspection["members"]["items"], & &1["acknowledged"]) == [true, false]
+    assert hd(inspection["members"]["items"])["gap_id"] == first.identity
     refute saved["acknowledgement_active"]
     assert json_response(submit.(), 409)
 

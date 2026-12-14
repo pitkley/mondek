@@ -131,12 +131,24 @@ defmodule MondekWeb.PreviewIncidentSections do
           <button
             type="button"
             class="pf-v6-c-button pf-m-secondary"
+            disabled={@kind == "loss" && stale_review?(@review, @incident)}
             phx-click="end_acknowledgement"
             phx-target={@target}
             phx-value-entity={@entity}
           >
             End acknowledgement
           </button>
+          <button
+            :if={
+              @kind == "loss" && !@replacing && !@incident["partial_acknowledgement"] &&
+                stale_review?(@review, @incident)
+            }
+            type="button"
+            class="pf-v6-c-button pf-m-link"
+            phx-click="review_control"
+            phx-target={@target}
+            phx-value-entity={@entity}
+          >Review current incident</button>
         </div>
       </div>
       <div
@@ -718,6 +730,7 @@ defmodule MondekWeb.PreviewIncidentSections do
     ~H"""
     <details
       class="preview-loss-scope"
+      phx-mounted={JS.ignore_attributes("open")}
       id={@id_prefix <> "preview-loss-scope"}
       open={@scope != "current"}
     >
@@ -748,7 +761,14 @@ defmodule MondekWeb.PreviewIncidentSections do
             checked={row["gap_id"] in @selected}
           />
           <span>{Enum.reject(
-            [row["label"] || row["key"], get_in(row, ["target", "label"]), row["environment"]],
+            [
+              row["label"] || row["key"],
+              row["source_key"],
+              get_in(row, ["target", "label"]),
+              row["environment"],
+              String.slice(row["stream_id"] || row["coverage_id"] || row["key"], 0, 8),
+              if(row["acknowledged"], do: "Already acknowledged")
+            ],
             &is_nil/1
           )
           |> Enum.join(" · ")}</span>
@@ -803,6 +823,7 @@ defmodule MondekWeb.PreviewIncidentSections do
     ids = [
       incident["opening_observation_id"],
       incident["latest_observation_id"],
+      incident["latest_failure_observation_id"],
       incident["closing_observation_id"]
       | Enum.map(detail["occurrences"] || [], &get_in(&1, ["payload", "observation_id"]))
     ]

@@ -381,7 +381,22 @@ defmodule MondekWeb.API.WorkflowSchemas do
         )
         |> incident_summary_schema()
         |> with_properties(loss_fields())
-        |> with_properties(%{closing_evidence: S.array(S.ref("LossClosingEvidence"))})
+        |> with_properties(%{
+          closing_evidence: S.array(S.ref("LossClosingEvidence")),
+          members:
+            S.record(
+              %{
+                mode: S.enum(~w(live retained_snapshot)),
+                items: S.array(S.ref("LossMember")),
+                total: S.integer(),
+                page: S.integer(),
+                page_size: S.integer(),
+                affected_total: S.integer(),
+                truncated: S.boolean()
+              },
+              [:mode, :items, :total, :page, :page_size]
+            )
+        })
 
       :configuration_revision ->
         obj("head installation_id")
