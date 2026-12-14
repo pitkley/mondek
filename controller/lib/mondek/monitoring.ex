@@ -1049,7 +1049,7 @@ defmodule Mondek.Monitoring do
           :ok
 
         {owner, notice, flap} ->
-          targets = if originals == [] or (flap && flap["suppressed"]), do: [nil], else: originals
+          targets = if originals == [], do: [nil], else: originals
           for original <- targets, do: occurrence(owner, notice, o, at, flap, original)
       end
     end
