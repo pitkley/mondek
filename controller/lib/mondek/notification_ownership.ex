@@ -53,6 +53,31 @@ defmodule Mondek.NotificationOwnership do
     |> recipients()
   end
 
+  # Before 0.0.16 every temporary OK closed an incident. The newest closed
+  # incident is only the display anchor. Its recipient may never have received
+  # the failure which a previous suppressed resolution left outstanding.
+  def historical_recoveries(stream) do
+    episode = stream.flap_delivery["episode_id"]
+
+    if episode && episode == stream.flapping["episode_id"] do
+      from(o in Occurrence,
+        join: i in Mondek.Incident,
+        on: i.id == o.incident_id,
+        join: r in Occurrence,
+        on: r.incident_id == i.id,
+        where: i.stream_id == ^stream.id and i.status == "closed",
+        where:
+          r.kind == "resolved" and r.status == "suppressed" and
+            fragment("?->>'episode_id'", r.suppression) == ^episode,
+        where: o.kind in ["firing", "update", "flapping_started", "flapping_ended"],
+        where: fragment("?->'flapping'->>'health' IS DISTINCT FROM 'OK'", o.payload)
+      )
+      |> recipients()
+    else
+      []
+    end
+  end
+
   def recoveries(id, scope) do
     # Match the most recent recovery separately for each destination. A
     # suppressed temporary recovery ends a cycle but never settles the debt.

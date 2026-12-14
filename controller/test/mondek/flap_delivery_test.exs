@@ -167,6 +167,38 @@ defmodule Mondek.FlapDeliveryTest do
     assert Mondek.FlapHistory.omitted(stream_id) == 0
   end
 
+  test "concurrent ingestion and delivery preserve the attempt while retention catches up" do
+    deliver(start_flapping())
+    for t <- 5..70, do: suppressed(sample(if(rem(t, 2) == 1, do: "OK", else: "WARN"), t))
+    escalation = sample("CRIT", 71)
+    credit = Repo.get!(Mondek.CorrelationCredit, escalation.id)
+    parent = self()
+
+    tasks =
+      for operation <- [
+            fn -> Repo.transaction(fn -> Mondek.FlapHistory.prune!(100) end) end,
+            fn -> NotificationWorker.begin_attempt(escalation.id, DateTime.add(at(), 72)) end,
+            fn -> sample("CRIT", 72) end
+          ] do
+        Task.async(fn ->
+          send(parent, :ready)
+
+          receive do
+            :go -> operation.()
+          end
+        end)
+      end
+
+    for _ <- tasks, do: assert_receive(:ready, 1000)
+    for t <- tasks, do: send(t.pid, :go)
+    assert [{:ok, pruned}, {:ok, {_, attempt}}, nil] = Task.await_many(tasks)
+    assert {:ok, remaining} = Repo.transaction(fn -> Mondek.FlapHistory.prune!(100) end)
+    assert pruned + remaining == 2
+    assert Repo.get!(Attempt, attempt.id).status == "started"
+    assert Repo.get!(Occurrence, escalation.id).status == "delivering"
+    assert Repo.get!(Mondek.CorrelationCredit, escalation.id).limit == credit.limit
+  end
+
   test "accepted severity survives recovery, escalates once and reports stable failure" do
     start = start_flapping()
     assert %{"kind" => "firing", "flapping" => %{"event" => "started"}} = deliver(start)
@@ -243,6 +275,60 @@ defmodule Mondek.FlapDeliveryTest do
 
     assert {:ok, :superseded} =
              NotificationWorker.begin_attempt(final.id, DateTime.add(at(), 3702))
+  end
+
+  test "an older attempted incident owns the final notice across legacy closed incidents" do
+    first = start_flapping()
+    deliver(first)
+    close_legacy(sample("OK", 5), 5)
+    suppressed(sample("WARN", 6))
+    last = sample("OK", 7)
+    close_legacy(last, 7)
+    refute last.incident_id == first.incident_id
+
+    Application.put_env(:mondek, :webhook_url, first.destination <> "/replacement")
+    :ok = FlappingPolicy.save("observe", 0)
+    Repo.delete_all(Oban.Job)
+    future = 40 * 86_400
+    assert {:ok, _} = Mondek.RetentionSweeper.sweep(DateTime.add(at(), future))
+    assert Repo.get!(Incident, first.incident_id).status == "closed"
+    refute sample("OK", future)
+    final = sample("OK", future + 1)
+    assert final.incident_id == last.incident_id
+    assert final.destination == first.destination
+    assert deliver(final)["kind"] == "flapping_ended"
+  end
+
+  # Reproduce the pre-continuity shape without changing published migrations.
+  defp close_legacy(notice, second) do
+    incident = Repo.get!(Incident, notice.incident_id)
+
+    Monitoring.change(incident, %{
+      status: "closed",
+      closure_reason: "measured_recovery",
+      closed_at: DateTime.add(at(), second),
+      closing_observation_id: incident.latest_observation_id
+    })
+
+    Repo.delete!(notice)
+
+    attrs =
+      Map.take(notice, [
+        :id,
+        :incident_id,
+        :attention_revision,
+        :status,
+        :suppression,
+        :destination,
+        :inserted_at
+      ])
+
+    Repo.insert!(
+      struct!(
+        Occurrence,
+        Map.merge(attrs, %{kind: "resolved", payload: Map.put(notice.payload, "kind", "resolved")})
+      )
+    )
   end
 
   test "retention keeps the last owner until fresh evidence settles the episode" do

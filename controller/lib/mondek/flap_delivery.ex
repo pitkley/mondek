@@ -19,11 +19,14 @@ defmodule Mondek.FlapDelivery do
 
   def suppression(_, _), do: nil
 
-  def plan(_, _, nil, nil), do: nil
+  def plan(_, _, nil, nil, _), do: nil
 
-  def plan(stream, incident, kind, event) do
+  def plan(stream, incident, kind, event, legacy_recovery?) do
     if stream.flapping["active"] || event do
       case Mondek.FlappingPolicy.mode() do
+        "observe" when legacy_recovery? ->
+          episode(stream, incident, kind, event, "observe")
+
         "observe" when event == :ended and not is_nil(incident) and incident.status == "open" ->
           # Changing modes must not strand an already suppressed outage.
           if stream.flap_delivery["suppressed_incident"] == incident.id and
