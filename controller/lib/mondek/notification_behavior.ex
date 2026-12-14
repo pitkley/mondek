@@ -71,7 +71,8 @@ defmodule Mondek.NotificationBehavior do
       headline: headline,
       next: next,
       reasons:
-        List.wrap(Mondek.MonitoringLoss.result_acknowledgement(stream.id, at)) ++
+        omitted_history(stream.id) ++
+          List.wrap(Mondek.MonitoringLoss.result_acknowledgement(stream.id, at)) ++
           reasons(context, result),
       incident_id:
         group || (open && open.id) ||
@@ -82,6 +83,13 @@ defmodule Mondek.NotificationBehavior do
     }
 
     %{recipients: [recipient]}
+  end
+
+  defp omitted_history(stream_id) do
+    case Mondek.FlapHistory.omitted(stream_id) do
+      0 -> []
+      count -> [Mondek.FlapHistory.caption(count)]
+    end
   end
 
   # Use inspected delivery decisions. Reports in one upload share a receipt

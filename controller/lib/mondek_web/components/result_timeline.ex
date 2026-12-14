@@ -105,6 +105,9 @@ defmodule MondekWeb.ResultTimeline do
             Newest controller activity first · as of {time(@as_of)}.
             <span :if={@page > 1}>Refresh to see newer activity.</span>
             <span :if={@snapshot.bounded}>Only recent records are shown.</span>
+            <span :if={@snapshot.omitted_suppressions > 0}>
+              {Mondek.FlapHistory.caption(@snapshot.omitted_suppressions)}
+            </span>
             Retained history may have gaps.
           </p>
           <p :if={@total == 0} class="preview-empty">No retained events in this category.</p>

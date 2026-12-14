@@ -90,6 +90,7 @@ defmodule Mondek.ResultTimeline do
 
     %{
       events: events,
+      omitted_suppressions: Mondek.FlapHistory.omitted(stream.id),
       readings: Map.new(readings, &{&1.id, &1}),
       bounded:
         length(history) == 20 or
