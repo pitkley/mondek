@@ -141,6 +141,83 @@ defmodule Mondek.OverviewAttentionTest do
     assert keys(attention(time(6))) == ["elastic"]
   end
 
+  test "a whole-incident hold after a split keeps late work eligible after cancellation" do
+    observer = install(["alpha", "beta", "gamma"])
+    sample(observer, "alpha", "UNKNOWN", 1, 1)
+    sample(observer, "beta", "UNKNOWN", 1, 1)
+    sample(observer, "gamma", "OK", 1, 1)
+    tick(6)
+    loss = Repo.one!(MonitoringIncident)
+    [first, _] = loss.active_gap_ids
+    select = Map.merge(acknowledgement(loss), %{"scope" => "selected", "gap_ids" => [first]})
+    assert {:ok, _} = MonitoringLoss.acknowledge(loss.id, select, "One", time(6))
+    split = Repo.reload!(loss)
+
+    exhausted =
+      Repo.one!(
+        from o in Occurrence,
+          where:
+            o.monitoring_incident_id == ^loss.id and
+              o.attention_revision == ^split.attention_revision
+      )
+
+    Monitoring.change(exhausted, %{status: "exhausted"})
+
+    assert {:ok, _} =
+             MonitoringLoss.acknowledge(
+               loss.id,
+               Map.put(acknowledgement(split), "scope", "episode"),
+               "Whole",
+               time(6)
+             )
+
+    sample(observer, "gamma", "UNKNOWN", 2, 7)
+    tick(12)
+    sample(observer, "alpha", "OK", 2, 13)
+    sample(observer, "beta", "OK", 2, 13)
+    assert Repo.reload!(exhausted).status == "superseded"
+
+    late =
+      Repo.one!(
+        from o in Occurrence,
+          where: o.monitoring_incident_id == ^loss.id and o.status == "pending"
+      )
+
+    assert {:gated, ["acknowledgement"], nil} =
+             MonitoringLoss.delivery_eligibility(late, Repo.reload!(loss), time(13))
+
+    assert {:ok, _} = reviewed_monitoring_acknowledgement_fixture(loss.id, 0, "End", time(14))
+    assert :eligible = MonitoringLoss.delivery_eligibility(late, Repo.reload!(loss), time(14))
+  end
+
+  test "partition an unattempted mixed notice when delivery resumes" do
+    observer = install(["alpha", "beta"])
+    for key <- ["alpha", "beta"], do: sample(observer, key, "UNKNOWN", 1, 1)
+    tick(6)
+    loss = Repo.one!(MonitoringIncident)
+    original = Repo.one!(Occurrence)
+    set_notification_adapter(:off)
+
+    select =
+      Map.merge(acknowledgement(loss), %{
+        "scope" => "selected",
+        "gap_ids" => [hd(loss.active_gap_ids)]
+      })
+
+    assert {:ok, _} = MonitoringLoss.acknowledge(loss.id, select, "One", time(6))
+    assert Repo.aggregate(Occurrence, :count) == 1
+    Application.put_env(:mondek, :notification_adapter, :webhook)
+    assert {:ok, :superseded} = Mondek.NotificationWorker.begin_attempt(original.id, time(7))
+
+    assert [held, free] =
+             Repo.all(
+               from o in Occurrence, where: o.status == "pending", order_by: o.attention_revision
+             )
+
+    assert {:gated, _, _} = MonitoringLoss.delivery_eligibility(held, Repo.reload!(loss), time(7))
+    assert :eligible = MonitoringLoss.delivery_eligibility(free, Repo.reload!(loss), time(7))
+  end
+
   test "a current acknowledgement leaves later interruptions visible and expires exactly" do
     observer = install(["alpha", "beta"])
     sample(observer, "alpha", "UNKNOWN", 1, 1)

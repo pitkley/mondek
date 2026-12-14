@@ -44,7 +44,9 @@ defmodule Mondek.MonitoringLoss do
         do: reconcile_runner!(incident.runner_id, at),
         else: reconcile_coverage!(at)
 
-      Repo.get!(MonitoringIncident, id)
+      # A selection saved while delivery was off could not create new
+      # snapshots. Split any still-unattempted mixed notice before admitting it.
+      Repo.get!(MonitoringIncident, id) |> partition_pending!(at)
     else
       incident
     end
@@ -349,11 +351,16 @@ defmodule Mondek.MonitoringLoss do
       )
       |> Base.encode16(case: :lower)
 
-  defp active_gaps(scope, at),
+  # A reconciliation can wait on the loss lock behind a newer sweep.
+  # An admitted interruption remains due until the gap itself disappears.
+  defp active_gaps(incident, at),
+    do: active_gaps(incident.scope_key, at, incident.active_gap_ids || [])
+
+  defp active_gaps(scope, at, admitted),
     do:
       from(g in MonitoringGap,
         where:
-          g.scope_key == ^scope and g.ready_at <= ^at and
+          g.scope_key == ^scope and (g.ready_at <= ^at or g.identity in ^admitted) and
             fragment(
               "NOT EXISTS (SELECT 1 FROM monitoring_gaps owner WHERE owner.identity=(?->>'suppressed_by')::uuid)",
               g.details
@@ -399,14 +406,14 @@ defmodule Mondek.MonitoringLoss do
       })
 
   defp reduce_scope!(scope, kind, runner_id, source_id, label, at, withdrew?) do
-    query = active_gaps(scope, at)
+    episode =
+      Repo.one(from i in MonitoringIncident, where: i.scope_key == ^scope and i.status == "open")
+
+    query = if episode, do: active_gaps(episode, at), else: active_gaps(scope, at, [])
     ids = Repo.all(from g in query, select: g.identity)
     count = length(ids)
     claims_changed? = count > 0 and kind == "runner" and refresh_deferrals!(query, at)
     members = Repo.all(from g in query, limit: @snapshot_limit)
-
-    episode =
-      Repo.one(from i in MonitoringIncident, where: i.scope_key == ^scope and i.status == "open")
 
     snapshot = Enum.map(members, &member/1)
 
@@ -435,7 +442,7 @@ defmodule Mondek.MonitoringLoss do
           added = Enum.reject(ids, &MapSet.member?(previous, &1))
 
           revision =
-            episode.attention_revision + if(changed && episode.active_gap_ids, do: 1, else: 0)
+            episode.attention_revision + if(changed, do: 1, else: 0)
 
           covered = episode.covered_gap_ids && MapSet.new(episode.covered_gap_ids)
           remaining = covered && Enum.filter(ids, &MapSet.member?(covered, &1))
@@ -474,8 +481,24 @@ defmodule Mondek.MonitoringLoss do
 
           # A scoped hold must never release the frozen notification for an
           # older gap just because another result lost monitoring.
-          if added != [] and episode.acknowledgement_scope != "episode" do
+          if added != [] and separate_batch?(episode) do
             batch!(updated, added, at)
+          end
+
+          if changed and count < MapSet.size(previous) + length(added) do
+            # Exhausted work has no remaining worker to retire it.
+            live = from g in exclude(query, :order_by), select: g.notice_revision
+
+            Repo.update_all(
+              from(o in Occurrence,
+                where:
+                  o.monitoring_incident_id == ^episode.id and
+                    o.kind == "firing" and
+                    o.status in ["pending", "retrying", "delivering", "exhausted"] and
+                    o.attention_revision not in subquery(live)
+              ),
+              set: [status: "superseded"]
+            )
           end
 
           wake!(episode.id)
@@ -496,19 +519,31 @@ defmodule Mondek.MonitoringLoss do
     end
   end
 
+  # Whole-episode acknowledgement gates all batches. Once the initial
+  # notice was split or retired, new members cannot rejoin obsolete work.
+  defp separate_batch?(%{acknowledgement_scope: "episode"} = incident) do
+    Repo.exists?(
+      from o in Occurrence,
+        where:
+          o.monitoring_incident_id == ^incident.id and
+            o.kind == "firing" and o.attention_revision == 1 and o.status == "superseded"
+    )
+  end
+
+  defp separate_batch?(_), do: true
+
   # Only an unattempted notice can be replaced when a selection divides
   # its membership. Once attempted, retries keep the exact original evidence.
   defp partition_pending!(incident, at) do
-    if incident.acknowledgement_scope == "selected" and
+    if incident.status == "open" and Monitoring.acknowledgement_active?(incident, at) and
+         incident.acknowledgement_scope == "selected" and
          not is_nil(incident.covered_gap_ids) and
          length(incident.covered_gap_ids) < incident.member_count and
          Mondek.NotificationDelivery.enabled?() do
       covered = MapSet.new(incident.covered_gap_ids)
 
       groups =
-        Repo.all(
-          from g in active_gaps(incident.scope_key, at), select: {g.notice_revision, g.identity}
-        )
+        Repo.all(from g in active_gaps(incident, at), select: {g.notice_revision, g.identity})
         |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 
       pending =
@@ -555,7 +590,7 @@ defmodule Mondek.MonitoringLoss do
     # Even with delivery disabled these gaps must not inherit revision 1
     # and release an unrelated held notice when delivery resumes.
     if Mondek.NotificationDelivery.enabled?() do
-      query = active_gaps(incident.scope_key, at)
+      query = active_gaps(incident, at)
       snapshot = Repo.all(from g in query, where: g.identity in ^ids, limit: @snapshot_limit)
 
       occurrence!(
@@ -706,7 +741,7 @@ defmodule Mondek.MonitoringLoss do
   def maintenance_windows(incident, at), do: elem(collection_holds(incident, at), 0)
 
   defp collection_holds(incident, at) do
-    rows = Repo.all(active_gaps(incident.scope_key, at)) |> Enum.map(&member/1)
+    rows = Repo.all(active_gaps(incident, at)) |> Enum.map(&member/1)
     holds(rows, at)
   end
 
@@ -735,7 +770,7 @@ defmodule Mondek.MonitoringLoss do
         :eligible
 
       true ->
-        query = active_gaps(incident.scope_key, at)
+        query = active_gaps(incident, at)
         gaps = Repo.all(from g in query, where: g.notice_revision == ^o.attention_revision)
         if gaps == [], do: :superseded, else: delivery_holds(gaps, incident, at)
     end
@@ -777,7 +812,7 @@ defmodule Mondek.MonitoringLoss do
   end
 
   defp selection!(incident, at, scope, selected) do
-    ids = Repo.all(from g in active_gaps(incident.scope_key, at), select: g.identity)
+    ids = Repo.all(from g in active_gaps(incident, at), select: g.identity)
 
     if length(ids) != incident.member_count or
          (not is_nil(incident.active_gap_ids) and incident.active_gap_ids != ids),
@@ -897,7 +932,10 @@ defmodule Mondek.MonitoringLoss do
 
   def wake!(id),
     do:
-      Repo.update_all(from(o in Occurrence, where: o.monitoring_incident_id == ^id),
+      Repo.update_all(
+        from(o in Occurrence,
+          where: o.monitoring_incident_id == ^id and o.status in ["pending", "retrying"]
+        ),
         inc: [gate_revision: 1]
       )
 
@@ -1043,7 +1081,7 @@ defmodule Mondek.MonitoringLoss do
          %MonitoringIncident{} = incident <- Repo.get(MonitoringIncident, id) do
       members =
         if incident.status == "open" do
-          query = active_gaps(incident.scope_key, at)
+          query = active_gaps(incident, at)
           total = Repo.aggregate(exclude(query, :order_by), :count)
 
           page =
