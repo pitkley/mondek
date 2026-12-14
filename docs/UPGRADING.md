@@ -2,8 +2,6 @@
 
 Mondek is experimental. Run the controller and runner SDK from the same reviewed revision and back up PostgreSQL and each runner's complete state directory before changing versions. Keep the previous application artifacts and locked consumer environment available for recovery. Back up a running SQLite journal consistently rather than copying its database file alone.
 
-The scoped [monitoring-loss acknowledgement](MONITORING-LOSS.md#acknowledgement-and-maintenance) migration runs at controller startup. Existing acknowledgements keep their original whole-incident scope. New acknowledgements default to current interruptions. Existing notifications retain their payloads and retry budgets. Before rolling back to a controller that assumes whole-incident coverage, restore a matching backup so partial acknowledgements cannot silently expand.
-
 Consumer state adds an additive startup migration for bounded runtime entries, source accounting and runner admission counters. Back up the database before upgrading. No existing observations, configuration generations, runner journals or source snapshot identities are rewritten. Use matching controller/SDK revisions when adopting the new state API; existing checks remain unchanged. See [consumer state](CONSUMER-STATE.md).
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
@@ -125,3 +123,9 @@ Upgrading to 0.0.15 enables **Suppress repeats** for individual results on exist
 Packaged startup adds the result stream detector and delivery projections, creates the singleton policy table and replaces the individual occurrence uniqueness index with separate indexes for ordinary notifications and stability boundaries. Allow for the index rebuild on installations with large notification histories. Back up PostgreSQL before upgrading. Existing consumer and runner wire formats are unchanged.
 
 A subsequent startup migration adds the `suppression` decision to notification history and rebuilds the terminal and outstanding notification indexes. It reclassifies a previously superseded individual notification only when the original payload explicitly records active flapping suppression with an episode ID and no attempt, delivery credit or acceptance exists. Ambiguous history stays superseded. Payloads, identities and destinations remain unchanged. Clients that previously searched for suppressed repeats under `superseded` should query `notification_status=suppressed`.
+
+## 0.0.16 incident acknowledgements
+
+The scoped [monitoring-loss acknowledgement](MONITORING-LOSS.md#acknowledgement-and-maintenance) migration runs at controller startup. Existing acknowledgements keep their original whole-incident scope. New acknowledgements default to current interruptions. Existing notifications retain their payloads and retry budgets. Before rolling back to a controller that assumes whole-incident coverage, restore a matching backup so partial acknowledgements cannot silently expand.
+
+An individual incident can now span several temporary recoveries while flapping. Clients should handle `flapping_recovery` on an open incident and subsequent failure updates with the same incident ID. [Webhook event semantics](WEBHOOK-NOTIFICATIONS.md) explain how to distinguish a temporary OK from a final recovery.
