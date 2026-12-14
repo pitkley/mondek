@@ -239,6 +239,48 @@ defmodule Mondek.MonitoringLossTest do
     refute Repo.exists?(MonitoringGap)
   end
 
+  test "initializing upgraded membership invalidates an older review without extending its scope" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    old = Monitoring.change(episode(), %{active_gap_ids: nil})
+    tick(14)
+    assert episode().member_count == 3
+
+    assert {:error, :stale} =
+             MonitoringLoss.acknowledge(
+               old.id,
+               %{
+                 "mode" => "until_incident_ends",
+                 "revision" => 0,
+                 "attention_revision" => old.attention_revision
+               },
+               "Old selection",
+               time(14)
+             )
+  end
+
+  test "a delayed sweep cannot readmit covered interruptions or duplicate work" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+
+    assert {:ok, _} =
+             reviewed_monitoring_acknowledgement_fixture(episode().id, 600, "First", time(6))
+
+    tick(14)
+
+    assert {:ok, _} =
+             reviewed_monitoring_acknowledgement_fixture(episode().id, 600, "All", time(14))
+
+    before = episode()
+    tick(6)
+    assert episode().covered_gap_ids == before.covered_gap_ids
+    tick(15)
+    assert episode().attention_revision == before.attention_revision
+    assert Repo.aggregate(Occurrence, :count) == 2
+  end
+
   test "a gap admitted while delivery is off never releases older held work" do
     connect()
     sample("UNKNOWN", 1, 1)
