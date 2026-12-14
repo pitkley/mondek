@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -373,7 +374,7 @@ class MaintenanceAcceptance(MaintenanceClient, AcknowledgementAcceptance):
         overlap = self.save_window(
             self.seed_window("http", name="Independent HTTP work")
         )
-        original_disk = self.assignment("filesystem")
+        original_disk = self.healthy_disk_baseline()
         self.request(
             f"/api/v1/assignments/{self.assignment('filesystem')['id']}/configuration",
             {
@@ -672,33 +673,13 @@ class MaintenanceAcceptance(MaintenanceClient, AcknowledgementAcceptance):
             "future_cancelled": future["id"],
         }
 
-    def run(self) -> None:
+    def run_scenario(
+        self, label: str, scenario: Callable[[MaintenanceAcceptance], dict]
+    ) -> None:
         success = False
         try:
-            for label, scenario in [
-                ("packaged startup and three fresh checks", self.clean_start),
-                (
-                    "one composite window preserves uncovered results, overlaps and acknowledgement across restart",
-                    self.composite_window_preserves_independent_holds,
-                ),
-                (
-                    "finite weekly windows preserve exact UTC, active holds and original retry budgets",
-                    self.recurring_windows_preserve_real_delivery,
-                ),
-                (
-                    "future activation across restart and exact shortened expiry",
-                    self.future_activation_restart_and_expiry,
-                ),
-                (
-                    "long overlapping windows preserve other maintenance and acknowledgement",
-                    self.independent_overlaps_and_acknowledgement,
-                ),
-                (
-                    "cancelled schedules, existing retries and truthful recovery",
-                    self.retries_recovery_and_cancelled_future,
-                ),
-            ]:
-                self.run_step(label, scenario)
+            self.run_step("packaged startup and three fresh checks", self.clean_start)
+            self.run_step(label, lambda: scenario(self))
             self.save_maintenance_evidence()
             success = True
         finally:
@@ -839,5 +820,29 @@ class MovingMaintenanceAcceptance(MaintenanceClient, DurableRulesAcceptance):
 
 
 if __name__ == "__main__":
-    MaintenanceAcceptance().run()
+    # Isolate unrelated scenarios so repeated fixture failures do not start
+    # a real flapping episode and change recovery or delivery expectations.
+    for label, scenario in [
+        (
+            "one composite window preserves uncovered results, overlaps and acknowledgement across restart",
+            MaintenanceAcceptance.composite_window_preserves_independent_holds,
+        ),
+        (
+            "finite weekly windows preserve exact UTC, active holds and original retry budgets",
+            MaintenanceAcceptance.recurring_windows_preserve_real_delivery,
+        ),
+        (
+            "future activation across restart and exact shortened expiry",
+            MaintenanceAcceptance.future_activation_restart_and_expiry,
+        ),
+        (
+            "long overlapping windows preserve other maintenance and acknowledgement",
+            MaintenanceAcceptance.independent_overlaps_and_acknowledgement,
+        ),
+        (
+            "cancelled schedules, existing retries and truthful recovery",
+            MaintenanceAcceptance.retries_recovery_and_cancelled_future,
+        ),
+    ]:
+        MaintenanceAcceptance().run_scenario(label, scenario)
     MovingMaintenanceAcceptance().run()
