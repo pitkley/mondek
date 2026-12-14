@@ -1037,7 +1037,14 @@ defmodule Mondek.Monitoring do
     if Mondek.NotificationDelivery.enabled?() do
       {kind, originals} = recovery_targets(incident, kind)
 
-      case Mondek.FlapDelivery.plan(stream, incident, kind, event) do
+      legacy =
+        if event == :ended and health == "OK",
+          do: Mondek.NotificationOwnership.historical_recoveries(stream),
+          else: []
+
+      originals = Enum.uniq_by(originals ++ legacy, &Mondek.NotificationOwnership.key/1)
+
+      case Mondek.FlapDelivery.plan(stream, incident, kind, event, legacy != []) do
         nil ->
           :ok
 
