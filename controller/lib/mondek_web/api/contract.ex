@@ -77,6 +77,7 @@ defmodule MondekWeb.API.Contract do
           incident: "getHealthIncident",
           monitoring_incidents: "listMonitoringLossIncidents",
           monitoring_incident: "getMonitoringLossIncident",
+          acknowledge_loss: "acknowledgeMonitoringLossIncident",
           inventory: "publishRunnerInventory",
           schema_migration_preview: "previewSchemaMigration",
           control: "exchangeRunnerControl",
@@ -142,6 +143,7 @@ defmodule MondekWeb.API.Contract do
                 :observation,
                 :incident,
                 :monitoring_incident,
+                :acknowledge_loss,
                 :runner,
                 :notification,
                 :retry_notification
@@ -363,6 +365,21 @@ defmodule MondekWeb.API.Contract do
 
       :save ->
         S.record(%{revision: S.integer(), params: S.object()}, [:revision, :params])
+
+      :acknowledge_loss ->
+        S.record(
+          %{
+            mode: S.enum(~w(end duration until until_incident_ends)),
+            scope: S.enum(~w(current selected episode)),
+            gap_ids: S.array(S.uuid()),
+            revision: S.integer(),
+            attention_revision: S.integer(),
+            seconds: S.number(),
+            expires_at: S.string(),
+            note: S.string()
+          },
+          [:mode, :revision, :attention_revision]
+        )
 
       :acknowledge ->
         S.record(%{

@@ -467,6 +467,11 @@ button,input { font: inherit; }
   border-radius: 6px;
 }
 .preview-ack-effect { margin: 0 0 8px; }
+.preview-loss-scope { margin-bottom: 12px; min-width: 0; overflow-wrap: anywhere; }
+.preview-loss-scope summary { cursor: pointer; color: var(--preview-accent, #1d4ed8); font-size: 13px; }
+.preview-loss-scope[open] summary { margin-bottom: 8px; }
+.preview-loss-scope select { min-width: 0; width: 100%; }
+.preview-loss-scope .preview-caption { margin: 8px 0 4px; }
 
 .preview-heading.preview-overview-incident-heading {
   flex-flow: row wrap;

@@ -16,7 +16,7 @@ defmodule MondekWeb.PreviewIncidentControls do
 
     result =
       with {:ok, options} <- options(review, draft),
-           do: apply_acknowledgement(kind, id, options, note, actor)
+           do: apply_acknowledgement(kind, id, scope(kind, options, draft), note, actor)
 
     {changes, refresh?} = acknowledgement_result(result, "Acknowledgement saved.")
     {Map.put_new(changes, :control_draft, draft), refresh?}
@@ -85,11 +85,26 @@ defmodule MondekWeb.PreviewIncidentControls do
     }
   end
 
+  defp scope("loss", options, draft) do
+    scope = draft["scope"] || "current"
+    options = Map.put(options, "scope", scope)
+    if scope == "selected", do: Map.put(options, "gap_ids", draft["gap_ids"] || []), else: options
+  end
+
+  defp scope(_, options, _), do: options
+
   def draft(params) do
     params
-    |> Map.take(~w(mode amount unit expires_at note))
+    |> Map.take(~w(mode amount unit expires_at note scope))
     |> Map.filter(fn {_, value} ->
       is_binary(value) and byte_size(value) <= 2_000 and String.valid?(value)
+    end)
+    |> then(fn draft ->
+      if draft["scope"] == "selected" and is_list(params["gap_ids"]) do
+        Map.put(draft, "gap_ids", Enum.filter(params["gap_ids"], &is_binary/1))
+      else
+        draft
+      end
     end)
   end
 

@@ -139,6 +139,8 @@ test('real monitoring failures debounce, group by runner, hold original delivery
     await page.locator('#preview-incident-ack-form textarea[name=note]').fill('Investigating this runner and later affected results');
     await reconnect(page);
     await expect(page.locator('#preview-incident-ack-form textarea[name=note]')).toHaveValue('Investigating this runner and later affected results');
+    await page.locator('#preview-loss-scope summary').click();
+    await page.locator('#preview-loss-scope select').selectOption('episode');
     await acknowledge(page, 'Investigating this runner and later affected results');
     await page.goto('/incidents?type=loss');
     await connected(page);
@@ -181,7 +183,16 @@ test('real monitoring failures debounce, group by runner, hold original delivery
     expect(delivered.attempt_count).toBe(4);
     const receipts = await (await request.get(`${fixtureURL}/records`)).json().then(unpackAPI);
     expect(receipts.records.some((row) => row.payload.occurrence_id === opening.id && row.payload.monitoring_incident_id === episode.id)).toBe(true);
+    const scope = page.locator('#preview-loss-scope');
+    await expect(scope).not.toHaveAttribute('open', '');
+    await scope.locator('summary').click();
+    await scope.locator('select').selectOption('selected');
+    await expect(scope.getByRole('checkbox')).toHaveCount(3);
+    await scope.getByRole('checkbox').first().check();
+    await checkpoint(page, testInfo, 'select-one-interruption-320');
     await acknowledge(page, 'Awaiting fresh evidence after transport returns');
+    await expect(page.getByLabel('Incident acknowledgement', { exact: true })).toContainText('1 of 3');
+    await expect.poll(async () => (await detail(request, episode.id)).partial_acknowledgement).toBe(true);
 
     // Produce WARN while disconnected. Reconnection must preserve original
     // report ages, restore monitoring and independently open target-health work.
@@ -461,9 +472,9 @@ test('prepare acknowledged monitoring loss and held delivery before controller r
     const original = await occurrence(request, episode.id);
     await page.goto(`/incidents/loss/${episode.id}/full`);
     await connected(page);
-    await page.getByLabel('Note (optional)', { exact: true }).fill('Preserve this acknowledged monitoring episode across controller restart');
+    await expect(page.locator('#preview-loss-scope select')).toBeHidden();
     await keyboardSubmit(page, page.getByRole('button', { name: 'Save acknowledgement', exact: true }));
-    await expect(page.getByRole('table', { name: 'Active acknowledgement', exact: true })).toContainText('Preserve this acknowledged monitoring episode');
+    await expect(page.getByRole('table', { name: 'Active acknowledgement', exact: true })).toContainText('1 of 1 current interruptions');
     const retry = page.locator(`#preview-retry-${original.id}`);
     await retry.getByLabel('Reason for retry', { exact: true }).fill('Retry after controller restart; acknowledgement remains in effect');
     await keyboardSubmit(page, retry.getByRole('button', { name: 'Retry notification', exact: true }));
@@ -496,7 +507,7 @@ test('acknowledged monitoring loss and original delivery survive actual controll
 
     await page.goto(`/incidents/loss/${episode.id}/full`);
     await connected(page);
-    await expect(page.getByRole('table', { name: 'Active acknowledgement', exact: true })).toContainText('Preserve this acknowledged monitoring episode across controller restart');
+    await expect(page.getByRole('table', { name: 'Active acknowledgement', exact: true })).toContainText('1 of 1 current interruptions');
     await expect(page.locator('section[aria-labelledby=preview-delivery-heading]')).toContainText('Acknowledgement');
     await page.setViewportSize({ width: 320, height: 740 });
     await checkpoint(page, testInfo, 'controller-restarted-with-original-held-notification-320');

@@ -87,7 +87,10 @@ defmodule MondekWeb.PreviewIncidentSections do
             <th scope="row">Scope</th><td>
               {cond do
                 @kind == "loss" ->
-                  "This monitoring loss incident"
+                  if @incident["acknowledgement_scope"] == "episode",
+                    do: "Entire incident, including future interruptions",
+                    else:
+                      "#{@incident["covered_count"]} of #{@incident["member_count"]} current interruptions"
 
                 @detail["contributions"] ->
                   "This shared incident"
@@ -115,6 +118,7 @@ defmodule MondekWeb.PreviewIncidentSections do
         </PreviewDetail.facts>
         <div class="preview-ack-active-actions">
           <button
+            :if={!@incident["partial_acknowledgement"]}
             type="button"
             class="pf-v6-c-button pf-m-secondary"
             phx-click="toggle_acknowledgement_replacement"
@@ -136,13 +140,19 @@ defmodule MondekWeb.PreviewIncidentSections do
         </div>
       </div>
       <div
-        :if={!@acknowledged || @replacing || (@feedback && elem(@feedback, 0) == :error)}
+        :if={
+          !@acknowledged || @incident["partial_acknowledgement"] || @replacing ||
+            (@feedback && elem(@feedback, 0) == :error)
+        }
         class="preview-incident-evidence"
       >
         <p :if={@feedback && elem(@feedback, 0) == :error} role="alert">{elem(@feedback, 1)}</p>
         <p :if={@incident["status"] == "closed"}>This incident has ended.</p>
         <form
-          :if={@incident["status"] == "open" && @review && (!@acknowledged || @replacing)}
+          :if={
+            @incident["status"] == "open" && @review &&
+              (!@acknowledged || @incident["partial_acknowledgement"] || @replacing)
+          }
           id={@id_prefix <> "preview-incident-ack-form"}
           class="preview-incident-form preview-ack-form"
           phx-target={@target}
@@ -164,8 +174,29 @@ defmodule MondekWeb.PreviewIncidentSections do
               {if @acknowledged, do: "Replace acknowledgement", else: "Pause failure notifications"}
             </legend>
             <p id={@id_prefix <> "preview-ack-effect"} class="preview-caption preview-ack-effect">
-              Pauses failure notifications for {acknowledgement_scope(@kind, @detail)}. Checks continue.
+              {cond do
+                @kind != "loss" ->
+                  "Pauses failure notifications for #{acknowledgement_scope(@kind, @detail)}. Checks continue."
+
+                @draft["scope"] == "episode" ->
+                  "Includes future interruptions until this incident ends or the acknowledgement expires."
+
+                @draft["scope"] == "selected" ->
+                  "Only selected interruptions are covered. New interruptions can still alert."
+
+                @incident["member_count"] == 1 ->
+                  "Covers this interruption. New interruptions can still alert."
+
+                true ->
+                  "Covers all #{@incident["member_count"]} current interruptions. New interruptions can still alert."
+              end}
             </p>
+            <.loss_scope
+              :if={@kind == "loss"}
+              id_prefix={@id_prefix}
+              draft={@draft}
+              members={@detail["members"]}
+            />
             <p
               :if={@kind == "health" && !stale_review?(@review, @incident)}
               class="preview-caption preview-ack-effect preview-ack-reviewed-scope"
@@ -438,6 +469,14 @@ defmodule MondekWeb.PreviewIncidentSections do
           <div :for={control <- @detail["controls"] || []} class="preview-incident-evidence">
             <p><strong>{badge_text(control["kind"])}</strong></p>
             <p :if={control["reason"]}>{control["reason"]}</p>
+            <p
+              :if={control["loss_scope"] && control["kind"] == "acknowledgement"}
+              class="preview-caption"
+            >
+              {if control["loss_scope"] == "episode",
+                do: "Entire incident including later interruptions",
+                else: "Interruptions covered at review: #{control["loss_gap_count"]}"}
+            </p>
             <p class="preview-caption">{control["actor"]} · {time(control["inserted_at"])}</p>
           </div>
         </div>
@@ -663,11 +702,61 @@ defmodule MondekWeb.PreviewIncidentSections do
     Enum.map_join(keys, ", ", &Map.get(labels, &1, &1))
   end
 
-  defp acknowledgement_scope("loss", %{"scope_kind" => "runner"}),
-    do: "this runner’s monitoring loss incident, including results added later"
+  defp loss_scope(assigns) do
+    scope = assigns.draft["scope"] || "current"
+    selected = assigns.draft["gap_ids"] || []
+    rows = assigns.members["items"]
 
-  defp acknowledgement_scope("loss", _),
-    do: "this source’s monitoring loss incident, including results added later"
+    assigns =
+      assign(assigns,
+        scope: scope,
+        rows: rows,
+        selected: selected,
+        other: selected -- Enum.map(rows, & &1["gap_id"])
+      )
+
+    ~H"""
+    <details
+      class="preview-loss-scope"
+      id={@id_prefix <> "preview-loss-scope"}
+      open={@scope != "current"}
+    >
+      <summary>Change scope</summary>
+      <label>
+        Interruptions to acknowledge
+        <select name="scope">
+          <option value="current" selected={@scope == "current"}>
+            All currently affected results
+          </option>
+          <option value="selected" selected={@scope == "selected"}>Selected results only</option>
+          <option value="episode" selected={@scope == "episode"}>
+            Entire incident, including future interruptions
+          </option>
+        </select>
+      </label>
+      <div :if={@scope == "selected"}>
+        <p class="preview-caption">
+          {length(@selected)} selected{if @members["total"] > @members["page_size"],
+            do: " across all pages. Use the affected result pages to select more."}
+        </p>
+        <input :for={id <- @other} type="hidden" name="gap_ids[]" value={id} />
+        <label :for={row <- @rows} class="preview-ack-choice">
+          <input
+            type="checkbox"
+            name="gap_ids[]"
+            value={row["gap_id"]}
+            checked={row["gap_id"] in @selected}
+          />
+          <span>{Enum.reject(
+            [row["label"] || row["key"], get_in(row, ["target", "label"]), row["environment"]],
+            &is_nil/1
+          )
+          |> Enum.join(" · ")}</span>
+        </label>
+      </div>
+    </details>
+    """
+  end
 
   defp acknowledgement_scope("health", %{"contributions" => _}),
     do: "this shared health incident"

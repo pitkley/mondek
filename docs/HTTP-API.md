@@ -78,6 +78,12 @@ Named schema declarations in `MondekWeb.API.Schemas` and `WorkflowSchemas`, plus
 
 During the experimental same-release policy, intentional breaking changes update all maintained callers together. Integration clients should tolerate new response properties; required-field removal, type/nullability changes and closed-enum expansion still require explicit review. Before a stable release, establish a separate supported-version/deprecation policy. The `v1` path alone makes no indefinite compatibility promise.
 
+## Acknowledge monitoring loss
+
+Read `GET /api/v1/incidents/monitoring-loss/{id}` and keep its `attention_revision` and `acknowledgement_revision`. Each live member includes a `gap_id` for this interruption and an `acknowledged` flag. The incident reports `covered_count`, `partial_acknowledgement` and `acknowledgement_scope`. Only full coverage sets `acknowledgement_active` and moves the incident to the acknowledged list.
+
+Send `POST /api/v1/incidents/monitoring-loss/{id}/acknowledge` with `revision` set to the reviewed acknowledgement revision, `attention_revision`, and the same [lifetime fields](ACKNOWLEDGEMENTS.md) as health acknowledgements. With `mode=until_incident_ends` and no scope, all current interruptions are covered across every page. Use `scope=selected` with a nonempty array of unique live `gap_ids`, or `scope=episode` to include later interruptions. Saving replaces any earlier selection. Read the incident again after HTTP 409. To end the saved acknowledgement, send `mode=end` with the reviewed revisions and omit scope and IDs.
+
 ## Correlation cases
 
 [Runtime correlation](RUNTIME-INCIDENT-CORRELATION.md) adds cases, a manual candidate picker, and read-only provenance. Health detail includes its episode’s current membership and a separate [hint-based candidate ranking](RUNTIME-INCIDENT-CORRELATION.md#inspect-hinted-candidates). Manual mutations use the reviewed preview/apply endpoints. Individual controls remain independent. Membership changes can end case acknowledgements and release unstarted batch reservations. See [opt-in exact batch delivery](EXACT-BATCH-DELIVERY.md).

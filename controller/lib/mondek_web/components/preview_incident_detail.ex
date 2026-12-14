@@ -63,7 +63,10 @@ defmodule MondekWeb.PreviewIncidentDetail do
         <.severity :if={@incident["health"]} health={@incident["health"]} />
         <.incident_state
           status={@incident["status"]}
-          acknowledged={Monitoring.acknowledgement_active?(@incident, @now)}
+          acknowledged={
+            Monitoring.acknowledgement_active?(@incident, @now) &&
+              !@incident["partial_acknowledgement"]
+          }
         />
       </div>
       <p :if={Mondek.Incident.provisional_recovery?(@incident)} class="preview-caption">
@@ -75,11 +78,25 @@ defmodule MondekWeb.PreviewIncidentDetail do
         class="preview-acknowledged-section"
         aria-label="Incident acknowledgement"
       >
-        <strong>Acknowledged {if @incident["acknowledged_until"],
+        <strong>{if @incident["partial_acknowledgement"],
+          do: "Partially acknowledged",
+          else: "Acknowledged"} {if @incident["acknowledged_until"],
           do: "until " <> time(@incident["acknowledged_until"]),
           else: "until incident ends"}</strong>
         <p>{@incident["acknowledgement_note"]}</p>
-        <p class="preview-caption">Failure notifications are held. This incident remains open.</p>
+        <p :if={@kind == "loss"} class="preview-caption">
+          {@incident["covered_count"]} of {@incident["member_count"]} current interruptions acknowledged. {if @incident[
+                                                                                                                "acknowledgement_scope"
+                                                                                                              ] ==
+                                                                                                                "episode",
+                                                                                                              do:
+                                                                                                                "Includes future interruptions in this incident.",
+                                                                                                              else:
+                                                                                                                "New interruptions can still alert."}
+        </p>
+        <p :if={@kind != "loss"} class="preview-caption">
+          Failure notifications are held. This incident remains open.
+        </p>
       </aside>
       <dl :if={@incident} class="preview-incident-facts">
         <div>
@@ -610,6 +627,7 @@ defmodule MondekWeb.PreviewIncidentDetail do
         </.dynamic_tag>
         <p>
           {loss_reason(member["knowledge"])}
+          <span :if={member["acknowledged"]}> · Acknowledged</span>
           <span :if={member["since_at"]}>· Since {time(member["since_at"])}</span>
         </p>
         <p class="preview-caption">

@@ -243,6 +243,11 @@ defmodule MondekWeb.Router do
     post "/runner/observations", API.V1.RunnerController, :observations
     put "/assignments/:id/configuration", API.V1.AssignmentsController, :save
     post "/notifications/:id/retry", API.V1.NotificationsController, :retry_notification
+
+    post "/incidents/monitoring-loss/:id/acknowledge",
+         API.V1.IncidentsController,
+         :acknowledge_loss
+
     post "/incidents/health/:id/acknowledge", API.V1.IncidentsController, :acknowledge
   end
 end

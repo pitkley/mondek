@@ -8,6 +8,8 @@ The Overview’s **Incidents** card shows separate, always-visible **Unacknowled
 
 The browser tab’s favicon badge counts open, unacknowledged incidents, including monitoring-loss incidents. The badge disappears when that count reaches zero.
 
+For [monitoring loss](MONITORING-LOSS.md#acknowledgement-and-maintenance), the default covers all current interruptions, including results on other pages. New interruptions can alert independently. **Change scope** lets you select individual results or include future losses during this incident.
+
 ## Temporary recovery during flapping
 
 An individual incident stays open through brief OK readings during [flapping](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings), including an OK that first triggers detection. An acknowledged Critical that alternates between OK and Critical stays in **Acknowledged** across restarts. The result shows the latest measurement. The incident keeps its last failing severity and impacts so you can see what the acknowledgement covers. A temporary recovery or return to failure changes the attention revision, so review an outstanding edit again.

@@ -117,11 +117,11 @@ defmodule MondekWeb.MonitoringIncidentsLiveTest do
     assert has_element?(view, "#preview-loss-evidence", "Runner contact overdue")
   end
 
-  test "acknowledgement covers later scope losses and refresh never extends its timed expiry" do
+  test "acknowledgement covers current interruptions and refresh never extends its timed expiry" do
     record = incident()
     member(record, 1)
     {:ok, view, _} = live(build_conn(), path(record))
-    assert has_element?(view, "#preview-incident-ack-form", "including results added later")
+    assert has_element?(view, "#preview-incident-ack-form", "New interruptions can still alert")
 
     view
     |> form("#preview-incident-ack-form", note: "Waiting for network repair")
@@ -156,7 +156,8 @@ defmodule MondekWeb.MonitoringIncidentsLiveTest do
       reviewed_monitoring_acknowledgement_fixture(
         record.id,
         %{"mode" => "until_incident_ends", "revision" => 0, "attention_revision" => 1},
-        "Another operator"
+        "Another operator",
+        Monitoring.now()
       )
 
     view |> form("#preview-incident-ack-form") |> render_submit()
@@ -207,7 +208,8 @@ defmodule MondekWeb.MonitoringIncidentsLiveTest do
       reviewed_monitoring_acknowledgement_fixture(
         record.id,
         %{"mode" => "until_incident_ends", "revision" => 0, "attention_revision" => 1},
-        "Investigating"
+        "Investigating",
+        Monitoring.now()
       )
 
     {:ok, view, _} = live(build_conn(), path(record))
@@ -256,6 +258,58 @@ defmodule MondekWeb.MonitoringIncidentsLiveTest do
     refute MondekWeb.BrowserNavigation.return_path("https://other.invalid" <> path(record))
     {:ok, safe, _} = live(build_conn(), path(record) <> "?return_to=//other.invalid/runners")
     refute render(safe) =~ "href=\"//other.invalid"
+  end
+
+  test "selected interruptions survive paging without adding unseen rows" do
+    record = incident(%{member_count: 27})
+    for index <- 1..27, do: member(record, index)
+    [first | _] = rows = Repo.all(from g in MonitoringGap, order_by: g.key)
+    last = List.last(rows)
+    {:ok, view, _} = live(build_conn(), path(record))
+    selector = "#preview-incident-ack-form"
+    view |> form(selector, scope: "selected") |> render_change()
+    view |> form(selector, gap_ids: [first.identity]) |> render_change()
+    view |> element("nav[aria-label='Affected result pages'] a", "Next") |> render_click()
+    assert has_element?(view, "#preview-loss-scope input[type=hidden][value='#{first.identity}']")
+    view |> form(selector, gap_ids: [first.identity, last.identity]) |> render_submit()
+    assert Repo.reload!(record).covered_gap_ids == [first.identity, last.identity]
+    assert has_element?(view, ".preview-acknowledged-section", "2 of 27")
+  end
+
+  test "partial controls agree between the flyover, full page and HTTP API" do
+    record = incident(%{member_count: 2})
+    first = member(record, 1)
+    member(record, 2)
+    api = "/api/v1/incidents/monitoring-loss/#{record.id}"
+    data = get(build_conn(), api) |> json_response(200) |> Map.fetch!("data")
+    assert hd(data["members"]["items"])["gap_id"] == first.identity
+
+    params = %{
+      "scope" => "selected",
+      "mode" => "until_incident_ends",
+      "revision" => 0,
+      "attention_revision" => 1,
+      "gap_ids" => [first.identity]
+    }
+
+    submit = fn ->
+      build_conn()
+      |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> post(api <> "/acknowledge", Jason.encode!(params))
+    end
+
+    saved = submit.() |> json_response(200)
+    assert saved["partial_acknowledgement"]
+    assert saved["covered_count"] == 1
+    refute saved["acknowledgement_active"]
+    assert json_response(submit.(), 409)
+
+    for url <- ["/incidents/loss/#{record.id}", path(record)] do
+      {:ok, view, _} = live(build_conn(), url)
+      assert has_element?(view, ".preview-acknowledged-section", "1 of 2 current interruptions")
+      assert has_element?(view, "#preview-loss-scope:not([open]) summary", "Change scope")
+      assert has_element?(view, "#preview-incident-ack-form", "New interruptions can still alert")
+    end
   end
 
   defp path(record), do: "/incidents/loss/#{record.id}/full"

@@ -1,6 +1,8 @@
 # Unreleased
 
-Individual incidents now keep their ID and [acknowledgement](ACKNOWLEDGEMENTS.md#temporary-recovery-during-flapping) across temporary recoveries during flapping. Overview and Incidents distinguish a healthy reading from the last failure. Existing closed incidents stay closed. API clients should handle the new [temporary recovery event](HTTP-API.md) and renewed failures on the same ID. No database migration or SDK change is required.
+Individual incidents now keep their ID and [acknowledgement](ACKNOWLEDGEMENTS.md#temporary-recovery-during-flapping) across temporary recoveries during flapping. Overview and Incidents distinguish a healthy reading from the last failure. Existing closed incidents stay closed. API clients should handle the new [temporary recovery event](HTTP-API.md) and renewed failures on the same ID. Flapping continuity requires no schema or SDK changes.
+
+New [monitoring-loss acknowledgements](MONITORING-LOSS.md#acknowledgement-and-maintenance) cover all current interruptions by default. **Change scope** offers individual selection or whole-incident coverage. Existing acknowledgements retain their previous scope through the [startup migration](UPGRADING.md).
 
 # Mondek 0.0.15
 

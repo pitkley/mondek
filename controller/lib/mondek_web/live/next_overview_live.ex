@@ -1198,7 +1198,11 @@ defmodule MondekWeb.NextOverviewLive do
             </td>
             <td class="pf-v6-c-table__td" data-label="Acknowledgement">
               <span title={if row.acknowledged, do: row.acknowledgement_label}>
-                {if row.acknowledged, do: "Acknowledged", else: "Unacknowledged"}
+                {cond do
+                  row.partial -> "Partially acknowledged"
+                  row.acknowledged -> "Acknowledged"
+                  true -> "Unacknowledged"
+                end}
               </span>
             </td>
           </tr>

@@ -146,6 +146,14 @@ defmodule MondekWeb.NavigationLiveTest do
     loss = loss("Unacknowledged collection", now)
     held = loss("Acknowledged collection", now)
 
+    Repo.insert!(%Mondek.MonitoringGap{
+      key: held.source_id,
+      scope_key: held.scope_key,
+      details: %{"key" => held.source_id},
+      since_at: now,
+      ready_at: now
+    })
+
     assert {:ok, _} =
              reviewed_monitoring_acknowledgement_fixture(held.id, 3600, "Known issue", now)
 
