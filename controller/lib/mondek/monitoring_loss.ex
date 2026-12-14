@@ -653,10 +653,52 @@ defmodule Mondek.MonitoringLoss do
     wake!(incident.id)
 
     if Mondek.NotificationDelivery.enabled?() do
-      for original <- Mondek.NotificationOwnership.attempted(:monitoring_incident_id, incident.id) do
-        occurrence!(incident, "resolved", at, original)
+      originals = Mondek.NotificationOwnership.attempted(:monitoring_incident_id, incident.id)
+
+      if originals != [] do
+        current = Mondek.NotificationOwnership.current()
+
+        changed? =
+          Repo.exists?(
+            from o in Occurrence,
+              where: o.monitoring_incident_id == ^incident.id and o.kind == "firing",
+              where: fragment("mondek_recipient(?,?)", o.destination, o.payload) != ^current
+          )
+
+        for original <- originals do
+          snapshot = if changed?, do: terminal_snapshot(incident, original), else: incident
+          occurrence!(snapshot, "resolved", at, original)
+        end
       end
     end
+  end
+
+  # The incident's final membership can belong to a different destination.
+  # Use only the last batch attempted for this recipient and evidence for
+  # those members. Leave the incident's own history unchanged.
+  defp terminal_snapshot(incident, original) do
+    members = original.payload["member_snapshot"] || []
+    key = if incident.scope_kind == "runner", do: "stream_id", else: "coverage_id"
+    # A result can lose monitoring again during the same incident. Match
+    # the interruption before selecting evidence, which only names the result.
+    final_gaps = MapSet.new(incident.member_snapshot, &{&1[key], &1["since_at"]})
+
+    ids =
+      for member <- members,
+          id = member[key],
+          since = member["since_at"],
+          MapSet.member?(final_gaps, {id, since}),
+          into: MapSet.new(),
+          do: id
+
+    evidence = Enum.filter(incident.closing_evidence || [], &MapSet.member?(ids, &1[key]))
+
+    %{
+      incident
+      | member_snapshot: members,
+        member_count: original.payload["member_count"] || length(members),
+        closing_evidence: evidence
+    }
   end
 
   defp occurrence!(incident, kind, at, original \\ nil) do
