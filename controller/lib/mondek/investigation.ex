@@ -21,7 +21,7 @@ defmodule Mondek.Investigation do
   @identity ~w(id assignment_id result_key label check_label runner_id runner_label source_id source_key source_revision definition_revision environment environment_label retired retirement_reason params_owner desired_generation authorized_generation prepared_generation active_generation observed_generation check_group condition qualification predecessor_stream_id)
   @current ~w(value health knowledge summary source_at confirmed_observation_id confirmed_generation confirmed_session_id confirmed_evaluated_at observation_id session_id generation started_at evaluated_at received_at complete diagnostic execution_summary reported_health reported_source_at)
   @incident ~w(acknowledgement_revision attention_revision acknowledgement_mode acknowledged_until acknowledgement_note id incident_kind condition_incident_id assignment_id stream_id result_key environment label health status opened_at closed_at closure_reason opening_observation_id latest_observation_id latest_failure_observation_id closing_observation_id opening_generation scope_kind source_id runner_id member_count)
-  @member ~w(key stream_id assignment_id label source_id environment knowledge observation_id source_at coverage_id runner_id since_at ready_at)
+  @member ~w(gap_id acknowledged key stream_id assignment_id label source_id environment knowledge observation_id source_at coverage_id runner_id since_at ready_at)
 
   def read(fun) do
     Repo.transaction(fn ->
@@ -434,7 +434,14 @@ defmodule Mondek.Investigation do
   end
 
   def incident_summary(i, kind) do
-    Map.take(i, @incident)
+    fields =
+      if kind == "monitoring_loss",
+        do:
+          @incident ++
+            ~w(acknowledgement_scope acknowledgement_active covered_count partial_acknowledgement),
+        else: @incident
+
+    Map.take(i, fields)
     |> Map.merge(%{
       "kind" => kind,
       "incident_type" =>

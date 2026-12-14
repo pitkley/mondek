@@ -22837,12 +22837,45 @@
                           "type": "string"
                         },
                         "members": {
-                          "allOf": [
-                            {
-                              "$ref": "#/components/schemas/JSONValue"
+                          "additionalProperties": false,
+                          "properties": {
+                            "affected_total": {
+                              "type": "integer"
+                            },
+                            "items": {
+                              "items": {
+                                "$ref": "#/components/schemas/LossMember"
+                              },
+                              "type": "array"
+                            },
+                            "mode": {
+                              "enum": [
+                                "live",
+                                "retained_snapshot"
+                              ],
+                              "type": "string"
+                            },
+                            "page": {
+                              "type": "integer"
+                            },
+                            "page_size": {
+                              "type": "integer"
+                            },
+                            "total": {
+                              "type": "integer"
+                            },
+                            "truncated": {
+                              "type": "boolean"
                             }
+                          },
+                          "required": [
+                            "mode",
+                            "items",
+                            "total",
+                            "page",
+                            "page_size"
                           ],
-                          "nullable": true
+                          "type": "object"
                         },
                         "label": {
                           "nullable": true,
