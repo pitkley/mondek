@@ -60,6 +60,20 @@ defmodule Mondek.NotificationBehavior do
         recipient(inspection, at, scope, key, label)
       end
 
+    # Recipient-specific lookups can read 100 historical rows each. Only
+    # their latest messages need event summaries, often for the same event.
+    missing = for %{latest: %{id: id, delivery_events: nil}} <- recipients, do: id
+    events = Mondek.NotificationEventInspection.for_occurrences(missing, at, :summary)
+
+    recipients =
+      Enum.map(recipients, fn
+        %{latest: %{id: id, delivery_events: nil}} = recipient ->
+          put_in(recipient, [:latest, :delivery_events], Map.get(events, id, []))
+
+        recipient ->
+          recipient
+      end)
+
     %{recipients: recipients}
   end
 
@@ -178,7 +192,7 @@ defmodule Mondek.NotificationBehavior do
           order_by: [desc: o.inserted_at, desc: o.id],
           limit: 100
       )
-      |> Monitoring.inspect_occurrences(at)
+      |> Monitoring.inspect_occurrences(at, :without_events)
     else
       local
     end
@@ -222,7 +236,7 @@ defmodule Mondek.NotificationBehavior do
         order_by: [desc: o.inserted_at, desc: o.attention_revision, desc: o.id],
         limit: 1
     )
-    |> Monitoring.inspect_occurrences(at)
+    |> Monitoring.inspect_occurrences(at, :without_events)
   end
 
   defp case_controls(nil, _), do: []
@@ -355,7 +369,7 @@ defmodule Mondek.NotificationBehavior do
       at: o["inserted_at"],
       status: o["status"],
       reason: reason,
-      delivery_events: o["delivery_events"] || []
+      delivery_events: o["delivery_events"]
     }
   end
 
