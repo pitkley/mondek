@@ -116,6 +116,18 @@ defmodule Mondek.NotificationActivationTest do
     end
   end
 
+  test "health also bounds a stalled query on an established connection" do
+    capture_log(fn ->
+      Repo.transaction(fn ->
+        Repo.query!("LOCK TABLE notification_activation IN ACCESS EXCLUSIVE MODE")
+        probe = Task.async(fn -> json_response(get(build_conn(), "/health"), 503) end)
+        assert Task.await(probe, 2500)["error"]["code"] == "unavailable"
+      end)
+    end)
+
+    assert json_response(get(build_conn(), "/health"), 200)
+  end
+
   test "legacy mode activates on every restart, including pause and SMTP edits" do
     connect()
 
