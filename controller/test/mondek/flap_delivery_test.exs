@@ -96,6 +96,29 @@ defmodule Mondek.FlapDeliveryTest do
   end
 
   @tag :tmp_dir
+  test "a temporary recovery counts only receivers owed a message", %{tmp_dir: dir} do
+    receivers(dir)
+    :ok = FlappingPolicy.save("observe", 0)
+    for {h, t} <- Enum.with_index(~w(WARN OK WARN OK)), do: notices(h, t)
+    [a, _b] = notices("WARN", 4)
+    assert :ok = send_to(a)
+    [recovery] = notices("OK", 5)
+    assert :ok = send_to(recovery)
+
+    now = DateTime.add(at(), 5)
+    [event] = Mondek.NotificationEventInspection.for_occurrences([recovery.id], now)[recovery.id]
+    [row] = Monitoring.inspect_occurrences([recovery], now)
+    assert row["delivery_events"] == [Map.delete(event, "destinations")]
+    assert event["total"] == 1
+    assert event["summary"] == "1 of 1 delivered · 1 skipped"
+
+    assert [
+             %{"id" => "a", "status" => "delivered"},
+             %{"id" => "b", "status" => "skipped", "messages" => []}
+           ] = event["destinations"]
+  end
+
+  @tag :tmp_dir
   test "acceptance, eligibility preview, retries and final stability belong to each receiver", %{
     tmp_dir: dir
   } do

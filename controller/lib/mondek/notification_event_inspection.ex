@@ -306,7 +306,7 @@ defmodule Mondek.NotificationEventInspection do
   defp event(id, targets, mode) do
     counts = Enum.frequencies_by(targets, & &1["status"])
     delivered = Map.get(counts, "delivered", 0)
-    total = length(targets)
+    total = length(targets) - Map.get(counts, "skipped", 0)
     extras = for status <- @order, count = counts[status], do: "#{count} #{status}"
     summary = Enum.join(["#{delivered} of #{total} delivered" | extras], " · ")
     event = %{"id" => id, "summary" => summary, "total" => total, "delivered" => delivered}
