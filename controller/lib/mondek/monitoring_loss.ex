@@ -10,6 +10,7 @@ defmodule Mondek.MonitoringLoss do
     Monitoring,
     MonitoringGap,
     MonitoringMembership,
+    NotificationObligation,
     MonitoringIncident,
     Assignment,
     ResultStream,
@@ -559,6 +560,7 @@ defmodule Mondek.MonitoringLoss do
         case Enum.split_with(ids, &MapSet.member?(covered, &1)) do
           {[_ | _] = held, [_ | _] = free} ->
             Monitoring.change(notice, %{status: "superseded"})
+            discard_stale_members!(notice, incident, ids)
 
             updated =
               Monitoring.change(owner, %{attention_revision: owner.attention_revision + 2})
@@ -720,7 +722,38 @@ defmodule Mondek.MonitoringLoss do
     }
   end
 
+  defp discard_stale_members!(notice, incident, live_ids) do
+    ended =
+      MapSet.difference(MapSet.new(MonitoringMembership.named_ids(notice)), MapSet.new(live_ids))
+
+    if MapSet.size(ended) > 0,
+      do: MonitoringMembership.discard_ended!(incident, MapSet.to_list(ended))
+  end
+
+  @doc false
+  def replace_message!(previous, incident, gaps, at) do
+    ids = Enum.map(gaps, & &1.identity)
+    Monitoring.change(previous, %{status: "superseded"})
+
+    snapshot = %{
+      incident
+      | attention_revision: previous.attention_revision,
+        member_snapshot: Enum.map(Enum.take(gaps, @snapshot_limit), &member/1),
+        member_count: length(ids)
+    }
+
+    successor = insert_message!(snapshot, "firing", at, previous, ids, previous)
+    NotificationObligation.transfer!(previous, successor)
+    discard_stale_members!(previous, incident, ids)
+    successor
+  end
+
   defp occurrence!(incident, kind, at, original, ids) do
+    notice = insert_message!(incident, kind, at, original, ids, nil)
+    Monitoring.enqueue_notification!(notice.id, notice.destination)
+  end
+
+  defp insert_message!(incident, kind, at, original, ids, previous) do
     id = Ecto.UUID.generate()
 
     payload = %{
@@ -751,18 +784,22 @@ defmodule Mondek.MonitoringLoss do
         original
       )
 
-    Repo.insert!(%Occurrence{
-      id: id,
-      monitoring_incident_id: incident.id,
-      kind: kind,
-      attention_revision: incident.attention_revision,
-      payload: payload,
-      destination: destination,
-      inserted_at: at
-    })
+    notice =
+      Repo.insert!(%Occurrence{
+        id: id,
+        obligation_id: previous && previous.obligation_id,
+        message_version: if(previous, do: previous.message_version + 1, else: 1),
+        gate_revision: if(previous, do: previous.gate_revision, else: 0),
+        monitoring_incident_id: incident.id,
+        kind: kind,
+        attention_revision: incident.attention_revision,
+        payload: payload,
+        destination: destination,
+        inserted_at: at
+      })
 
     MonitoringMembership.link!(id, ids)
-    Monitoring.enqueue_notification!(id, destination)
+    notice
   end
 
   defp closing_evidence(%{scope_kind: "runner"} = incident, _at) do
@@ -824,7 +861,7 @@ defmodule Mondek.MonitoringLoss do
     end
   end
 
-  def delivery_eligibility(o, incident, at) do
+  def delivery_eligibility(o, incident, at, mode \\ :inspect) do
     cond do
       o.status == "delivered" ->
         :delivered
@@ -838,7 +875,19 @@ defmodule Mondek.MonitoringLoss do
       true ->
         query = active_gaps(incident, at)
         gaps = Repo.all(MonitoringMembership.live(query, o))
-        if gaps == [], do: :superseded, else: delivery_holds(gaps, incident, at)
+        decision = if gaps == [], do: :superseded, else: delivery_holds(gaps, incident, at)
+
+        if mode == :dispatch and decision == :eligible and o.status == "pending" and
+             not NotificationObligation.attempted?(o.id) do
+          # Never infer the contents of an unlinked legacy notice.
+          named = MonitoringMembership.named_ids(o)
+
+          if named != [] and MapSet.new(named) != MapSet.new(gaps, & &1.identity),
+            do: {:replace, gaps},
+            else: :eligible
+        else
+          decision
+        end
     end
   end
 

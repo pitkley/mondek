@@ -82,6 +82,15 @@ defmodule Mondek.MonitoringMembership do
           (g.notice_revision == ^notice.attention_revision and not exists(subquery(members)))
   end
 
+  def named_ids(notice) do
+    Repo.all(
+      from m in MonitoringNoticeMember,
+        where: m.occurrence_id == ^notice.id and not is_nil(m.position),
+        order_by: m.position,
+        select: m.gap_id
+    )
+  end
+
   # Only explicit membership can authorize a split. Legacy revisions
   # remain usable as retry gates, never as proof of the original scope.
   def groups(query, pending) do

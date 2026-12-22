@@ -4,7 +4,7 @@ defmodule Mondek.NotificationWorker do
   @moduledoc "Durable at-least-once notification delivery; an attempt starts before external I/O."
   use Oban.Worker, queue: :notifications, max_attempts: 100
   import Ecto.Query
-  alias Mondek.{Repo, Monitoring, Conditions, Occurrence, Attempt}
+  alias Mondek.{Repo, Monitoring, MonitoringLoss, Conditions, Occurrence, Attempt}
 
   @impl Oban.Worker
   def timeout(_job), do: :timer.minutes(1)
@@ -75,12 +75,20 @@ defmodule Mondek.NotificationWorker do
             {occurrence, :delivery_disabled}
 
           match?({:replace, _}, eligibility) ->
-            {:replace, member} = eligibility
+            {:replace, evidence} = eligibility
             Mondek.CorrelationDelivery.release_pending!(occurrence.id)
 
             case Mondek.CorrelationDelivery.inspect_gate(occurrence, at) do
               :eligible ->
-                next = Conditions.replace_message!(occurrence, context.incident, member, at)
+                next =
+                  case context.kind do
+                    :condition ->
+                      Conditions.replace_message!(occurrence, context.incident, evidence, at)
+
+                    :monitoring ->
+                      MonitoringLoss.replace_message!(occurrence, context.incident, evidence, at)
+                  end
+
                 {next, Mondek.CorrelationDelivery.gate!(next, case_id, at)}
 
               gate ->
