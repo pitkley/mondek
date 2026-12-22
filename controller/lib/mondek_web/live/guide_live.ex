@@ -54,8 +54,7 @@ defmodule MondekWeb.GuideLive do
               <pre id="project-starter-example">{@starter}</pre>
               <p class="setup-sdk-note">
                 For an unreleased server, install its matching local SDK wheel with
-                <code>uv tool install '&lt;PATH_TO_SDK_WHEEL&gt;'</code>
-                instead of the first command.
+                <code>uv tool install '&lt;PATH_TO_SDK_WHEEL&gt;'</code> instead of the first command.
               </p>
               <p>
                 Edit <code>src/monitoring/app.py</code>

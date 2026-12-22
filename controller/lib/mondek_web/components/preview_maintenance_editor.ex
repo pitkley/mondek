@@ -321,8 +321,7 @@ defmodule MondekWeb.PreviewMaintenanceEditor do
                 <.link
                   navigate="/maintenance"
                   class="text-link"
-                >Inspect maintenance</.link>
-                for other saved windows.
+                >Inspect maintenance</.link> for other saved windows.
               </p>
               <p class="footnote space-top">
                 Overlaps are allowed. Ending one window leaves other windows and incident acknowledgements in effect.

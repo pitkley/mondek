@@ -22,8 +22,20 @@ defmodule MondekWeb.MultipartLimitsTest do
     assert conn.body_params == %{"note" => "Hello"}
   end
 
+  test "file parts cannot add a separate upload allowance" do
+    body =
+      "--test-boundary\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"test.txt\"\r\n\r\nx\r\n--test-boundary--\r\n"
+
+    assert %{halted: true, status: 413} = parse(body, 256)
+  end
+
   defp parse(body, limit) do
-    options = MondekWeb.API.Parsers.init(parsers: [:multipart], pass: ["*/*"], length: limit)
+    options =
+      MondekWeb.API.Parsers.init(
+        parsers: [{:multipart, file_length: 0}],
+        pass: ["*/*"],
+        length: limit
+      )
 
     conn(:post, "/api/v1/runner/control", body)
     |> put_req_header("content-type", "multipart/form-data; boundary=test-boundary")

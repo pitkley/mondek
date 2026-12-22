@@ -236,11 +236,10 @@ defmodule MondekWeb.RunnersLive do
           <div id="runner-fleet-summary" class="runner-summary" aria-label="Overall runner fleet">
             <span><strong>{@counts["total"] || 0}</strong> registered</span><span><strong>{@counts[
               "recent"
-            ] || 0}</strong>
-            recent contact</span><span><strong>{@counts["overdue"] || 0}</strong> contact overdue</span><span><strong>{@counts[
+            ] || 0}</strong> recent contact</span><span><strong>{@counts["overdue"] || 0}</strong>
+            contact overdue</span><span><strong>{@counts[
               "issues"
-            ] || 0}</strong>
-            with measurement gaps</span>
+            ] || 0}</strong> with measurement gaps</span>
           </div>
           <p class="runner-section-note">
             Installation-wide counts. Contact confirms communication; fresh results confirm collection.

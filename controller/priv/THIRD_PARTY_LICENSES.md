@@ -2291,11 +2291,11 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-## hex:phoenix_live_view 1.2.16
+## hex:phoenix_live_view 1.2.18
 
 License: (MIT). Scope: controller.
 
-Source: https://repo.hex.pm/tarballs/phoenix_live_view-1.2.16.tar (sha256:791e7a36c8c3288366362f515a2fe52e561a31fcb20ea6e1e8c12e108028ed5d)
+Source: https://repo.hex.pm/tarballs/phoenix_live_view-1.2.18.tar (sha256:c9f00643b82eb62ffb5c97f2c95ddfb79a1114aebc89d811e04672d2a78a1cbf)
 
 ### LICENSE.md
 
@@ -2390,11 +2390,11 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-## hex:plug 1.20.4
+## hex:plug 1.21.0
 
 License: (Apache-2.0). Scope: controller.
 
-Source: https://repo.hex.pm/tarballs/plug-1.20.4.tar (sha256:96ee42c0b8b35bcb14e3e65afb85abe9bb7745a8576e8c602802bbb01e5acf72)
+Source: https://repo.hex.pm/tarballs/plug-1.21.0.tar (sha256:eca731ea114a05e34e78fe6f8ecf08fb1b7327cb9a93d009262ce13f5a3412e5)
 
 ### LICENSE
 
@@ -2438,11 +2438,11 @@ Copyright (c) 2018 Plataformatec.
   limitations under the License.
 ```
 
-## hex:postgrex 0.22.4
+## hex:postgrex 0.23.1
 
 License: (Apache-2.0). Scope: controller.
 
-Source: https://repo.hex.pm/tarballs/postgrex-0.22.4.tar (sha256:4aae45a2d60e35b04eea2602440be152fae332901f1fc7a60fc7cb7f0f9a9c5a)
+Source: https://repo.hex.pm/tarballs/postgrex-0.23.1.tar (sha256:d5adcb6f280774565537e958cbc8175686ce73e75c19446f2a90d55a035b232e)
 
 ### README.md#license
 
