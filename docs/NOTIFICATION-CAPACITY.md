@@ -2,7 +2,7 @@
 
 ## Decision
 
-Use independent Oban queues. Keep four slots for the single active destination, two for deliverable historical work and one for control work. Case-only reconciliation and unavailable work require no receiver I/O. Both native and case batch sends use the receiver's capacity. Oban owns execution, retry and rescue. The scheduler signals the queues of the actual jobs it releases.
+Use independent Oban queues. Keep four slots for the single active destination, two for deliverable historical work, one for paused or unavailable deliveries and one dedicated to case reconciliation. The last two queues perform no receiver I/O. Separating them lets expired case acknowledgements end while blocked deliveries wait for rechecks. Both native and case batch sends use the receiver's capacity. Oban owns execution, retry and rescue. The scheduler signals the queues of the actual jobs it releases.
 
 For future file-based fan-out, use two slots per active destination when several are active. Retain four for a sole active destination and allow two per draining endpoint with outstanding work. Requalify those limits with real multi-destination transactions before enabling them. A saturated destination can still delay itself. Limits apply per controller.
 
@@ -50,6 +50,10 @@ Three runs per layout used one 12-connection pool and a real runner ingestion pa
 
 The barrier releases all stalled calls together. At 32 or more calls every receiver is occupied, so even the probe waits for its own queue. This profile uses synthetic delivery jobs with a database round trip after I/O. It models polling cadence without case owner locks. Overlap doubles producers sharing one pool. It exercises capacity pressure only. Running multiple active controllers remains unsupported.
 
+### Case reconciliation behind blocked work
+
+The admission profile queues 2,000 native jobs, waits for a verified hold, then enqueues reconciliation of an expired case acknowledgement. With a removed webhook the case job reached selection in 12.3 ms. With delivery off it took 7.5 ms. In both local runs the acknowledgement ended with 1,997 deliveries still queued. These are individual samples. A dedicated queue removes competition for slots, while database locks and other case jobs can still delay reconciliation.
+
 ## Targets for the next qualification
 
-With a running scheduler and free capacity at the healthy destination, aim for a first call within 250 ms of eligibility under the timed workload and within two seconds of enqueue for the cold backlog. Exclude held, retry-delayed and abandoned jobs from these targets. For the synchronized release workload require zero ingestion errors, per-run p95 ingestion below 50 ms and p95 checkout wait below 5 ms. Accept up to twice the four-slot drain time for a slow endpoint allocated two slots. Repeat with actual fan-out, including case locks, before rollout. Keep the four-slot single-destination behavior.
+With a running scheduler and free capacity at the healthy destination, aim for a first call within 250 ms of eligibility under the timed workload and within two seconds of enqueue for the cold backlog. Exclude held, retry-delayed and abandoned jobs from these targets. For the synchronized release workload require zero ingestion errors, per-run p95 ingestion below 50 ms and p95 checkout wait below 5 ms. Accept up to twice the four-slot drain time for a slow endpoint allocated two slots. One reporter and a database round trip after each simulated delivery did not saturate the pool. Treat the 34-slot limit as provisional. Repeat with concurrent reporters, actual fan-out and case locks. Check for measurable checkout contention against an idle baseline and increase offered load if necessary before drawing conclusions about pool capacity. Keep the four-slot single-destination behavior.

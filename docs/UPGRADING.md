@@ -8,7 +8,7 @@ The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATIO
 
 ## Notification queue handover
 
-Stop the previous controller and its workers before starting the new build. Run one active controller. After migrations and before starting Oban, the controller reassigns waiting notification jobs in pages of 100. This can add startup time for a large backlog. It preserves job IDs, states, schedules, attempt counts and frozen delivery addresses. Restarting repeats the assignment safely. Oban still rescues interrupted executions. Workers recheck queue ownership before delivery.
+Stop the previous controller and its workers before starting the new build. Run one active controller. After migrations and before starting Oban, the controller reassigns waiting notification jobs in pages of 100. This can add startup time for a large backlog. It preserves job IDs, states, schedules, attempt counts and frozen delivery addresses. Restarting repeats the assignment safely. Startup also moves interrupted case reconciliation jobs to the dedicated case queue without releasing them early. Oban still rescues interrupted executions. Workers recheck queue ownership before delivery.
 
 A rollback to a build without the new queues requires restoring the corresponding database backup. That build only consumes the original notification queue.
 

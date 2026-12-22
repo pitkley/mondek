@@ -3,7 +3,8 @@
 defmodule Mondek.NotificationQueues do
   @moduledoc """
   Keep the active receiver's four slots independent of historical deliveries
-  and reconciliation. Queue names never contain operator or receiver input.
+  and blocked retries. Case reconciliation has its own slot so blocked work
+  cannot queue ahead of it. Queue names never contain receiver input.
   """
   import Ecto.Query
   alias Mondek.{CorrelationBatch, NotificationDelivery, Occurrence, Repo}
@@ -19,7 +20,7 @@ defmodule Mondek.NotificationQueues do
     :ignore
   end
 
-  def queue(%{"case_id" => _}), do: :notification_control
+  def queue(%{"case_id" => _}), do: :notification_cases
   def queue(%{"batch_id" => id}), do: lookup(CorrelationBatch, id)
   def queue(%{"occurrence_id" => id}), do: lookup(Occurrence, id)
 
@@ -70,13 +71,23 @@ defmodule Mondek.NotificationQueues do
     end
   end
 
-  # Run before Oban starts. Only change queue metadata. Leave executing jobs
-  # to Lifeline and check their assignment again after rescue.
+  # Only change queue metadata before Oban starts. Include interrupted
+  # case reconciliations so Lifeline rescues them on the dedicated queue.
+  # No execution is released early. Delivery workers recheck after rescue.
+  defp movable do
+    from j in Oban.Job,
+      where:
+        j.worker in @workers and
+          (j.state in @waiting or
+             (j.state == "executing" and j.worker == "Mondek.CorrelationDeliveryWorker" and
+                not is_nil(fragment("?->>'case_id'", j.args))))
+  end
+
   def reassign(cursor \\ 0) do
     jobs =
       Repo.all(
-        from j in Oban.Job,
-          where: j.worker in @workers and j.state in @waiting and j.id > ^cursor,
+        from j in movable(),
+          where: j.id > ^cursor,
           order_by: j.id,
           limit: 100,
           select: %{id: j.id, args: j.args, queue: j.queue}
@@ -87,17 +98,21 @@ defmodule Mondek.NotificationQueues do
       batches = assignments(CorrelationBatch, for(%{args: %{"batch_id" => id}} <- jobs, do: id))
 
       jobs
-      |> Enum.group_by(fn %{args: args} ->
-        target =
-          native[args["occurrence_id"]] || batches[args["batch_id"]] || :notification_control
+      |> Enum.group_by(fn
+        %{args: %{"case_id" => _} = args} ->
+          Atom.to_string(queue(args))
 
-        Atom.to_string(target)
+        %{args: args} ->
+          target =
+            native[args["occurrence_id"]] || batches[args["batch_id"]] || :notification_control
+
+          Atom.to_string(target)
       end)
       |> Enum.each(fn {target, group} ->
         ids = for job <- group, job.queue != target, do: job.id
 
         if ids != [] do
-          Repo.update_all(from(j in Oban.Job, where: j.id in ^ids and j.state in @waiting),
+          Repo.update_all(from(j in movable(), where: j.id in ^ids),
             set: [queue: target]
           )
         end
