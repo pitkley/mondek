@@ -33,6 +33,15 @@ defmodule NotificationQueueProbe do
 
   def run do
     :test = Mix.env()
+    slots = System.get_env("SLOW_SLOTS", "4") |> String.to_integer()
+    true = slots in 2..4
+    cap = System.get_env("FAIR_CAP", "0") |> String.to_integer()
+    true = cap == 0 or (slots == 4 and cap in [2, 3])
+    fast_queue = if slots == 4, do: :notifications, else: :healthy
+
+    queues =
+      if slots == 4, do: [notifications: 4], else: [notifications: slots, healthy: 4 - slots]
+
     Logger.configure(level: :warning)
     Process.register(self(), __MODULE__)
     nil = Process.whereis(Repo)
@@ -59,26 +68,36 @@ defmodule NotificationQueueProbe do
         fn _ ->
           Ecto.Migrator.run(Repo, :up, all: true, log: false)
           # Cold start with a backlog and a simulated abandoned execution.
-          for n <- 1..40, do: insert("slow-#{n}", slow)
-          insert("healthy", fast)
-          abandoned = insert("abandoned", fast)
+          for n <- 1..40, do: insert("slow-#{n}", slow, :notifications)
+          insert("healthy", fast, fast_queue)
+          abandoned = insert("abandoned", fast, fast_queue)
 
           Repo.query!(
             "UPDATE oban_jobs SET state='executing',attempt=1,attempted_at=now()-interval '3 minutes' WHERE id=$1",
             [abandoned.id]
           )
 
+          if cap > 0, do: park_backlog(cap)
+
           opts = [
             repo: Repo,
-            queues: [notifications: 4],
+            queues: queues,
             plugins: [{Oban.Lifeline, rescue_after: 120_000}]
           ]
 
           {:ok, pid} = Oban.start_link(opts)
 
           try do
-            results = for _ <- 1..42, do: sample()
-            Oban.insert!(new(%{"label" => "idle", "port" => fast}))
+            results =
+              for _ <- 1..42 do
+                result = sample()
+                if cap > 0 and String.starts_with?(result.label, "slow-"), do: release_one()
+                result
+              end
+
+            true = length(Enum.uniq_by(results, & &1.label)) == 42
+            true = Enum.any?(results, &(&1.label == "abandoned" and &1.attempt == 2))
+            Oban.insert!(new(%{"label" => "idle", "port" => fast}, queue: fast_queue))
             IO.puts(Jason.encode!(results ++ [sample()]))
           after
             Supervisor.stop(pid)
@@ -93,8 +112,32 @@ defmodule NotificationQueueProbe do
     end
   end
 
-  defp insert(label, port) do
-    Repo.insert!(new(%{"label" => label, "port" => port}))
+  # Optimistic shared-cap prototype for this fixed workload. Only the slow
+  # receiver has a backlog. Admit its next job as each HTTP call completes.
+  # Production would also need durable fair selection and abandoned-slot repair.
+  defp park_backlog(cap) do
+    Repo.query!(
+      """
+      UPDATE oban_jobs SET state='scheduled', scheduled_at=now()+interval '1 day'
+      WHERE id IN (SELECT id FROM oban_jobs WHERE args->>'label' LIKE 'slow-%' ORDER BY id OFFSET $1)
+      """,
+      [cap]
+    )
+  end
+
+  defp release_one do
+    result =
+      Repo.query!("""
+      UPDATE oban_jobs SET state='available', scheduled_at=now()
+      WHERE id=(SELECT id FROM oban_jobs WHERE state='scheduled' ORDER BY id LIMIT 1)
+      """)
+
+    if result.num_rows == 1,
+      do: Oban.Notifier.notify(Oban, :insert, %{"queue" => "notifications"})
+  end
+
+  defp insert(label, port, queue) do
+    Repo.insert!(new(%{"label" => label, "port" => port}, queue: queue))
   end
 
   defp sample do
