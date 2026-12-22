@@ -1197,8 +1197,10 @@ defmodule Mondek.Monitoring do
   end
 
   defp recovery_targets(incident, {:closure, recovering?}) do
-    targets = Mondek.NotificationOwnership.recoveries(incident.id, :unresolved)
-    resolved = targets != [] and (not recovering? or Mondek.FlappingPolicy.mode() == "observe")
+    stability? = recovering? and Mondek.FlappingPolicy.mode() != "observe"
+    scope = if stability?, do: :stability, else: :unresolved
+    targets = Mondek.NotificationOwnership.recoveries(incident.id, scope)
+    resolved = targets != [] and not stability?
     {if(resolved, do: "resolved", else: :unattempted), targets}
   end
 

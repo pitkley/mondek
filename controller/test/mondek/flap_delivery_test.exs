@@ -629,6 +629,21 @@ defmodule Mondek.FlapDeliveryTest do
     assert deliver(final)["kind"] == "resolved"
   end
 
+  test "a delivered temporary OK does not redirect the final stability notice" do
+    :ok = FlappingPolicy.save("notify", 0)
+    first = start_flapping()
+    deliver(first)
+    temporary = sample("OK", 5)
+    deliver(temporary)
+    Application.put_env(:mondek, :webhook_url, first.destination <> "/other")
+    end_notice = sample("OK", 3700) || sample("OK", 3701)
+    assert end_notice.destination == first.destination
+    assert end_notice.kind == "flapping_ended"
+    assert Repo.get!(Mondek.NotificationObligation, temporary.id).purpose == "temporary_recovery"
+    assert Repo.get!(Mondek.NotificationObligation, end_notice.id).purpose == "flap_end"
+    assert Repo.get!(Mondek.NotificationObligation, first.id).boundary == "flap_start"
+  end
+
   test "observe does not duplicate a delivered temporary recovery at stability" do
     :ok = FlappingPolicy.save("observe", 0)
     deliver(start_flapping())

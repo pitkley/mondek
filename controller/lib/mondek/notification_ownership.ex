@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationOwnership do
   @moduledoc """
-  One frozen occurrence per recipient. An admitted native attempt can require a
+  One obligation per event and recipient. An admitted native attempt can require a
   terminal notice even if delivery was ambiguous. Exact batches own their own
   terminal receipts. Call under the native owner's lock when planning work.
   """
@@ -76,6 +76,18 @@ defmodule Mondek.NotificationOwnership do
     else
       []
     end
+  end
+
+  # An accepted temporary OK does not transfer the eventual stability
+  # boundary to whichever transport happens to be configured at closure.
+  def recoveries(id, :stability) do
+    from(o in Occurrence,
+      where:
+        o.incident_id == ^id and
+          o.kind in ["firing", "update", "flapping_started", "flapping_ended"],
+      where: fragment("?->'flapping'->>'health' IS DISTINCT FROM 'OK'", o.payload)
+    )
+    |> recipients()
   end
 
   def recoveries(id, scope) do
