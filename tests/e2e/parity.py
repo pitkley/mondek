@@ -115,6 +115,40 @@ class ParityAcceptance(SchemaEvolutionMixin, ParityTransportMixin, Acceptance):
             "controller_check_kind_changes": 0,
         }
 
+    def recovery_outcome(
+        self, recovered: dict, incident: dict, *, flapping: bool
+    ) -> dict:
+        detail = self.detail(recovered)
+        outcome = next(
+            item for item in detail["incidents"] if item["id"] == incident["id"]
+        )
+        if flapping:
+            assert outcome["status"] == "open"
+            assert outcome["closure_reason"] is None
+            assert outcome["closing_observation_id"] is None
+            notice = next(
+                row
+                for row in self.snapshot()["occurrences"]
+                if row["incident_id"] == incident["id"]
+                and row["kind"] == "flapping_recovery"
+            )
+            assert notice["status"] == "suppressed"
+            flap = notice["payload"]["flapping"]
+            assert flap["event"] == "active" and flap["health"] == "OK"
+            observation_id = outcome["latest_observation_id"]
+        else:
+            assert outcome["status"] == "closed"
+            assert outcome["closure_reason"] == "measured_recovery"
+            observation_id = outcome["closing_observation_id"]
+        evidence = next(
+            item for item in detail["evidence"] if item["id"] == observation_id
+        )
+        assert any(
+            result["key"] == recovered["result_key"] and result["health"] == "OK"
+            for result in evidence["payload"]["results"]
+        )
+        return outcome
+
     def local_files_and_processes(self) -> dict[str, Any]:
         target = "node:node-a/export"
         stream_id = self.stream(target)["id"]
@@ -135,24 +169,15 @@ class ParityAcceptance(SchemaEvolutionMixin, ParityTransportMixin, Acceptance):
                 f"{mode} export measured recovery", lambda: self.fresh(target)
             )
             assert recovered["id"] == stream_id
-            closed = self.eventually(
-                "export incident closes with measured evidence",
-                lambda: next(
-                    (
-                        item
-                        for item in self.detail(recovered)["incidents"]
-                        if item["id"] == incident["id"] and item["status"] == "closed"
-                    ),
-                    None,
-                ),
+            outcome = self.recovery_outcome(
+                recovered, incident, flapping=mode == "invalid"
             )
-            assert closed["closure_reason"] == "measured_recovery"
-            assert closed["closing_observation_id"]
             episodes.append(
                 {
                     "mode": mode,
                     "incident_id": incident["id"],
-                    "closing_observation_id": closed["closing_observation_id"],
+                    "closing_observation_id": outcome["closing_observation_id"],
+                    "status": outcome["status"],
                 }
             )
 
