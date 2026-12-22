@@ -15,7 +15,13 @@ config :mondek, MondekWeb.Endpoint,
 
 config :mondek, Oban,
   repo: Mondek.Repo,
-  queues: [notifications: 4, correlations: 2, provider_decisions: 2],
+  queues: [
+    notifications: 4,
+    notification_legacy: 2,
+    notification_control: 1,
+    correlations: 2,
+    provider_decisions: 2
+  ],
   plugins: [
     {Oban.Plugins.Pruner, max_age: 86_400},
     # Outlive the worker's one-minute execution limit, including database work.

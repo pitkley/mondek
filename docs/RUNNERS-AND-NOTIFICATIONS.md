@@ -47,6 +47,12 @@ The controller evaluates newly admitted fresh measurements with advancing origin
 
 See [result stability](RESULT-DETAIL.md#stability) for timelines and recent events.
 
+## Notification worker capacity
+
+The active destination retains four delivery slots. Two separate slots serve still-deliverable earlier destinations, including mail queued for a previous recipient through the current relay. One control slot handles case reconciliation and paused or unavailable work. Existing holds, retry budgets and transport expiry still apply. Restored destinations return to delivery queues on restart. A busy receiver can delay its own later notifications, and historical destinations share capacity with each other.
+
+These limits apply per controller. Stop the old instance before restarting with changed settings. See [queue handover](UPGRADING.md#notification-queue-handover).
+
 ## Turn delivery off
 
 Set `MONDEK_NOTIFICATION_ADAPTER=off` in the controller environment and recreate or restart it. For the packaged Compose recipe, set it in the environment Compose uses to interpolate `compose.yaml` (normally the installation's `.env`). The controller can start with delivery off without SMTP settings or a webhook secret. During startup it checks any supplied transport settings independently. Missing or invalid settings do not block startup while off. If a previously unavailable destination is restored and observed before its deadline, the worker clears that deadline without sending. Measurements, incident tracking and delivery history remain available.

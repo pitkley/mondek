@@ -25,7 +25,9 @@ defmodule Mondek.NotificationWorker do
 
   def backoff(%Oban.Job{attempt: attempt}), do: min(30, attempt * 2)
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"occurrence_id" => id}} = job) do
+  def perform(job), do: Mondek.NotificationQueues.dispatch(job, fn -> execute(job) end)
+
+  defp execute(%Oban.Job{args: %{"occurrence_id" => id}} = job) do
     case begin_attempt(id, nil, job) do
       {:ok, status} when status in [:suppressed, :superseded, :exhausted, :delivered, :expired] ->
         :ok

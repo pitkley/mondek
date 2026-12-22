@@ -55,6 +55,7 @@ defmodule NotificationUpgrade do
                    """).rows
 
           assert held > 0
+          verify_queue_handover()
 
           assert [[0]] ==
                    Repo.query!("""
@@ -111,6 +112,39 @@ defmodule NotificationUpgrade do
       IO.puts("Notification upgrade passed after interruption and two restarts")
     after
       :ok = Repo.__adapter__().storage_down(config)
+    end
+  end
+
+  # Cross two page boundaries and simulate an interrupted queue handover.
+  # Preserve the migrated held jobs and every field other than queue.
+  defp verify_queue_handover do
+    Repo.query!("""
+    INSERT INTO oban_jobs (worker, queue, args, state, attempt, max_attempts)
+    SELECT 'Mondek.CorrelationDeliveryWorker', 'notifications',
+           jsonb_build_object('case_id', gen_random_uuid()), 'retryable', 1, 3
+    FROM generate_series(1,205)
+    """)
+
+    Repo.query!("""
+    UPDATE oban_jobs SET queue='notification_control' WHERE id IN
+      (SELECT id FROM oban_jobs WHERE worker='Mondek.CorrelationDeliveryWorker' ORDER BY id LIMIT 100)
+    """)
+
+    history = fn ->
+      Repo.query!("SELECT to_jsonb(j) - 'queue' FROM oban_jobs j ORDER BY id").rows
+    end
+
+    before = history.()
+
+    for _ <- 1..2 do
+      :ok = Mondek.NotificationQueues.reassign()
+      assert history.() == before
+
+      assert [[205]] ==
+               Repo.query!("""
+               SELECT count(*) FROM oban_jobs WHERE worker='Mondek.CorrelationDeliveryWorker'
+                 AND args ? 'case_id' AND queue='notification_control'
+               """).rows
     end
   end
 

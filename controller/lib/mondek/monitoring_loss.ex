@@ -760,7 +760,7 @@ defmodule Mondek.MonitoringLoss do
   defp occurrence!(incident, kind, at, original, ids, opening?) do
     notice = insert_message!(incident, kind, at, original, ids, nil)
     if opening?, do: MonitoringMembership.open!(notice)
-    Monitoring.enqueue_notification!(notice.id, notice.destination)
+    Monitoring.enqueue_notification!(notice)
   end
 
   defp insert_message!(incident, kind, at, original, ids, previous) do

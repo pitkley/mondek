@@ -19,6 +19,7 @@ defmodule Mondek.Application do
           else: []
         ) ++
         [
+          Mondek.NotificationQueues,
           {Oban, Application.fetch_env!(:mondek, Oban)},
           MondekWeb.Endpoint
         ] ++
