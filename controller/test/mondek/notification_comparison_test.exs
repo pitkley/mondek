@@ -308,6 +308,17 @@ defmodule Mondek.NotificationComparisonTest do
     assert run() > 0
     assert [%{actions: actions}] = NotificationComparison.report(only_event()).comparison
     assert length(actions) == 3
+
+    assert [[1, 3]] =
+             Repo.query!(
+               "SELECT jsonb_array_length(actions), jsonb_array_length(actions->0->'fact_ids') FROM notification_decisions WHERE active"
+             ).rows
+
+    assert [[6, 3]] =
+             Repo.query!(
+               "SELECT count(*),count(DISTINCT f.native_id) FROM notification_decision_facts l JOIN notification_event_facts f ON f.id=l.fact_id"
+             ).rows
+
     assert Enum.all?(actions, &(&1["destinations"] == ["a"]))
 
     assert Enum.sort(Enum.map(actions, & &1["fact_id"])) ==

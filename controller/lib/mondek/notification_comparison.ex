@@ -164,6 +164,7 @@ defmodule Mondek.NotificationComparison do
             :obsolete
 
           [[generation, prior]] ->
+            links = fact_links(event)
             recipients = Map.keys(project.recipients)
             NotificationRestrictions.guard!(recipients)
 
@@ -180,7 +181,8 @@ defmodule Mondek.NotificationComparison do
               NotificationDecisionControls.evaluate(context, evidence, at, restrictions)
 
             actions =
-              NotificationDecision.evaluate(
+              evaluate(
+                kind,
                 project,
                 current,
                 facts,
@@ -209,6 +211,7 @@ defmodule Mondek.NotificationComparison do
             else
               persist(
                 event,
+                links,
                 generation + 1,
                 checked,
                 evidence,
@@ -222,6 +225,57 @@ defmodule Mondek.NotificationComparison do
             end
         end
     end
+  end
+
+  # Interruptions from one outage have the same scope. Resolve each distinct
+  # set of eligibility and disclosure inputs once, retaining exact identities.
+  defp evaluate("monitoring", project, current, facts, available) do
+    facts
+    |> Enum.group_by(&Map.delete(&1, "id"), & &1["id"])
+    |> Enum.flat_map(fn {fact, ids} ->
+      [first | _] = ids
+
+      actions =
+        NotificationDecision.evaluate(project, current, [Map.put(fact, "id", first)], available)
+
+      for id <- ids, action <- actions, do: %{action | fact_id: id}
+    end)
+    |> Enum.sort_by(&{&1.fact_id, &1.recipient})
+  end
+
+  defp evaluate(_, project, current, facts, available),
+    do: NotificationDecision.evaluate(project, current, facts, available)
+
+  # Each native fact may have several legacy endpoint witnesses. Index them
+  # once, instead of expanding a decision's entire JSON array per witness.
+  defp fact_links(event) do
+    rows =
+      Repo.query!("SELECT native_id,id FROM notification_event_facts WHERE event_id=$1", [event]).rows
+
+    Enum.group_by(rows, &hd/1, &List.last/1)
+  end
+
+  defp compress(actions) do
+    actions
+    |> Enum.group_by(&Map.drop(&1, [:gate_supporter_ids, :fact_id]), & &1.fact_id)
+    |> Enum.map(fn
+      {action, [id]} -> Map.put(action, :fact_id, id)
+      {action, ids} -> Map.put(action, :fact_ids, ids)
+    end)
+    |> Enum.sort_by(&(&1[:fact_id] || hd(&1.fact_ids)))
+  end
+
+  defp expand(actions) do
+    actions
+    |> Enum.flat_map(fn
+      %{"fact_ids" => ids} = action ->
+        base = Map.delete(action, "fact_ids")
+        Enum.map(ids, &Map.put(base, "fact_id", &1))
+
+      action ->
+        [action]
+    end)
+    |> Enum.sort_by(&{&1["fact_id"], &1["recipient"]})
   end
 
   defp available(_, nil), do: MapSet.new()
@@ -242,7 +296,19 @@ defmodule Mondek.NotificationComparison do
     end
   end
 
-  defp persist(event, generation, checked, evidence, pinned, actions, gates, at, due, signature) do
+  defp persist(
+         event,
+         links,
+         generation,
+         checked,
+         evidence,
+         pinned,
+         actions,
+         gates,
+         at,
+         due,
+         signature
+       ) do
     groups = Enum.group_by(actions, & &1.recipient)
     # Empty recipient is reserved for an operator-only diagnosis. It has no
     # delivery identity and never creates an intended action.
@@ -255,6 +321,8 @@ defmodule Mondek.NotificationComparison do
           do: %{fact: fact["id"], reason: "no_current_grant", until: nil}
 
     groups = if groups == %{} or missing != [], do: Map.put(groups, "", []), else: groups
+
+    episodes = for {"episode:" <> _, ids} <- links, id <- ids, do: id
 
     rows =
       for {recipient, proposed} <- groups do
@@ -272,13 +340,18 @@ defmodule Mondek.NotificationComparison do
 
         %{
           recipient: recipient,
-          actions: Enum.map(proposed, &Map.delete(&1, :gate_supporter_ids)),
+          actions: compress(proposed),
+          links:
+            if(recipient == "",
+              do: Enum.flat_map(links, &elem(&1, 1)),
+              else: episodes ++ Enum.flat_map(proposed, &Map.get(links, &1.fact_id, []))
+            ),
           gates: if(recipient == "", do: missing ++ visible, else: visible)
         }
       end
 
     intentions =
-      for action <- actions, id <- action.destinations do
+      for action <- actions, id <- action.destinations, uniq: true do
         %{recipient: action.recipient, endpoint: Map.fetch!(pinned.endpoints, id)}
       end
 
@@ -288,16 +361,15 @@ defmodule Mondek.NotificationComparison do
 
     Repo.query!(
       """
-      WITH decisions AS (
+      WITH input AS MATERIALIZED (
+        SELECT * FROM jsonb_to_recordset($6) AS x(recipient text,actions jsonb,gates jsonb,links bigint[])
+      ), decisions AS (
         INSERT INTO notification_decisions(event_id,generation,recipient,checked_revision,actions,gates,next_due_at,evaluated_at)
-        SELECT $1,$2,x.recipient,$3,x.actions,x.gates,$4,$5 FROM jsonb_to_recordset($6) AS x(recipient text,actions jsonb,gates jsonb)
-        RETURNING id,actions,recipient
+        SELECT $1,$2,x.recipient,$3,x.actions,x.gates,$4,$5 FROM input x
+        RETURNING id,recipient
       )
       INSERT INTO notification_decision_facts(decision_id,fact_id)
-      SELECT d.id,f.id FROM decisions d JOIN notification_event_facts f ON f.event_id=$1
-      WHERE d.recipient='' OR EXISTS (
-        SELECT FROM jsonb_array_elements(d.actions) a WHERE a->>'fact_id'=f.native_id
-      ) OR f.native_id LIKE 'episode:%'
+      SELECT d.id,unnest(x.links) FROM decisions d JOIN input x USING(recipient)
       """,
       [event, generation, checked, due, at, rows]
     )
@@ -339,7 +411,7 @@ defmodule Mondek.NotificationComparison do
           checked_revision: checked,
           generation: generation,
           recipient: recipient,
-          actions: actions,
+          actions: expand(actions),
           gates: gates,
           next_due_at: due,
           evaluated_at: at
