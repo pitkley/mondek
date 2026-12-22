@@ -39,17 +39,18 @@ defmodule MondekWeb.EvidencePresentation do
     do:
       Enum.filter(
         snapshot["occurrences"],
-        &(&1["status"] in [
-            "pending",
-            "delivering",
-            "exhausted",
-            "retrying",
-            "deferred",
-            "available",
-            "executing",
-            "scheduled",
-            "gated"
-          ])
+        &(Mondek.NotificationFilters.outstanding_expiry?(&1) or
+            &1["status"] in [
+              "pending",
+              "delivering",
+              "exhausted",
+              "retrying",
+              "deferred",
+              "available",
+              "executing",
+              "scheduled",
+              "gated"
+            ])
       )
 
   def backlog_total(snapshot),

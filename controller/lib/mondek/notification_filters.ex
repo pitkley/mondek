@@ -2,6 +2,43 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationFilters do
   @moduledoc "Bounded list filters shared by notification queries and their chip picker."
+  import Ecto.Query
+
+  @recoveries ~w(resolved flapping_recovery)
+
+  # Expiry ends delivery, but operators still need to see an undelivered
+  # failure while the owner is open. Keep this separate from retry eligibility.
+  def outstanding(query, wanted \\ true) do
+    from o in query,
+      as: :notice,
+      where:
+        ^wanted ==
+          (o.status not in ["delivered", "superseded", "suppressed", "expired"] or
+             (o.status == "expired" and o.kind not in @recoveries and
+                fragment("?->'flapping'->>'health' IS DISTINCT FROM 'OK'", o.payload) and
+                (exists(
+                   from i in Mondek.Incident,
+                     where: i.id == parent_as(:notice).incident_id and i.status == "open"
+                 ) or
+                   exists(
+                     from i in Mondek.ConditionIncident,
+                       where:
+                         i.id == parent_as(:notice).condition_incident_id and i.status == "open"
+                   ) or
+                   exists(
+                     from i in Mondek.MonitoringIncident,
+                       where:
+                         i.id == parent_as(:notice).monitoring_incident_id and i.status == "open"
+                   ))))
+  end
+
+  def outstanding_expiry?(%{"payload" => %{"flapping" => %{"health" => "OK"}}}), do: false
+
+  def outstanding_expiry?(%{"status" => "expired", "incident_status" => "open", "kind" => kind}),
+    do: kind not in @recoveries
+
+  def outstanding_expiry?(_), do: false
+
   @choices %{
     "notification_status" => [
       {"unresolved", "Outstanding"},

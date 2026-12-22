@@ -455,6 +455,21 @@ defmodule Mondek.MonitoringLossTest do
            ) == 2
   end
 
+  test "expired loss failures stay outstanding only while the loss remains open" do
+    single()
+    sample("UNKNOWN", 2, 2)
+    tick(7)
+    notice = Monitoring.change(Repo.one!(Occurrence), %{transport_expires_at: time(8)})
+    assert {:ok, :expired} = NotificationWorker.begin_attempt(notice.id, time(8))
+
+    assert [%{"status" => "expired"}] =
+             Monitoring.delivery_inspection(%{}, time(8))["occurrences"]
+
+    sample("OK", 3, 9)
+    assert Monitoring.delivery_inspection(%{}, time(9))["occurrences"] == []
+    assert Repo.reload!(notice).status == "expired"
+  end
+
   test "a fresh loss cannot join an overdue opening before its worker restarts" do
     connect()
     readiness = "10000000-0000-4000-8000-000000000002"

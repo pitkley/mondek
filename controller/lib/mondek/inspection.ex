@@ -1962,10 +1962,7 @@ defmodule Mondek.Inspection do
           {value, from(o in Occurrence, where: o.status == ^value)}
 
         _ ->
-          {"unresolved",
-           from(o in Occurrence,
-             where: o.status not in ["delivered", "superseded", "suppressed", "expired"]
-           )}
+          {"unresolved", Mondek.NotificationFilters.outstanding(Occurrence)}
       end
 
     query = notification_filters(query, filters)
@@ -2182,8 +2179,7 @@ defmodule Mondek.Inspection do
   defp backlog do
     counts =
       Repo.all(
-        from o in Occurrence,
-          where: o.status not in ["delivered", "superseded", "suppressed", "expired"],
+        from o in Mondek.NotificationFilters.outstanding(Occurrence),
           group_by: o.status,
           select: {o.status, count()}
       )
