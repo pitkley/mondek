@@ -160,8 +160,9 @@ defmodule MondekWeb.NextOverviewLiveTest do
     )
 
     send(view.pid, :tick)
-    assert_patch(view, "/?healthy_page=2&unacknowledged_incident_page=3")
+    # Wait for the refresh before checking the patch sent by this tick.
     assert has_element?(view, "#overview-acknowledged-incidents", "10 incidents")
+    assert_patch(view, "/?healthy_page=2&unacknowledged_incident_page=3")
     refute has_element?(view, "#overview-acknowledged-incidents nav")
   end
 
