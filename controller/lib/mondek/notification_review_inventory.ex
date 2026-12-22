@@ -27,30 +27,36 @@ defmodule Mondek.NotificationReviewInventory do
       unless Mondek.NotificationActivation.current?(),
         do: Repo.rollback(:stale_notification_config)
 
-      outputs = health()
-      scopes = outputs ++ losses(outputs)
-      if length(scopes) > @limit, do: raise(ArgumentError, "Preview supports at most 5000 scopes")
-
-      %{
-        scopes: Enum.sort_by(scopes, & &1.id),
-        work: work(page, at),
-        generation:
-          Repo.query!("SELECT generation, file_revision FROM notification_activation").rows
-      }
+      Map.put(boundary(true), :work, work(page, at))
     end)
   end
 
-  defp health do
+  # Under exclusive activation only read the bounded published selectors.
+  # Constant false joins eliminate all live owner, case and impact reads.
+  def boundary(live \\ false) do
+    outputs = health(live)
+    scopes = outputs ++ losses(outputs, live)
+    if length(scopes) > @limit, do: raise(ArgumentError, "Preview supports at most 5000 scopes")
+
+    %{
+      scopes: Enum.sort_by(scopes, & &1.id),
+      revision: Mondek.NotificationPolicy.active_revision!(),
+      generation:
+        Repo.query!("SELECT generation, file_revision FROM notification_activation").rows
+    }
+  end
+
+  defp health(live) do
     rows =
       Repo.all(
         from s in ResultStream,
           join: a in Assignment,
           on: a.id == s.assignment_id,
           left_join: i in Incident,
-          on: i.stream_id == s.id and i.status == "open",
+          on: ^live and i.stream_id == s.id and i.status == "open",
           left_join: m in CorrelationMembership,
           on:
-            is_nil(m.ended_at) and
+            ^live and is_nil(m.ended_at) and
               (m.incident_id == i.id or m.condition_incident_id == i.condition_incident_id),
           where: is_nil(s.retired_at) and is_nil(a.retired_at),
           limit: ^(@limit + 1),
@@ -61,18 +67,7 @@ defmodule Mondek.NotificationReviewInventory do
 
     for {stream, runner, source, check, output, environment, target, condition, incident, group,
          health, impacts, case_id} <- rows do
-      selector = %{
-        "kind" => "health",
-        "runner_id" => runner,
-        "source_id" => source,
-        "check_key" => check,
-        "output_key" => output,
-        "environment" => environment,
-        "target_kind" => target["kind"],
-        "target_key" => target["key"],
-        "condition_namespace" => condition["namespace"],
-        "condition_key" => condition["key"]
-      }
+      selector = health_selector(runner, source, check, output, environment, target, condition)
 
       %{
         id: "output:" <> stream,
@@ -91,7 +86,23 @@ defmodule Mondek.NotificationReviewInventory do
     end
   end
 
-  defp losses(outputs) do
+  @doc false
+  def health_selector(runner, source, check, output, environment, target, condition) do
+    %{
+      "kind" => "health",
+      "runner_id" => runner,
+      "source_id" => source,
+      "check_key" => check,
+      "output_key" => output,
+      "environment" => environment,
+      "target_kind" => target["kind"],
+      "target_key" => target["key"],
+      "condition_namespace" => condition["namespace"],
+      "condition_key" => condition["key"]
+    }
+  end
+
+  defp losses(outputs, live) do
     runners =
       outputs
       |> Enum.map(& &1.selector["runner_id"])
@@ -112,7 +123,7 @@ defmodule Mondek.NotificationReviewInventory do
     open =
       Repo.all(
         from i in MonitoringIncident,
-          where: i.status == "open",
+          where: ^live and i.status == "open",
           select: {i.scope_key, i.id},
           limit: ^(@limit + 1)
       )

@@ -1,0 +1,249 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationPolicy do
+  @moduledoc """
+  Internal comparison policy only. The pointer never selects live transport.
+  A removed policy has its own revision and nil manifest. An event keeps its
+  original revision even when adoption, removal or reactivation races it.
+  """
+  alias Mondek.{
+    NotificationActivation,
+    NotificationDestinations,
+    NotificationOwnership,
+    NotificationProject,
+    NotificationProjectPreview,
+    NotificationRestrictions,
+    NotificationReviewInventory,
+    Repo
+  }
+
+  @remove_salt "notification-comparison-removal-v1"
+
+  def active_revision! do
+    [[revision]] = Repo.query!("SELECT revision FROM notification_policy_pointer").rows
+    revision
+  end
+
+  def snapshot!(revision) do
+    [[manifest, endpoints]] =
+      Repo.query!(
+        "SELECT manifest, endpoints FROM notification_policy_snapshots WHERE revision=$1",
+        [revision]
+      ).rows
+
+    if manifest, do: %{manifest: manifest, endpoints: endpoints, revision: revision}
+  end
+
+  def validate_actor!(actor) do
+    unless is_binary(actor) and byte_size(actor) in 1..256 and String.trim(actor) != "",
+      do: raise(ArgumentError, "Expected an operator identity")
+  end
+
+  def install(manifest, review_token, expected_revision, actor) when is_binary(review_token) do
+    validate_actor!(actor)
+
+    with {:ok, %{valid: true, revision: ^expected_revision}} <-
+           NotificationProjectPreview.review(%{
+             "manifest" => manifest,
+             "review_token" => review_token
+           }) do
+      project = NotificationProject.compile!(manifest)
+      file = Application.fetch_env!(:mondek, :notification_destinations)
+      mounted = NotificationProjectPreview.mounted_file()
+      owned = Map.keys(project.endpoints) |> Enum.sort()
+      endpoints = Map.take(NotificationActivation.endpoint_identities(file), owned)
+
+      bindings =
+        for id <- owned do
+          {identity(file, id), native_identity(id, endpoints[id]), project.endpoints[id]}
+        end
+
+      exclusive(fn ->
+        NotificationProjectPreview.verify!(manifest, review_token, mounted)
+        if Map.has_key?(project.recipients, "default"), do: Repo.rollback(:reserved_recipient)
+
+        case snapshot!(expected_revision) do
+          %{manifest: ^manifest, endpoints: ^endpoints} ->
+            expected_revision
+
+          _ ->
+            check_moves!(bindings)
+            revision = record!(expected_revision, manifest, endpoints, actor)
+            Enum.each(bindings, &bind!(&1, revision))
+            revision
+        end
+      end)
+    else
+      {:ok, %{valid: false}} -> {:error, :invalid_project}
+      {:ok, _} -> {:error, :stale_revision}
+      {:error, _} = error -> error
+    end
+  end
+
+  def install(_, _, _, _), do: {:error, :stale_review}
+
+  def review_removal do
+    with file when is_map(file) <- Application.get_env(:mondek, :notification_destinations),
+         mounted when mounted != :invalid <- NotificationProjectPreview.mounted_file(),
+         {:ok, inventory} <- NotificationReviewInventory.read(1) do
+      digest = NotificationProjectPreview.digest(:remove, inventory, file, mounted)
+
+      {:ok,
+       %{
+         revision: inventory.revision,
+         destinations: file.active_ids,
+         disclosure: :all_installation_scopes,
+         scopes: Enum.map(inventory.scopes, & &1.id),
+         review_token: Phoenix.Token.sign(MondekWeb.Endpoint, @remove_salt, digest)
+       }}
+    else
+      _ -> {:error, :unavailable}
+    end
+  end
+
+  def remove(review_token, expected_revision, actor) do
+    validate_actor!(actor)
+    mounted = NotificationProjectPreview.mounted_file()
+
+    exclusive(fn ->
+      inventory = NotificationReviewInventory.boundary()
+      file = Application.get_env(:mondek, :notification_destinations)
+      digest = NotificationProjectPreview.digest(:remove, inventory, file, mounted)
+
+      unless inventory.revision == expected_revision and is_map(file) and
+               Phoenix.Token.verify(MondekWeb.Endpoint, @remove_salt, review_token, max_age: 900) ==
+                 {:ok, digest},
+             do: Repo.rollback(:stale_review)
+
+      recipients = Enum.map(file.active_ids, &owner(identity(file, &1))) |> Enum.reject(&is_nil/1)
+      guard_removal!(["default" | recipients])
+
+      if snapshot!(expected_revision),
+        do: record!(expected_revision, nil, %{}, actor),
+        else: expected_revision
+    end)
+  end
+
+  defp exclusive(fun) do
+    case NotificationActivation.exclusive(fun) do
+      {:error, :activation_timeout} ->
+        [[pending]] =
+          Repo.query!("SELECT count(*) FROM notification_restrictions WHERE status='pending'").rows
+
+        {:error, {:activation_timeout, active_revision!(), pending}}
+
+      result ->
+        result
+    end
+  end
+
+  defp record!(previous, manifest, endpoints, actor) do
+    revision = previous + 1
+
+    Repo.query!(
+      "INSERT INTO notification_policy_snapshots(revision,manifest,endpoints,actor) VALUES ($1,$2,$3,$4)",
+      [revision, manifest, endpoints, actor]
+    )
+
+    Repo.query!("UPDATE notification_policy_pointer SET revision=$1", [revision])
+    revision
+  end
+
+  defp identity(file, id) do
+    case file.destinations[id] do
+      %{type: :webhook, url: url} ->
+        physical = NotificationDestinations.endpoint(url)
+
+        :crypto.hash(:sha256, :erlang.term_to_binary(physical, [:deterministic]))
+        |> Base.encode16(case: :lower)
+
+      %{type: :smtp, to: mailbox} ->
+        NotificationOwnership.key(%{destination: "mailto:" <> mailbox, payload: %{}})
+    end
+  end
+
+  def native_identity(_, %{"smtp" => key}), do: key
+
+  def native_identity(id, %{"webhook" => hash}) do
+    NotificationOwnership.key(%{
+      destination: "webhook:" <> id,
+      payload: %{"webhook_delivery" => %{"destination_hash" => hash}}
+    })
+  end
+
+  defp owner(identity) do
+    case Repo.query!("SELECT recipient FROM notification_endpoint_owners WHERE identity=$1", [
+           identity
+         ]).rows do
+      [] -> nil
+      [[name]] -> name
+    end
+  end
+
+  defp check_moves!(bindings) do
+    moves =
+      for {identity, _, recipient} <- bindings,
+          previous = owner(identity) || "default",
+          previous != recipient,
+          do: {identity, previous}
+
+    for {identity, previous} <- moves, previous != "default" do
+      if outstanding?(identity), do: Repo.rollback(:outstanding_endpoint)
+    end
+
+    if moves != [], do: guard_removal!(Enum.map(moves, &elem(&1, 1)))
+  end
+
+  defp guard_removal!(recipients) do
+    NotificationRestrictions.guard!(recipients)
+
+    if Enum.any?(recipients, &NotificationRestrictions.denied?(&1, "*")),
+      do: Repo.rollback(:restricted_endpoint)
+  end
+
+  defp bind!({identity, native, recipient}, revision) do
+    Repo.query!(
+      """
+      INSERT INTO notification_endpoint_owners(identity, recipient,revision) VALUES ($1,$2,$3)
+      ON CONFLICT(identity) DO UPDATE SET recipient=excluded.recipient,revision=excluded.revision
+      """,
+      [identity, recipient, revision]
+    )
+
+    Repo.query!(
+      """
+      INSERT INTO notification_endpoint_aliases(identity,destination_identity) VALUES ($1,$2)
+      ON CONFLICT DO NOTHING
+      """,
+      [identity, native]
+    )
+  end
+
+  defp outstanding?(identity) do
+    Repo.query!(
+      """
+      SELECT 1 FROM notification_endpoint_aliases x WHERE x.identity=$1 AND (
+        EXISTS (
+          SELECT FROM notification_obligations n JOIN occurrences o ON o.obligation_id=n.id
+          WHERE n.destination_identity=x.destination_identity AND (
+            o.status IN ('pending','retrying','delivering','exhausted') OR
+            EXISTS (SELECT FROM incidents WHERE id=o.incident_id AND status='open') OR
+            EXISTS (SELECT FROM condition_incidents WHERE id=o.condition_incident_id AND status='open') OR
+            EXISTS (SELECT FROM monitoring_incidents WHERE id=o.monitoring_incident_id AND status='open') OR
+            EXISTS (SELECT FROM correlation_reservations WHERE occurrence_id=o.id AND status='reserved')
+          )
+        ) OR EXISTS (
+          SELECT FROM correlation_batches WHERE mondek_recipient(destination,payload)=x.destination_identity
+          AND (status IN ('pending','delivering') OR terminal_status NOT IN ('none','accepted','expired'))
+        ) OR EXISTS (
+          SELECT FROM result_streams WHERE retired_at IS NULL AND (
+            jsonb_exists(flap_delivery->'recipients',x.destination_identity) OR
+            jsonb_exists(flap_delivery->'deferred_targets',x.destination_identity) OR
+            mondek_recipient(flap_delivery#>>'{deferred_target,destination}', '{}'::jsonb)=x.destination_identity)
+        )
+      ) LIMIT 1
+      """,
+      [identity]
+    ).num_rows == 1
+  end
+end

@@ -1,0 +1,318 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationPolicyTest do
+  use Mondek.DataCase, async: false
+
+  alias Mondek.{
+    NotificationActivation,
+    NotificationFanout,
+    NotificationObligation,
+    NotificationPolicy,
+    NotificationPolicyFixture,
+    NotificationProjectPreview,
+    NotificationRestrictions,
+    NotificationWorker,
+    ResultStream
+  }
+
+  @moduletag :tmp_dir
+
+  setup %{tmp_dir: dir} do
+    NotificationFanout.configure(dir)
+    NotificationPolicyFixture.reset!()
+    on_exit(&NotificationPolicyFixture.reset!/0)
+    :ok
+  end
+
+  defp manifest(recipient \\ "ops") do
+    runner = control()["installation_id"]
+
+    %{
+      "version" => 1,
+      "operator" => %{"recipient" => recipient, "destination" => "a"},
+      "recipients" => [%{"id" => recipient, "destinations" => ["a"], "fallback" => "a"}],
+      "mappings" => [
+        %{
+          "id" => "health",
+          "recipient" => recipient,
+          "match" => %{
+            "kind" => "health",
+            "runner_id" => runner,
+            "source_id" => "controller-fixture-source"
+          }
+        },
+        %{
+          "id" => "loss",
+          "recipient" => recipient,
+          "match" => %{"kind" => "runner", "runner_id" => runner}
+        }
+      ],
+      "routes" => []
+    }
+  end
+
+  defp review(project) do
+    assert {:ok, %{valid: true} = preview} =
+             NotificationProjectPreview.review(%{"manifest" => project})
+
+    preview
+  end
+
+  defp install(project) do
+    preview = review(project)
+    NotificationPolicy.install(project, preview.review_token, preview.revision, "operator")
+  end
+
+  test "concurrent installs pin one immutable revision without changing activation or sending" do
+    generation = Application.fetch_env!(:mondek, :notification_generation)
+    policy = manifest()
+    preview = review(policy)
+
+    results =
+      Enum.map(1..2, fn _ ->
+        Task.async(fn ->
+          NotificationPolicy.install(policy, preview.review_token, 0, "operator")
+        end)
+      end)
+      |> Task.await_many()
+
+    assert Enum.count(results, &(&1 == {:ok, 1})) == 1
+    assert Enum.count(results, &match?({:error, _}, &1)) == 1
+    assert install(policy) == {:ok, 1}
+    assert install(Map.put(policy, "defaults", %{"warn" => "routine"})) == {:ok, 2}
+
+    assert %{manifest: ^policy, endpoints: %{"a" => %{"webhook" => hash}}} =
+             NotificationPolicy.snapshot!(1)
+
+    assert byte_size(hash) == 64
+
+    assert_raise Postgrex.Error, fn ->
+      Repo.query!("UPDATE notification_policy_snapshots SET actor='other' WHERE revision=1")
+    end
+
+    assert NotificationPolicy.active_revision!() == 2
+    assert Application.fetch_env!(:mondek, :notification_generation) == generation
+    assert Repo.aggregate(Occurrence, :count) == 0
+    assert Repo.aggregate(Attempt, :count) == 0
+  end
+
+  test "token recheck rejects changed inventory even after expensive review has finished" do
+    project = manifest()
+    preview = review(project)
+    Repo.update_all(ResultStream, set: [environment: "new"])
+
+    assert {:error, :stale_review} =
+             NotificationActivation.exclusive(fn ->
+               NotificationProjectPreview.verify!(project, preview.review_token, nil)
+             end)
+
+    assert NotificationPolicy.active_revision!() == 0
+  end
+
+  test "adoption, removal and reactivation preserve native identities through an ambiguous send and one recovery" do
+    connect()
+    report = measurement("CRIT")
+    ingest(report)
+    native = Repo.all(NotificationObligation)
+    assert length(native) == 2
+    assert Enum.all?(native, &(&1.recipient == "default"))
+    failure = Repo.get_by!(Occurrence, destination: "webhook:a")
+    assert {:ok, {_, %Attempt{}}} = NotificationWorker.begin_attempt(failure.id, at())
+    assert {:ok, 1} = install(manifest())
+    assert {:error, :outstanding_endpoint} = install(manifest("other"))
+    {:ok, removal} = NotificationPolicy.review_removal()
+    assert removal.destinations == ["a", "b"]
+    assert length(removal.scopes) == 4
+    assert {:ok, 2} = NotificationPolicy.remove(removal.review_token, 1, "operator")
+    assert NotificationPolicy.snapshot!(2) == nil
+    assert {:error, :outstanding_endpoint} = install(manifest("other"))
+    assert {:ok, 3} = install(manifest())
+    ingest(report)
+    assert Enum.sort(Repo.all(NotificationObligation)) == Enum.sort(native)
+    ingest(measurement("OK", 2))
+
+    assert [%Occurrence{destination: "webhook:a"}] =
+             Repo.all(from o in Occurrence, where: o.kind == "resolved")
+
+    assert Repo.aggregate(Attempt, :count) == 1
+  end
+
+  test "renaming a receiver and normalizing its URL cannot bypass ownership of an open delivery" do
+    connect()
+    ingest(measurement("CRIT"))
+    assert {:ok, 1} = install(manifest())
+    file = Application.fetch_env!(:mondek, :notification_destinations)
+    renamed = %{file.destinations["a"] | url: "https://EXAMPLE.invalid:443/a"}
+    file = %{file | active: "c", active_ids: ["c"], destinations: %{"c" => renamed}}
+    Application.put_env(:mondek, :notification_destinations, file)
+
+    moved =
+      manifest("new")
+      |> put_in(["recipients", Access.at(0), "destinations"], ["c"])
+      |> put_in(["recipients", Access.at(0), "fallback"], "c")
+      |> put_in(["operator", "destination"], "c")
+
+    assert {:error, :outstanding_endpoint} = install(moved)
+  end
+
+  test "stale cancellation cannot restore access under a changed comparison policy" do
+    request = Ecto.UUID.generate()
+    assert {:ok, "pending"} = NotificationRestrictions.deny(request, "ops", "*", "operator")
+    {:ok, restore} = NotificationRestrictions.review_restore(request)
+    assert {:ok, 1} = install(manifest())
+
+    assert {:error, :stale_review} =
+             NotificationRestrictions.cancel(request, restore.review_token, "operator")
+
+    assert NotificationRestrictions.denied?("ops", "coverage:example")
+  end
+
+  test "a denied installation endpoint cannot bypass the restriction through first adoption" do
+    assert {:ok, "pending"} =
+             NotificationRestrictions.deny(Ecto.UUID.generate(), "default", "*", "operator")
+
+    assert {:error, :restricted_endpoint} = install(manifest())
+    assert NotificationPolicy.active_revision!() == 0
+  end
+
+  test "orphaned conversion is repaired once and a stale inventory cannot restore a denied scope" do
+    request = Ecto.UUID.generate()
+    assert {:ok, "pending"} = NotificationRestrictions.deny(request, "ops", "*", "operator")
+    {:ok, restore} = NotificationRestrictions.review_restore(request)
+    assert length(restore.affected_scopes) == 4
+    Repo.delete_all(from j in Oban.Job, where: j.worker == "Mondek.NotificationRestrictions")
+    assert {:ok, 1} = Repo.transaction(&NotificationRestrictions.repair!/0)
+    assert {:ok, 0} = Repo.transaction(&NotificationRestrictions.repair!/0)
+    Repo.update_all(ResultStream, set: [environment: "changed"])
+
+    assert {:error, :stale_review} =
+             NotificationRestrictions.cancel(request, restore.review_token, "operator")
+
+    assert NotificationRestrictions.fetch(request).status == "pending"
+  end
+
+  test "denials survive stream replacement and missing stream history fails closed" do
+    {:ok, inventory} = Mondek.NotificationReviewInventory.read(1)
+    output = Enum.find(inventory.scopes, &(&1.selector["kind"] == "health"))
+
+    next =
+      NotificationRestrictions.scope_key(
+        "output:" <> Ecto.UUID.generate(),
+        Map.put(output.selector, "environment", "changed")
+      )
+
+    assert {:ok, "pending"} =
+             NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", output.id, "operator")
+
+    assert NotificationRestrictions.denied?("ops", next)
+    assert NotificationRestrictions.denied?("ops", output.id)
+    refute NotificationRestrictions.denied?("ops", "coverage:other")
+
+    assert {:ok, "pending"} =
+             NotificationRestrictions.deny(
+               Ecto.UUID.generate(),
+               "ops",
+               "output:" <> Ecto.UUID.generate(),
+               "operator"
+             )
+
+    assert NotificationRestrictions.denied?("ops", "coverage:other")
+  end
+
+  test "pending denial outlives activation timeout, permits unrelated scope, and resumes from a durable job" do
+    assert {:ok, 1} = install(manifest())
+    task = hold(fn -> NotificationActivation.lock!() end)
+    request = Ecto.UUID.generate()
+    scope = "runner:" <> control()["installation_id"]
+    assert {:ok, "pending"} = NotificationRestrictions.deny(request, "ops", scope, "operator")
+    assert {:ok, "pending"} = NotificationRestrictions.deny(request, "ops", scope, "operator")
+
+    assert {:error, :request_conflict} =
+             NotificationRestrictions.deny(request, "ops", "*", "operator")
+
+    assert NotificationRestrictions.denied?("ops", scope)
+    refute NotificationRestrictions.denied?("ops", "coverage:other")
+    job = Repo.get_by!(Oban.Job, worker: "Mondek.NotificationRestrictions")
+    assert {:snooze, _} = NotificationRestrictions.perform(job)
+    assert NotificationRestrictions.fetch(request).status == "pending"
+    release(task)
+    {:ok, stale} = NotificationRestrictions.review_restore(request)
+    assert :ok = NotificationRestrictions.perform(Repo.get!(Oban.Job, job.id))
+    assert NotificationRestrictions.fetch(request).status == "effective"
+
+    assert {:error, :stale_review} =
+             NotificationRestrictions.cancel(request, stale.review_token, "operator")
+
+    {:ok, removal} = NotificationPolicy.review_removal()
+
+    assert {:error, :restricted_endpoint} =
+             NotificationPolicy.remove(removal.review_token, 1, "operator")
+
+    {:ok, restore} = NotificationRestrictions.review_restore(request)
+
+    assert {:ok, "cancelled"} =
+             NotificationRestrictions.cancel(request, restore.review_token, "another")
+
+    refute NotificationRestrictions.denied?("ops", scope)
+
+    assert %{status: "cancelled", cancelled_by: "another", actor: "operator", checked_revision: 1} =
+             NotificationRestrictions.fetch(request)
+
+    assert {:ok, "cancelled"} = NotificationRestrictions.convert(request)
+  end
+
+  test "denial queues behind admission and blocks every later guard read" do
+    task =
+      hold(fn ->
+        NotificationActivation.lock!()
+        NotificationRestrictions.guard!(["ops"])
+        refute NotificationRestrictions.denied?("ops", "coverage:example")
+      end)
+
+    request = Ecto.UUID.generate()
+    denial = Task.async(fn -> NotificationRestrictions.deny(request, "ops", "*", "operator") end)
+    assert Task.yield(denial, 50) == nil
+    release(task)
+    assert {:ok, "pending"} = Task.await(denial)
+
+    assert {:ok, true} =
+             Repo.transaction(fn ->
+               NotificationActivation.lock!()
+               NotificationRestrictions.guard!(["ops"])
+               NotificationRestrictions.denied?("ops", "coverage:example")
+             end)
+
+    {:ok, review} = NotificationRestrictions.review_restore(request)
+
+    assert {:ok, "cancelled"} =
+             NotificationRestrictions.cancel(request, review.review_token, "operator")
+
+    assert {:ok, "cancelled"} = NotificationRestrictions.convert(request)
+  end
+
+  defp hold(lock) do
+    parent = self()
+
+    task =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          lock.()
+          send(parent, :holding)
+
+          receive do
+            :release -> :done
+          after
+            7000 -> raise "lock not released"
+          end
+        end)
+      end)
+
+    assert_receive :holding, 2000
+    task
+  end
+
+  defp release(task) do
+    send(task.pid, :release)
+    assert {:ok, :done} = Task.await(task)
+  end
+end

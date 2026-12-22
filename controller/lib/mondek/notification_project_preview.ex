@@ -36,7 +36,8 @@ defmodule Mondek.NotificationProjectPreview do
     page
   end
 
-  defp mounted_file do
+  @doc false
+  def mounted_file do
     if System.get_env("MONDEK_NOTIFICATION_CONFIG_FILE") not in [nil, ""] do
       file = NotificationDestinations.runtime!(System.get_env())
 
@@ -59,21 +60,35 @@ defmodule Mondek.NotificationProjectPreview do
 
   defp identity(_), do: %{revision: nil, active: [], endpoints: %{}}
 
-  defp build(project, manifest, inventory, file, mounted, page, token) do
-    current = identity(file)
-    candidate = identity(mounted)
-    enabled = NotificationDelivery.enabled?()
-    # The first project revision stays zero until reviewed activation exists.
-    # Work inspection is a separate live page and cannot authorize a replay.
+  @doc false
+  def digest(manifest, inventory, file, mounted) do
     # Incident state, runtime impacts and work are live annotations. Only
     # published scopes and selectors determine the policy review boundary.
     scopes = Enum.map(inventory.scopes, &{&1.id, &1.selector})
 
     state =
-      {0, manifest, scopes, inventory.generation, current, candidate, mounted == :invalid,
-       enabled}
+      {inventory.revision, manifest, scopes, inventory.generation, identity(file),
+       identity(mounted), mounted == :invalid, NotificationDelivery.enabled?()}
 
-    digest = :crypto.hash(:sha256, :erlang.term_to_binary(state, [:deterministic]))
+    :crypto.hash(:sha256, :erlang.term_to_binary(state, [:deterministic]))
+  end
+
+  @doc false
+  def verify!(manifest, token, mounted) do
+    inventory = NotificationReviewInventory.boundary()
+    file = Application.get_env(:mondek, :notification_destinations)
+
+    unless is_binary(token) and valid?(token, digest(manifest, inventory, file, mounted)),
+      do: Mondek.Repo.rollback(:stale_review)
+
+    inventory.revision
+  end
+
+  defp build(project, manifest, inventory, file, mounted, page, token) do
+    current = identity(file)
+    candidate = identity(mounted)
+    enabled = NotificationDelivery.enabled?()
+    digest = digest(manifest, inventory, file, mounted)
 
     if valid?(token, digest) do
       available = MapSet.new(Map.keys(current.endpoints))
@@ -103,7 +118,7 @@ defmodule Mondek.NotificationProjectPreview do
         Map.merge(review, %{
           status: "Preview only · not active",
           valid: valid,
-          revision: 0,
+          revision: inventory.revision,
           review_token: token || Phoenix.Token.sign(MondekWeb.Endpoint, @salt, digest),
           trust:
             "Installation and source IDs are reported by trusted clients. An impersonating client can bypass this boundary.",
