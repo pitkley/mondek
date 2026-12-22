@@ -3,7 +3,8 @@
 defmodule Mondek.NotificationScheduler do
   @moduledoc """
   Reconcile timed holds and control edits independently of measurement arrival.
-  A wake only makes the existing job runnable. Oban owns execution, rescue and retries.
+  Native wakes make existing jobs runnable. Comparison ticks lease separate
+  evaluation jobs. Oban owns execution, rescue and retries.
   """
   use GenServer
   require Logger
@@ -23,6 +24,7 @@ defmodule Mondek.NotificationScheduler do
 
   defp scan_delay do
     wake(now())
+    Mondek.NotificationComparison.tick()
     # Ignore overdue jobs still executing while Oban commits its snooze.
     # The next repair tick picks them up even if the revision signal was lost.
     [[delay]] =
