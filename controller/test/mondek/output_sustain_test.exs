@@ -549,7 +549,7 @@ defmodule Mondek.OutputSustainTest do
     end
   end
 
-  test "flapping ends on qualified failure without reporting the previous OK during sustain" do
+  defp defer_start do
     check = declaration("link", %{"sustain_seconds" => 2}) |> Map.put("freshness_seconds", 15)
     assert {:ok, _} = Monitoring.inventory(inventory([check]), @base)
     assignment = Repo.one!(Assignment)
@@ -562,12 +562,84 @@ defmodule Mondek.OutputSustainTest do
           {4, "CRIT"},
           {6, "CRIT"},
           {7, "OK"},
-          {8, "CRIT"},
-          {10, "CRIT"},
-          {11, "OK"},
-          {3700, "CRIT"},
-          {3701, "CRIT"}
+          {8, "CRIT"}
         ] do
+      assert disposition(send_result(assignment, second + 1, second, health)) == "current"
+    end
+
+    assert Repo.one!(ResultStream).flap_delivery["deferred"] == "started"
+    assignment
+  end
+
+  defp replace_callback do
+    original = Application.fetch_env!(:mondek, :webhook_url)
+    on_exit(fn -> Application.put_env(:mondek, :webhook_url, original) end)
+    Application.put_env(:mondek, :webhook_url, original <> "/replacement")
+    original
+  end
+
+  defp qualified_notices(assignment, second) do
+    for t <- [second, second + 1, second + 8] do
+      assert disposition(send_result(assignment, t + 1, t, "CRIT")) == "current"
+    end
+
+    Repo.all(
+      from o in Occurrence,
+        where: o.inserted_at >= ^tick(second * 1_000_000) and not is_nil(o.incident_id)
+    )
+  end
+
+  test "a removed start webhook cannot take a newly qualified firing away from the active callback" do
+    previous = Application.get_env(:mondek, :webhook)
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:mondek, :webhook, previous),
+        else: Application.delete_env(:mondek, :webhook)
+    end)
+
+    Application.put_env(:mondek, :webhook, %{
+      active: "old",
+      destinations: %{"old" => %{url: "https://old.invalid", template: nil}}
+    })
+
+    assignment = defer_start()
+    Application.delete_env(:mondek, :webhook)
+
+    pid =
+      start_supervised!(
+        {Bandit,
+         plug: {Mondek.TestWebhook, [owner: self(), status: 204]}, port: 0, ip: {127, 0, 0, 1}}
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(pid)
+    active = "http://127.0.0.1:#{port}/webhook"
+    original = Application.fetch_env!(:mondek, :webhook_url)
+    on_exit(fn -> Application.put_env(:mondek, :webhook_url, original) end)
+    Application.put_env(:mondek, :webhook_url, active)
+    notices = qualified_notices(assignment, 10)
+    assert length(notices) == 2
+    old = Enum.find(notices, &(&1.destination == "webhook:old"))
+    assert old.payload["flapping"]["event"] == "started"
+    assert {:error, :webhook_configuration_unavailable} = Mondek.NotificationDelivery.deliver(old)
+    current = Enum.find(notices, &(&1.destination == active))
+    assert current.kind == "firing"
+    assert current.payload["health"] == "CRIT"
+    assert current.payload["flapping"]["event"] == "active"
+
+    job =
+      Repo.one!(from j in Oban.Job, where: fragment("?->>'occurrence_id'", j.args) == ^current.id)
+
+    assert :ok = Mondek.NotificationWorker.perform(job)
+    assert_receive {:webhook, payload, true}
+    assert payload == current.payload
+    assert Repo.reload!(current).status == "delivered"
+  end
+
+  test "flapping ends on qualified failure without reporting the previous OK during sustain" do
+    assignment = defer_start()
+
+    for {second, health} <- [{10, "CRIT"}, {11, "OK"}, {3700, "CRIT"}, {3701, "CRIT"}] do
       assert disposition(send_result(assignment, second + 1, second, health)) == "current"
     end
 
@@ -578,19 +650,40 @@ defmodule Mondek.OutputSustainTest do
              from o in Occurrence, where: fragment("?->'flapping'->>'event' = 'ended'", o.payload)
            )
 
-    original = Application.fetch_env!(:mondek, :webhook_url)
-    on_exit(fn -> Application.put_env(:mondek, :webhook_url, original) end)
-    Application.put_env(:mondek, :webhook_url, original <> "/replacement")
-    assert disposition(send_result(assignment, 3703, 3702, "CRIT")) == "current"
+    original = replace_callback()
+    notices = qualified_notices(assignment, 3702)
+    assert length(notices) == 2
+    old = Enum.find(notices, &(&1.destination == original))
+    assert %{"flapping" => %{"event" => "ended", "health" => "CRIT"}} = old.payload
+    current = Enum.find(notices, &(&1.destination == original <> "/replacement"))
+    assert current.kind == "update"
+    assert current.payload["health"] == "CRIT"
+    refute current.payload["flapping"]
+  end
 
-    notice =
-      Repo.one!(
-        from o in Occurrence,
-          where: o.inserted_at == ^tick(3702_000_000) and not is_nil(o.incident_id)
-      )
+  test "a deferred end with unchanged failure stays with the boundary owner" do
+    assignment = defer_start()
 
-    assert notice.destination == original
-    assert %{"flapping" => %{"event" => "ended", "health" => "CRIT"}} = notice.payload
+    for {second, health} <- [{10, "CRIT"}, {11, "WARN"}, {3700, "CRIT"}, {3701, "CRIT"}] do
+      assert disposition(send_result(assignment, second + 1, second, health)) == "current"
+    end
+
+    assert Repo.one!(ResultStream).flap_delivery["deferred"] == "ended"
+    original = replace_callback()
+
+    assert disposition(send_result(assignment, 3703, 3702, "WARN")) == "current"
+
+    assert [%{destination: ^original, kind: "flapping_ended"}] =
+             Repo.all(
+               from o in Occurrence,
+                 where: o.inserted_at == ^tick(3702_000_000) and not is_nil(o.incident_id)
+             )
+  end
+
+  test "a deferred start and new firing for the same destination share one notice" do
+    assignment = defer_start()
+    assert [%{kind: "firing"} = notice] = qualified_notices(assignment, 10)
+    assert notice.payload["flapping"]["event"] == "started"
   end
 
   test "result fly-over and full page show the same qualified and raw state" do
