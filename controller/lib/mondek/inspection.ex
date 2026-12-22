@@ -2074,7 +2074,7 @@ defmodule Mondek.Inspection do
   def notification_detail(id, at) do
     with true <- uuid?(id),
          %Occurrence{} = occurrence <- Repo.get(Occurrence, id),
-         [inspected] <- Monitoring.inspect_occurrences([occurrence], at) do
+         [inspected] <- Monitoring.inspect_occurrences([occurrence], at, :detail) do
       query = from t in Attempt, where: t.occurrence_id == ^id
       attempts = Repo.all(from t in query, order_by: [desc: t.started_at, desc: t.id], limit: 100)
 

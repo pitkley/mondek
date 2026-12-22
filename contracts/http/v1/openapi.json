@@ -1993,6 +1993,40 @@
         ],
         "type": "object"
       },
+      "NotificationDestination": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/NotificationMessage"
+            },
+            "type": "array"
+          },
+          "more_messages": {
+            "type": "boolean"
+          },
+          "reason": {
+            "nullable": true,
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "status",
+          "messages"
+        ],
+        "type": "object"
+      },
       "CanonicalReport": {
         "additionalProperties": true,
         "properties": {
@@ -5176,6 +5210,12 @@
             "items": {
               "additionalProperties": false,
               "properties": {
+                "delivery_events": {
+                  "items": {
+                    "$ref": "#/components/schemas/NotificationEvent"
+                  },
+                  "type": "array"
+                },
                 "occurrence_id": {
                   "format": "uuid",
                   "type": "string"
@@ -5291,6 +5331,83 @@
           "truncated",
           "conflicting_hints",
           "candidates"
+        ],
+        "type": "object"
+      },
+      "NotificationMessage": {
+        "additionalProperties": false,
+        "properties": {
+          "attempts": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "finished_at": {
+                  "format": "date-time",
+                  "nullable": true,
+                  "type": "string"
+                },
+                "id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "started_at": {
+                  "format": "date-time",
+                  "nullable": true,
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "via": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "status",
+                "via"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "deadline": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "more_attempts": {
+            "type": "boolean"
+          },
+          "next_action": {
+            "nullable": true,
+            "type": "string"
+          },
+          "next_at": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "remaining_attempts": {
+            "nullable": true,
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "status",
+          "attempts"
         ],
         "type": "object"
       },
@@ -5736,6 +5853,37 @@
         ],
         "type": "object"
       },
+      "NotificationEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "delivered": {
+            "type": "integer"
+          },
+          "destinations": {
+            "items": {
+              "$ref": "#/components/schemas/NotificationDestination"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "summary",
+          "total",
+          "delivered"
+        ],
+        "type": "object"
+      },
       "Notification": {
         "additionalProperties": false,
         "properties": {
@@ -5878,6 +6026,16 @@
             "type": "boolean"
           },
           "check_label": {
+            "nullable": true,
+            "type": "string"
+          },
+          "delivery_events": {
+            "items": {
+              "$ref": "#/components/schemas/NotificationEvent"
+            },
+            "type": "array"
+          },
+          "destination_id": {
             "nullable": true,
             "type": "string"
           },

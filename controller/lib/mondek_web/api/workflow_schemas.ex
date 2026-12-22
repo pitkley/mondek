@@ -263,11 +263,63 @@ defmodule MondekWeb.API.WorkflowSchemas do
         obj(
           "id kind label params revision parameter_schema params_owner parameter_contract source_id source_key source_revision definition_revision environment environment_label runner_id current desired_generation authorized_generation prepared_generation active_generation observed_generation interval_seconds timeout_seconds freshness_seconds expected_keys outputs retired retired_at retirement_reason configuration_origin configuration_stage effective_configuration configuration_rule configuration_exception configuration_error instance_exception source_defaults parameter_schema_fingerprint configuration_exception_key last_sequence discovery streams runner_label"
         ),
+      "NotificationEvent" =>
+        S.record(
+          %{
+            id: S.uuid(),
+            summary: S.string(),
+            total: S.integer(),
+            delivered: S.integer(),
+            destinations: S.array(S.ref("NotificationDestination"))
+          },
+          [:id, :summary, :total, :delivered]
+        ),
+      "NotificationDestination" =>
+        S.record(
+          %{
+            id: n(S.string()),
+            label: S.string(),
+            status: S.string(),
+            reason: n(S.string()),
+            more_messages: S.boolean(),
+            messages: S.array(S.ref("NotificationMessage"))
+          },
+          [:label, :status, :messages]
+        ),
+      "NotificationMessage" =>
+        S.record(
+          %{
+            id: S.uuid(),
+            version: S.integer(),
+            status: S.string(),
+            remaining_attempts: n(S.integer()),
+            next_action: n(S.string()),
+            next_at: S.time(),
+            deadline: S.time(),
+            more_attempts: S.boolean(),
+            attempts:
+              S.array(
+                S.record(
+                  %{
+                    id: S.uuid(),
+                    started_at: S.time(),
+                    finished_at: S.time(),
+                    status: S.string(),
+                    via: S.string()
+                  },
+                  [:id, :status, :via]
+                )
+              )
+          },
+          [:id, :version, :status, :attempts]
+        ),
       "Notification" =>
         obj(
           "id assignment_id incident_id monitoring_incident_id condition_incident_id condition_fact_id covered_warn_fact_id gate_revision stream_id result_key kind status health label summary payload destination inserted_at delivered_at updated_at attempts_count transport_expires_at next_retry_at gated_until gates attempt_count latest_attempt waiting_on_gates occurrence_id can_retry check_label incident_status gated_indefinitely maintenance_windows delivery_enabled"
         )
         |> with_properties(%{
+          delivery_events: S.array(S.ref("NotificationEvent")),
+          destination_id: n(S.string()),
           status:
             S.enum(
               ~w(pending retrying delivering exhausted delivered suppressed superseded expired)
