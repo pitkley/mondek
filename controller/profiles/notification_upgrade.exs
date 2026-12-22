@@ -18,10 +18,11 @@ defmodule NotificationUpgrade do
     :ok = Repo.__adapter__().storage_up(config)
 
     try do
-      {:ok, saved, _} =
+      {:ok, {saved, expected}, _} =
         Ecto.Migrator.with_repo(Repo, fn _ ->
           Ecto.Migrator.run(Repo, :up, to: 20_261_215_100_000, log: false)
           seed()
+          expected = seed_owner_cases()
           saved = history()
           Ecto.Migrator.run(Repo, :up, to: 20_261_215_110_000, log: false)
 
@@ -34,7 +35,7 @@ defmodule NotificationUpgrade do
           assert_raise Postgrex.Error, ~r/interrupt_backfill/, fn -> Release.migrate() end
           assert [[500]] == Repo.query!("SELECT count(*) FROM notification_obligations").rows
           Repo.query!("ALTER TABLE occurrences DROP CONSTRAINT interrupt_backfill")
-          saved
+          {saved, expected}
         end)
 
       Release.migrate()
@@ -44,7 +45,18 @@ defmodule NotificationUpgrade do
         Ecto.Migrator.with_repo(Repo, fn _ ->
           assert history() == saved
 
-          assert [[501]] ==
+          for {id, identity} <- expected do
+            assert [identity] ==
+                     Repo.query!(
+                       """
+                       SELECT owner_kind, owner_id, evidence_key, purpose, boundary
+                       FROM notification_obligations WHERE id=$1
+                       """,
+                       [id]
+                     ).rows
+          end
+
+          assert [[501 + length(expected)]] ==
                    Repo.query!("""
                    SELECT count(*) FROM occurrences o JOIN notification_obligations n ON o.id=n.id
                    WHERE o.message_version=1 AND o.obligation_id=o.id AND n.recipient='default'
@@ -63,19 +75,19 @@ defmodule NotificationUpgrade do
 
           assert [%{destination: "mailto:test@example.invalid"}] =
                    Mondek.NotificationOwnership.recoveries(
-                     Repo.one!(Mondek.Incident).id,
+                     Repo.get_by!(Mondek.Incident, status: "open").id,
                      :unresolved
                    )
 
           Repo.query!("""
           INSERT INTO occurrences (id,incident_id,kind,attention_revision,payload,destination,inserted_at)
-          SELECT gen_random_uuid(),id,'resolved',502,'{}','mailto:test@example.invalid',now() FROM incidents
+          SELECT gen_random_uuid(),id,'resolved',502,'{}','mailto:test@example.invalid',now() FROM incidents WHERE status='open'
           """)
 
           assert [["closure"], ["temporary_recovery"]] ==
                    Repo.query!("""
                    SELECT purpose FROM notification_obligations
-                   WHERE purpose IN ('temporary_recovery','closure') ORDER BY purpose
+                   WHERE owner_kind='individual' AND purpose IN ('temporary_recovery','closure') ORDER BY purpose
                    """).rows
         end)
 
@@ -92,6 +104,124 @@ defmodule NotificationUpgrade do
         "SELECT to_jsonb(t) - 'obligation_id' - 'message_version' FROM #{table} t ORDER BY 1"
       ).rows
     end
+  end
+
+  defp seed_owner_cases do
+    [[individual]] = Repo.query!("SELECT id FROM incidents").rows
+
+    [[loss]] =
+      Repo.query!("""
+      INSERT INTO monitoring_incidents
+        (id,scope_key,scope_kind,source_id,label,opened_at,member_count,attention_revision,status,closed_at,closure_reason)
+      VALUES (gen_random_uuid(),'coverage:fixture','coverage','fixture','Coverage',now(),1,3,'closed',now(),'monitoring_restored')
+      RETURNING id
+      """).rows
+
+    [[condition]] =
+      Repo.query!("""
+      INSERT INTO condition_incidents
+        (id,namespace,key,label,health,opened_at,attention_revision,status,closed_at,closure_reason)
+      VALUES (gen_random_uuid(),'fixture','disk','Disk','WARN',now(),2,'closed',now(),'measured_recovery')
+      RETURNING id
+      """).rows
+
+    Repo.query!("""
+    INSERT INTO observations
+      (id,assignment_id,installation_id,session_id,generation,sequence,started_at,evaluated_at,received_at,payload,disposition)
+    SELECT gen_random_uuid(),assignment_id,gen_random_uuid(),gen_random_uuid(),1,1,now(),now(),now(),'{}','current'
+    FROM result_streams ORDER BY assignment_id DESC LIMIT 1
+    """)
+
+    Repo.query!("""
+    INSERT INTO incidents
+      (id,assignment_id,stream_id,health,opened_at,opening_generation,condition_incident_id,
+       opening_observation_id,latest_observation_id,status,closed_at,closure_reason)
+    SELECT gen_random_uuid(),o.assignment_id,s.id,'WARN',now(),1,g.id,o.id,o.id,'closed',now(),'measured_recovery'
+    FROM observations o JOIN result_streams s USING (assignment_id) CROSS JOIN condition_incidents g
+    """)
+
+    facts =
+      Repo.query!("""
+      INSERT INTO condition_facts
+        (id,condition_incident_id,kind,key,label,opened_at,opening_observation_id,opening_incident_id,ended_at,end_reason)
+      SELECT gen_random_uuid(),i.condition_incident_id,f.kind,f.key,f.key,now(),i.opening_observation_id,i.id,now(),'evidence_ended'
+      FROM incidents i CROSS JOIN (VALUES ('severity','WARN'), ('impact','blocked')) f(kind,key)
+      WHERE i.condition_incident_id IS NOT NULL RETURNING id
+      """).rows
+
+    assert length(facts) == 2
+
+    shared = %{condition_incident_id: condition}
+    gap = %{monitoring_incident_id: loss}
+    episode = Ecto.UUID.generate()
+
+    facts =
+      for [fact] <- facts do
+        message(Map.put(shared, :condition_fact_id, fact), "firing", 1, %{}, [
+          "condition",
+          condition,
+          Ecto.UUID.load!(fact),
+          "failure",
+          nil
+        ])
+      end
+
+    boundaries =
+      for {revision, kind, event, episode_id, purpose} <- [
+            {5, "flapping_started", "started", episode, "flap_start"},
+            {6, "flapping_ended", "ended", episode, "flap_end"},
+            {7, "flapping_started", "started", nil, "flap_start"},
+            {8, "flapping_ended", "ended", nil, "flap_end"},
+            {9, "firing", "started", episode, "failure"}
+          ] do
+        id = Ecto.UUID.bingenerate()
+
+        flap =
+          if episode_id,
+            do: %{"event" => event, "episode_id" => episode_id},
+            else: %{"event" => event}
+
+        evidence =
+          if kind == "firing", do: "9", else: "#{revision}/#{episode_id || Ecto.UUID.load!(id)}"
+
+        boundary = if event == "started", do: "flap_start", else: "flap_end"
+
+        message(%{incident_id: individual, id: id}, kind, revision, %{"flapping" => flap}, [
+          "individual",
+          individual,
+          evidence,
+          purpose,
+          boundary
+        ])
+      end
+
+    facts ++
+      boundaries ++
+      [
+        message(shared, "resolved", 2, %{}, ["condition", condition, "closure", "closure", nil]),
+        message(gap, "firing", 1, %{}, ["monitoring", loss, "1", "failure", nil]),
+        message(gap, "firing", 2, %{}, ["monitoring", loss, "2", "failure", nil]),
+        message(gap, "resolved", 3, %{}, ["monitoring", loss, "3", "closure", nil])
+      ]
+  end
+
+  defp message(owner, kind, revision, payload, expected) do
+    id = Map.get_lazy(owner, :id, &Ecto.UUID.bingenerate/0)
+
+    row =
+      Map.merge(owner, %{
+        id: id,
+        kind: kind,
+        attention_revision: revision,
+        payload: payload,
+        destination: "mailto:test@example.invalid",
+        status: "superseded",
+        inserted_at: NaiveDateTime.utc_now()
+      })
+
+    Repo.insert_all("occurrences", [row])
+    Repo.insert_all("correlation_credits", [%{occurrence_id: id, epoch: 1, limit: 3, spent: 0}])
+    {id, expected}
   end
 
   defp seed do
