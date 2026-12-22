@@ -65,9 +65,13 @@ defmodule Mondek.NotificationProjectPreview do
     enabled = NotificationDelivery.enabled?()
     # The first project revision stays zero until reviewed activation exists.
     # Work inspection is a separate live page and cannot authorize a replay.
+    # Incident state, runtime impacts and work are live annotations. Only
+    # published scopes and selectors determine the policy review boundary.
+    scopes = Enum.map(inventory.scopes, &{&1.id, &1.selector})
+
     state =
-      {0, manifest, inventory.scopes, inventory.generation, current, candidate,
-       mounted == :invalid, enabled}
+      {0, manifest, scopes, inventory.generation, current, candidate, mounted == :invalid,
+       enabled}
 
     digest = :crypto.hash(:sha256, :erlang.term_to_binary(state, [:deterministic]))
 

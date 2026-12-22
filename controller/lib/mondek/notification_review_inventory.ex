@@ -56,12 +56,11 @@ defmodule Mondek.NotificationReviewInventory do
           limit: ^(@limit + 1),
           select:
             {s.id, a.runner_id, a.source_id, a.source_key, s.result_key, s.environment, s.target,
-             s.condition, a.source_revision, a.desired_generation, i.id, i.condition_incident_id,
-             i.health, i.impacts, i.attention_revision, i.acknowledgement_revision, m.case_id}
+             s.condition, i.id, i.condition_incident_id, i.health, i.impacts, m.case_id}
       )
 
-    for {stream, runner, source, check, output, environment, target, condition, revision,
-         generation, incident, group, health, impacts, attention, ack, case_id} <- rows do
+    for {stream, runner, source, check, output, environment, target, condition, incident, group,
+         health, impacts, case_id} <- rows do
       selector = %{
         "kind" => "health",
         "runner_id" => runner,
@@ -78,7 +77,6 @@ defmodule Mondek.NotificationReviewInventory do
       %{
         id: "output:" <> stream,
         selector: selector,
-        revision: {revision, generation, attention, ack},
         impacts: Enum.map(impacts || [], & &1["key"]) |> Enum.sort(),
         open:
           if(incident,
@@ -115,7 +113,7 @@ defmodule Mondek.NotificationReviewInventory do
       Repo.all(
         from i in MonitoringIncident,
           where: i.status == "open",
-          select: {i.scope_key, {i.id, i.attention_revision, i.acknowledgement_revision}},
+          select: {i.scope_key, i.id},
           limit: ^(@limit + 1)
       )
       |> Map.new()
@@ -131,8 +129,7 @@ defmodule Mondek.NotificationReviewInventory do
         id: id,
         selector: %{"kind" => kind, key => value},
         impacts: [],
-        revision: open[id],
-        open: if(open[id], do: %{monitoring_incident_id: elem(open[id], 0)})
+        open: if(open[id], do: %{monitoring_incident_id: open[id]})
       }
     end
   end
