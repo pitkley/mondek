@@ -70,10 +70,13 @@ defmodule NotificationComparisonProfile do
             }
 
           ["--outage"] ->
-            outage(path, 1)
+            outage(path, 1, false)
 
           ["--outage", "16"] ->
-            outage(path, 16)
+            outage(path, 16, false)
+
+          ["--acknowledged"] ->
+            outage(path, 16, true)
         end
 
       false = Repo.exists?(Attempt)
@@ -100,7 +103,7 @@ defmodule NotificationComparisonProfile do
     ids
   end
 
-  defp install(path, count) do
+  defp install(path, count, split \\ false) do
     NotificationPolicyFixture.reset!()
     ids = configure(path, count)
     :ignore = NotificationActivation.start_link([])
@@ -139,6 +142,37 @@ defmodule NotificationComparisonProfile do
         }
       ]
     }
+
+    manifest =
+      if split do
+        [first | rest] = ids
+        [health, runner_mapping] = manifest["mappings"]
+
+        recipients =
+          for id <- ids do
+            %{
+              "id" => if(id == first, do: "ops", else: id),
+              "destinations" => [id],
+              "fallback" => id,
+              "interrupting" => [id]
+            }
+          end
+
+        extra =
+          for id <- rest, do: %{runner_mapping | "id" => "offline-" <> id, "recipient" => id}
+
+        put_in(
+          %{
+            manifest
+            | "recipients" => recipients,
+              "mappings" => [health, runner_mapping | extra]
+          },
+          ["routes", Access.at(0), "destinations"],
+          [first]
+        )
+      else
+        manifest
+      end
 
     {:ok, %{valid: true, review_token: token}} =
       NotificationProjectPreview.review(%{"manifest" => manifest})
@@ -265,9 +299,25 @@ defmodule NotificationComparisonProfile do
     {job, report}
   end
 
-  defp outage(path, count) do
-    {_, manifest} = install(path, count)
+  defp outage(path, count, held) do
+    {_, manifest} = install(path, count, held)
+    recipients = length(manifest["recipients"])
     {job, report} = seed_loss()
+
+    if held do
+      loss = Repo.one!(Mondek.MonitoringIncident)
+
+      opts = %{
+        "mode" => "until_incident_ends",
+        "scope" => "episode",
+        "revision" => loss.acknowledgement_revision,
+        "attention_revision" => loss.attention_revision
+      }
+
+      {:ok, _} =
+        MonitoringLoss.acknowledge(loss.id, opts, "Profile", DateTime.add(Fixtures.at(), 86_401))
+    end
+
     proposal = put_in(manifest, ["defaults", "loss"], "routine")
 
     {:ok, %{valid: true, review_token: token}} =
@@ -307,11 +357,21 @@ defmodule NotificationComparisonProfile do
 
     %{status: "pending"} = NotificationRestrictions.fetch(request)
     event = job.args["event_id"]
-    %{comparison: [%{recipient: "ops", actions: actions}]} = NotificationComparison.report(event)
-    @interruptions = length(actions)
-    ids = Enum.sort(Enum.map(actions, & &1["fact_id"]))
+    %{comparison: rows} = NotificationComparison.report(event)
+    ^recipients = length(rows)
+    ids = Enum.map(hd(rows).actions, & &1["fact_id"]) |> Enum.sort()
+    @interruptions = length(ids)
 
-    witnesses = count * @interruptions
+    for row <- rows do
+      ^ids = Enum.map(row.actions, & &1["fact_id"]) |> Enum.sort()
+
+      if held do
+        true = Enum.all?(row.actions, &(&1["status"] == "held"))
+        ^ids = Enum.sort(for %{"reason" => "acknowledgement", "fact" => id} <- row.gates, do: id)
+      end
+    end
+
+    witnesses = count * @interruptions * recipients
 
     [[^ids, ^witnesses]] =
       Repo.query!(
@@ -323,9 +383,9 @@ defmodule NotificationComparisonProfile do
         [Ecto.UUID.dump!(event)]
       ).rows
 
-    [[bytes]] =
+    [[bytes, gate_bytes]] =
       Repo.query!(
-        "SELECT octet_length(actions::text) FROM notification_decisions WHERE event_id=$1 AND active",
+        "SELECT sum(octet_length(actions::text)),sum(octet_length(gates::text)) FROM notification_decisions WHERE event_id=$1 AND active",
         [Ecto.UUID.dump!(event)]
       ).rows
 
@@ -333,6 +393,8 @@ defmodule NotificationComparisonProfile do
       interruptions: @interruptions,
       destinations: count,
       action_json_bytes: bytes,
+      recipients: recipients,
+      gate_json_bytes: gate_bytes,
       job_ms: (finished - started) / 1_000,
       decision_insert_ms: Process.get(:insert_us) / 1_000,
       contenders: timings
