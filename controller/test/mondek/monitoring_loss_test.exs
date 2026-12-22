@@ -475,6 +475,51 @@ defmodule Mondek.MonitoringLossTest do
     assert {:ok, {_, _}} = NotificationWorker.begin_attempt(fresh.id, time(12))
   end
 
+  for exhaust_again <- [false, true] do
+    @exhaust_again exhaust_again
+    test "later losses share the next opening after exhaustion, repeated=#{exhaust_again}" do
+      connect()
+      readiness = "10000000-0000-4000-8000-000000000002"
+      backlog = "10000000-0000-4000-8000-000000000003"
+      sample_other(backlog, "backlog", "OK", 1, 1)
+      sample_other(readiness, "readiness", "OK", 1, 1)
+      sample("UNKNOWN", 1, 1)
+      tick(6)
+      finish_pending(6, "exhausted")
+
+      if @exhaust_again do
+        sample_other(backlog, "backlog", "UNKNOWN", 2, 7)
+        tick(12)
+        finish_pending(12, "exhausted")
+      end
+
+      repeat_interruptions(readiness, "readiness", 1)
+      assert Repo.aggregate(Attempt, :count) == if(@exhaust_again, do: 3, else: 2)
+      assert Repo.aggregate(Occurrence, :count) == Repo.aggregate(Attempt, :count)
+    end
+  end
+
+  defp finish_pending(seconds, status) do
+    for o <- Repo.all(from o in Occurrence, where: o.status == "pending") do
+      assert {:ok, {notice, %Attempt{}}} = NotificationWorker.begin_attempt(o.id, time(seconds))
+
+      Monitoring.change(notice, %{
+        status: status,
+        delivered_at: if(status == "delivered", do: time(seconds))
+      })
+    end
+  end
+
+  defp repeat_interruptions(id, key, seq) do
+    for n <- 1..10 do
+      t = 20 * n + 20
+      sample_other(id, key, "UNKNOWN", seq + 2 * n - 1, t)
+      tick(t + 6)
+      finish_pending(t + 6, "delivered")
+      sample_other(id, key, "OK", seq + 2 * n, t + 10)
+    end
+  end
+
   for later_destination <- [false, true] do
     @later_destination later_destination
     test "new losses cannot join a split opening, later destination=#{later_destination}" do
@@ -533,12 +578,18 @@ defmodule Mondek.MonitoringLossTest do
       assert {:ok, _} =
                reviewed_monitoring_acknowledgement_fixture(loss.id, 0, "Resume alerts", time(16))
 
+      finish_pending(16, "delivered")
+      before = Repo.aggregate(Attempt, :count)
       sample_other(backlog, "backlog", "UNKNOWN", 3, 17)
       tick(22)
       fresh = Repo.get_by!(Occurrence, kind: "firing", inserted_at: time(22))
       assert fresh.destination == opening.destination
       assert [%{"assignment_id" => ^backlog}] = fresh.payload["member_snapshot"]
       assert :eligible = MonitoringLoss.delivery_eligibility(fresh, episode(), time(22))
+      finish_pending(22, "delivered")
+      sample_other(backlog, "backlog", "OK", 4, 23)
+      repeat_interruptions(backlog, "backlog", 4)
+      assert Repo.aggregate(Attempt, :count) == before + 1
     end
   end
 

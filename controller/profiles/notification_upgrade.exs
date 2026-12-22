@@ -291,6 +291,9 @@ defmodule NotificationUpgrade do
                "SELECT gap_id, incident_id, member, evidence FROM monitoring_interruptions"
              ).rows
 
+    assert [[incident, occurrence]] ==
+             Repo.query!("SELECT incident_id, obligation_id FROM monitoring_openings").rows
+
     assert [[occurrence, gap, 1]] ==
              Repo.query!("SELECT occurrence_id, gap_id, position FROM monitoring_notice_members").rows
   end
