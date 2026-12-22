@@ -16,6 +16,12 @@ Existing occurrences become version one under the default recipient with their f
 
 The controller reads older flapping state on demand. A pending start and suppression count carry over only when the incident and episode identify a single recorded destination. Ambiguous counts may restart at zero. Existing per-destination receipts and attempts remain authoritative. A deferred start with no recorded destination is discarded. A deferred end can still settle recorded attempts, and a newly qualified failure can still trigger delivery.
 
+## Monitoring interruption membership
+
+Back up PostgreSQL and stop older controllers and workers before upgrading. Startup migration `20261215120000` adds interruption records and per-message membership links. Allow storage for each admitted interruption, its recovery evidence and message links through the normal history period. Restore the backup to downgrade.
+
+The migration links an open incident’s existing firing only when its entire snapshot agrees with the live revision, including keys, start times and count. A notice without links remains legacy. Truncated or incomplete snapshots keep their frozen contents and revision-based retry gates. They cannot be split from guessed membership. New losses can create separate work. The last attempted legacy snapshot for each destination remains part of its terminal notice alongside any newer exact batches, subject to the 100-member display limit. The migration does not send notifications or replace existing jobs.
+
 ## Shared Critical batch receipts
 
 Stop older controller instances and workers before upgrading. The packaged controller automatically installs a forward-only migration that validates [exact batch receipts](EXACT-BATCH-DELIVERY.md) when a shared Critical covers a Warning. Older workers record batch acceptance too late for that validation. To roll back, restore the pre-upgrade backup with the previous controller.
