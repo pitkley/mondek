@@ -116,16 +116,46 @@ defmodule Mondek.NotificationActivationTest do
     end
   end
 
-  test "health also bounds a stalled query on an established connection" do
+  test "health waits for a briefly occupied pool" do
+    pool = start_supervised!({Repo, name: nil, pool_size: 1, pool: DBConnection.ConnectionPool})
+    previous = Repo.put_dynamic_repo(pool)
+
+    try do
+      probe =
+        Repo.checkout(fn ->
+          task = health_probe(pool)
+          assert Task.yield(task, 100) == nil
+          task
+        end)
+
+      assert json_response(Task.await(probe, 2000), 200)["status"] == "ok"
+    after
+      Repo.put_dynamic_repo(previous)
+    end
+  end
+
+  test "blocked health checks each have one deadline even with other connections available" do
+    pool = start_supervised!({Repo, name: nil, pool_size: 4, pool: DBConnection.ConnectionPool})
+
     capture_log(fn ->
       Repo.transaction(fn ->
         Repo.query!("LOCK TABLE notification_activation IN ACCESS EXCLUSIVE MODE")
-        probe = Task.async(fn -> json_response(get(build_conn(), "/health"), 503) end)
-        assert Task.await(probe, 2500)["error"]["code"] == "unavailable"
+
+        for _ <- 1..3 do
+          probe = health_probe(pool)
+          assert json_response(Task.await(probe, 2000), 503)["error"]["code"] == "unavailable"
+        end
       end)
     end)
 
-    assert json_response(get(build_conn(), "/health"), 200)
+    assert json_response(Task.await(health_probe(pool), 2000), 200)
+  end
+
+  defp health_probe(pool) do
+    Task.async(fn ->
+      Repo.put_dynamic_repo(pool)
+      get(build_conn(), "/health")
+    end)
   end
 
   test "legacy mode activates on every restart, including pause and SMTP edits" do
