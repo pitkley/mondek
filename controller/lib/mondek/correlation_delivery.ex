@@ -575,7 +575,7 @@ defmodule Mondek.CorrelationDelivery do
       rs = reservations(id)
       CaseControls.lock_owners!(Enum.map(rs, &ref(Repo.get!(Occurrence, &1.occurrence_id))))
       b = Repo.one!(from b in CorrelationBatch, where: b.id == ^id, lock: "FOR UPDATE")
-      a = Repo.get!(CorrelationAttempt, attempt_id)
+      a = Repo.get_by!(CorrelationAttempt, id: attempt_id, batch_id: id)
 
       if a.status == "started" or (success and a.status != "accepted") do
         CaseControls.change_row(a, %{
@@ -586,6 +586,9 @@ defmodule Mondek.CorrelationDelivery do
 
         if a.kind == "failure" do
           if success do
+            # The condition trigger verifies the entire receipt in this transaction.
+            CaseControls.change_row(b, %{status: "accepted", accepted_at: at})
+
             for r <- rs do
               CaseControls.change_row(r, %{status: "accepted"})
               o = Repo.get!(Occurrence, r.occurrence_id)
@@ -594,8 +597,6 @@ defmodule Mondek.CorrelationDelivery do
               if o.status not in ["delivered", "superseded", "suppressed"],
                 do: CaseControls.change_row(o, %{status: "superseded"})
             end
-
-            CaseControls.change_row(b, %{status: "accepted", accepted_at: at})
           else
             if b.status != "accepted", do: release!(b)
           end

@@ -645,12 +645,7 @@ defmodule Mondek.Conditions do
         where:
           o.condition_incident_id == ^fact.condition_incident_id and
             o.covered_warn_fact_id == ^fact.id,
-        where:
-          fragment(
-            "EXISTS (SELECT 1 FROM attempts WHERE occurrence_id=? AND status='accepted') OR EXISTS (SELECT 1 FROM correlation_reservations WHERE occurrence_id=? AND status='accepted')",
-            o.id,
-            o.id
-          )
+        where: fragment("mondek_condition_receipt(?)", o.id)
     )
   end
 

@@ -5,6 +5,12 @@ defmodule Mondek.ConditionsTest do
 
   alias Mondek.{
     Conditions,
+    CorrelationAttempt,
+    CorrelationBatch,
+    CorrelationCredit,
+    CorrelationReservation,
+    CorrelationDelivery,
+    NotificationWorker,
     ConditionIncident,
     ConditionFact,
     Configuration,
@@ -18,7 +24,7 @@ defmodule Mondek.ConditionsTest do
     elastic = member("Elasticsearch", source: "other-source")
     group = record(linux, "CRIT", 1)
     [critical] = occurrences(group)
-    assert Repo.get!(Mondek.CorrelationCredit, critical.id).limit > 0
+    assert Repo.get!(CorrelationCredit, critical.id).limit > 0
     jobs = jobs()
     initial_fact_ids = facts(group) |> Enum.map(& &1.id) |> Enum.sort()
     assert group.attention_revision == 1
@@ -205,6 +211,102 @@ defmodule Mondek.ConditionsTest do
     assert Repo.get!(ConditionIncident, group.id).status == "open"
     assert Repo.get!(ConditionFact, warn_fact.id).ended_at == nil
     assert length(occurrences(group)) == 1
+  end
+
+  test "accepted shared Critical batch survives job repair without native redelivery" do
+    {batch, attempt, crit, warn, other, members} = shared_batch()
+    assert {:ok, _} = CorrelationDelivery.finish(batch.id, attempt.id, {:ok, :smtp}, tick(5))
+    assert Repo.get!(ConditionFact, warn.condition_fact_id).covered_by_occurrence_id == crit.id
+    assert Repo.get!(CorrelationBatch, batch.id).status == "accepted"
+
+    Repo.delete_all(from j in Oban.Job, where: j.worker == "Mondek.CorrelationDeliveryWorker")
+    CorrelationDelivery.repair!()
+    assert Repo.exists?(from j in Oban.Job, where: j.worker == "Mondek.CorrelationDeliveryWorker")
+    assert Repo.get!(CorrelationAttempt, attempt.id).status == "accepted"
+    assert Enum.all?(CorrelationDelivery.reservations(batch.id), &(&1.status == "accepted"))
+    assert {:ok, :wait} = CorrelationDelivery.begin_attempt(batch.id, tick(70))
+
+    for o <- [crit, other, warn] do
+      assert {:ok, :superseded} = NotificationWorker.begin_attempt(o.id, tick(70))
+    end
+
+    for o <- [crit, other] do
+      assert Repo.get!(CorrelationCredit, o.id).spent == 1
+    end
+
+    refute Repo.exists?(Attempt)
+
+    # Re-evaluate the original pending snapshot so its persisted superseded
+    # status cannot mask a broken recipient-scoped receipt lookup.
+    group = Repo.get!(ConditionIncident, warn.condition_incident_id)
+    assert :superseded = Conditions.delivery_eligibility(warn, group, tick(70))
+
+    assert :eligible =
+             Conditions.delivery_eligibility(%{warn | destination: "other"}, group, tick(70))
+
+    Enum.each(members, &record(&1, "OK", 71))
+    Repo.delete_all(Oban.Job)
+    assert Mondek.Correlations.prune!(tick(100), 10) == 0
+    assert {:ok, {:send, _, terminal, _}} = CorrelationDelivery.begin_attempt(batch.id, tick(72))
+    assert terminal.kind == "terminal"
+    assert {:ok, _} = CorrelationDelivery.finish(batch.id, terminal.id, {:ok, :smtp}, tick(73))
+    assert {:ok, :done} = CorrelationDelivery.begin_attempt(batch.id, tick(74))
+    refute Repo.exists?(from o in Occurrence, where: o.kind == "resolved")
+    assert Mondek.Correlations.prune!(tick(100), 10) == 1
+  end
+
+  test "a rejected shared batch grants no coverage and preserves native fallback" do
+    {batch, attempt, crit, warn, _, _} = shared_batch()
+
+    assert {:ok, _} =
+             CorrelationDelivery.finish(batch.id, attempt.id, {:error, :rejected}, tick(5))
+
+    refute Repo.get!(ConditionFact, warn.condition_fact_id).covered_by_occurrence_id
+    assert {:ok, {%Occurrence{}, _}} = NotificationWorker.begin_attempt(crit.id, tick(6))
+    assert Repo.get!(CorrelationCredit, crit.id).spent == 2
+  end
+
+  test "late acceptance after abandonment covers only the original warning without recharging" do
+    {batch, attempt, crit, warn, _, _} = shared_batch()
+    assert {:ok, :wait} = CorrelationDelivery.begin_attempt(batch.id, tick(70))
+    assert Repo.get!(CorrelationAttempt, attempt.id).status == "ambiguous"
+    refute Repo.get!(ConditionFact, warn.condition_fact_id).covered_by_occurrence_id
+    assert {:ok, _} = CorrelationDelivery.finish(batch.id, attempt.id, {:ok, :smtp}, tick(71))
+    assert {:ok, _} = CorrelationDelivery.finish(batch.id, attempt.id, {:ok, :smtp}, tick(72))
+    fact = Repo.get!(ConditionFact, warn.condition_fact_id)
+    assert fact.covered_by_occurrence_id == crit.id
+    assert fact.covered_at == tick(71)
+    assert {:ok, :superseded} = NotificationWorker.begin_attempt(crit.id, tick(73))
+    assert Repo.get!(CorrelationCredit, crit.id).spent == 1
+    refute Repo.exists?(Attempt)
+  end
+
+  test "a reservation alone or a terminal receipt cannot prove exact failure coverage" do
+    {batch, attempt, crit, warn, other, _} = shared_batch()
+    fact = Repo.get!(ConditionFact, warn.condition_fact_id)
+    Repo.update_all(CorrelationReservation, set: [status: "accepted"])
+    Monitoring.change(batch, %{status: "accepted", accepted_at: tick(5)})
+
+    reject = fn occurrence ->
+      assert_raise Postgrex.Error, ~r/accepted coverage must reference/, fn ->
+        Monitoring.change(fact, %{covered_by_occurrence_id: occurrence.id, covered_at: tick(5)})
+      end
+    end
+
+    reject.(crit)
+    terminal = Monitoring.change(attempt, %{status: "accepted", kind: "terminal"})
+    reject.(crit)
+    Monitoring.change(terminal, %{kind: "failure"})
+    reject.(other)
+    wrong_destination = Monitoring.change(batch, %{destination: "other"})
+    reject.(crit)
+
+    Monitoring.change(wrong_destination, %{
+      destination: batch.destination,
+      payload: Map.put(batch.payload, "members", [])
+    })
+
+    reject.(crit)
   end
 
   test "warning waits only while eligible critical has live retry budget" do
@@ -662,6 +764,45 @@ defmodule Mondek.ConditionsTest do
     assert Repo.aggregate(OccurrenceEvidence, :count) == 0
     refute Repo.exists?(from i in Incident, where: i.condition_incident_id == ^group.id)
     assert Repo.aggregate(Assignment, :count) >= 4
+  end
+
+  defp shared_batch do
+    linux = member("Linux", source: "one")
+    elastic = member("Elastic", source: "two")
+    disk = member("Other", key: "other.disk")
+    group = record(linux, "WARN", 1)
+    record(elastic, "CRIT", 2)
+    other = record(disk, "CRIT", 1)
+    crit = occurrence(group, "severity", "CRIT")
+    warn = occurrence(group, "severity", "WARN")
+    assert crit.covered_warn_fact_id == warn.condition_fact_id
+
+    {:ok, review} =
+      Mondek.Correlations.preview(
+        %{
+          "action" => "create",
+          "request_id" => Ecto.UUID.generate(),
+          "title" => "Cluster",
+          "reason" => "Related",
+          "episodes" => [
+            %{"type" => "condition", "id" => group.id},
+            %{"type" => "condition", "id" => other.id}
+          ]
+        },
+        tick(3)
+      )
+
+    {:ok, r} = Mondek.Correlations.apply(review["review_token"], tick(3))
+
+    Repo.get!(Mondek.CorrelationCase, r["case_id"])
+    |> Ecto.Changeset.change(batching_enabled: true)
+    |> Repo.update!()
+
+    assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(crit.id, tick(4))
+    batch = Repo.one!(CorrelationBatch)
+    {:ok, {:send, _, attempt, _}} = CorrelationDelivery.begin_attempt(batch.id, tick(4))
+
+    {batch, attempt, crit, warn, occurrence(other, "severity", "CRIT"), [linux, elastic, disk]}
   end
 
   defp member(label, options \\ []) do
