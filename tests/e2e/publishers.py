@@ -523,7 +523,9 @@ class PublisherAcceptance(CoverageAcceptance):
             "successor independently recovers after its saved witness",
             lambda: self.measured("service-b", "production", "OK", boundary),
         )
-        assert self.request(self.saved_decision_path) == self.saved_decision, (
+        current = self.request(self.saved_decision_path)
+        # Each read has a new query timestamp. The saved witness must be identical.
+        assert current == {**self.saved_decision, "as_of": current["as_of"]}, (
             "Later health rewrote the saved replacement witness"
         )
         boundary = self.samples({"service-b/elasticsearch": {"used_percent": 96}})

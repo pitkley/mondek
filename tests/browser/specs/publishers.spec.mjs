@@ -160,7 +160,8 @@ test('reviewed replacement accepts independent Critical evidence and restores ne
   expect(witness.items[0].successor_health).toBe('CRIT');
   await mode(request, { grouped_samples: { 'service-b/elasticsearch': healthy } });
   const recovered = await observerResult(request, b.runner_id, 'OK', { after: Date.now() });
-  expect(await api(request, `/api/v1/publishers/${a.id}/events/${saved.id}`)).toEqual(witness);
+  const current = await api(request, `/api/v1/publishers/${a.id}/events/${saved.id}`);
+  expect(current).toEqual({ ...witness, as_of: current.as_of });
   await page.locator('#publisher-history .publisher-history-event').filter({ hasText: reason }).getByRole('link', { name: 'Inspect saved decision and evidence', exact: true }).click();
   await expect(page.locator('#publisher-saved-decision-heading')).toBeFocused();
   await expect(page.locator('#publisher-saved-decision-heading')).toBeInViewport();
