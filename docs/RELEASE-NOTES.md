@@ -1,23 +1,25 @@
-# Mondek 0.0.17
+# Mondek 0.0.18
 
-Controller and SDK versions are both `0.0.17`, with Git tag `v0.0.17` and controller image tag `0.0.17`. Run matching controller and SDK versions. No check definition changes are required.
+Controller and SDK versions are both `0.0.18`, with Git tag `v0.0.18` and controller image tag `0.0.18`. Run matching controller and SDK versions. Existing checks and single-receiver settings need no changes.
 
-## Notification delivery across destination changes
+## Send notifications to multiple destinations
 
-Changing a destination no longer lets another receiver’s acceptance silence an alert. [Flapping notifications](RUNNERS-AND-NOTIFICATIONS.md) keep pending starts, suppression counts and new impacts separate for each destination. If a failure qualifies after a destination change, the active receiver gets the failure even when the previous receiver owns the deferred boundary.
+A [private configuration file](NOTIFICATION-DESTINATIONS.md) can select up to sixteen SMTP and webhook destinations for one audience. Each destination has independent delivery capacity, retries and recovery history. Adding a receiver does not replay earlier alerts. A single acknowledgement still covers the incident.
 
-Shared incidents can use another eligible contributor’s evidence before the first attempt. Retries keep the original message and budget. An accepted Critical batch also records the Warning it covered, preventing a duplicate alert.
+Open **Notifications → Destination tests** to validate the mounted file without applying it or sending anything. You can also confirm a synthetic test to one running destination before making it active. Test sends are rate limited, audited and unavailable while delivery is paused.
 
-## Monitoring loss
+## Inspect partial delivery
 
-[Monitoring notices](MONITORING-LOSS.md) track each interruption through restoration. A delayed first message reflects the results still missing when delivery starts. After an acknowledgement splits the opening notice, new interruptions alert separately. Each destination receives a closing notice for the interruptions included in its attempted messages, even when the same result lost monitoring more than once.
+Notification, incident and result views show how many intended receivers accepted each event. Expand a notification to inspect individual attempts, remaining budget and the next action. Prior coverage and skipped receivers appear separately. Older notifications with unknown intent have no delivery ratio.
 
-## Controller dependencies
+## Scheduling and recovery
 
-This release updates Phoenix LiveView to 1.2.18, Plug to 1.21.0 and Postgrex to 0.23.1 following Hex security advisories. Multipart forms still accept ordinary fields. Mondek rejects nonempty file uploads.
+Held work is rechecked independently of monitoring ticks. If a destination disappears, Mondek preserves its original address and retry budget while waiting for restoration. **Blocked messages expire after seven days by default.** Set `MONDEK_TRANSPORT_HOLD_SECONDS` before upgrading to choose another timeout. Expired failures stay visible while the incident remains open.
 
-## Upgrading
+New interruptions can trigger a fresh notice after an earlier monitoring alert exhausts its retries. When a scoped acknowledgement ends, repeated losses are grouped again.
 
-Back up PostgreSQL and runner state. Stop older controllers and workers before starting one upgraded controller. Allow time and disk space for [notification backfill](UPGRADING.md#notification-obligations-and-message-versions) and [monitoring membership](UPGRADING.md#monitoring-interruption-membership). Keep previous destination settings available while outstanding work drains. Restore the backup to downgrade.
+## Upgrading from 0.0.17
 
-Export any detailed flapping history you need before upgrading. [Retention](RETENTION.md#flapping) compacts older unattempted suppression records on long-running incidents and keeps their counts.
+Back up PostgreSQL, runner state and destination settings. Stop older controllers and workers before starting one upgraded controller. Allow time and disk space for the [notification history index rebuild and queue handover](UPGRADING.md#notification-queue-handover). Check `/health` and outstanding deliveries after startup. Keep earlier receivers configured while work drains. Restore the matching backup to downgrade.
+
+The Python source distribution now uses POSIX pax archive headers for PyPI.
