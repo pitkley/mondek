@@ -261,7 +261,8 @@ defmodule Mondek.CorrelationDelivery do
   defp maybe_batch!(o, id, at) do
     c = Repo.get!(CorrelationCase, id)
 
-    if c.batching_enabled and is_nil(o.payload["flapping"]) and
+    if c.batching_enabled and Mondek.NotificationDelivery.available?(o) and
+         is_nil(o.payload["flapping"]) and
          o.kind not in ["resolved", "flapping_recovery"] and
          native_eligibility(o, at) == :eligible do
       eligible =
@@ -363,6 +364,14 @@ defmodule Mondek.CorrelationDelivery do
 
         ms = CaseControls.members(c.id)
 
+        Repo.query!(
+          """
+          UPDATE occurrences SET first_eligible_at = $1
+          WHERE id = ANY($2::uuid[]) AND first_eligible_at IS NULL
+          """,
+          [at, Enum.map(originals, &Ecto.UUID.dump!(&1.id))]
+        )
+
         Enum.each(originals, fn o ->
           credit = Repo.get!(CorrelationCredit, o.id)
           CaseControls.change_row(credit, %{handover_until: b.deadline})
@@ -431,7 +440,7 @@ defmodule Mondek.CorrelationDelivery do
             lock: "FOR UPDATE"
         )
 
-      at = at || Monitoring.now()
+      at = at || Mondek.NotificationScheduler.now()
       CaseControls.reconcile!(c.id, at)
 
       cond do
@@ -453,7 +462,8 @@ defmodule Mondek.CorrelationDelivery do
               release!(b)
               :wait
 
-            not Mondek.NotificationDelivery.enabled?() ->
+            not Mondek.NotificationDelivery.enabled?() or
+                not Mondek.NotificationDelivery.available?(b) ->
               :delivery_disabled
 
             true ->
@@ -483,7 +493,7 @@ defmodule Mondek.CorrelationDelivery do
           recover_attempt!(b, at)
 
         b.terminal_status in ["waiting", "pending"] ->
-          if Mondek.NotificationDelivery.enabled?(),
+          if Mondek.NotificationDelivery.enabled?() and Mondek.NotificationDelivery.available?(b),
             do: terminal!(b, refs, at),
             else: :delivery_disabled
 

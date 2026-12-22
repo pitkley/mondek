@@ -23,7 +23,7 @@ defmodule Mondek.Application do
           MondekWeb.Endpoint
         ] ++
         if(Application.get_env(:mondek, :sweep_enabled, true),
-          do: [Mondek.Sweeper, Mondek.RetentionSweeper],
+          do: [Mondek.Sweeper, Mondek.NotificationScheduler, Mondek.RetentionSweeper],
           else: []
         )
 

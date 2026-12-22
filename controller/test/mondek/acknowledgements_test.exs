@@ -361,6 +361,73 @@ defmodule Mondek.AcknowledgementsTest do
     assert Repo.aggregate(Control, :count) == 0
   end
 
+  test "a persisted deadline releases the same job once without new evidence or a control edit" do
+    fire()
+
+    reviewed_maintenance_fixture(
+      "10000000-0000-4000-8000-000000000001",
+      120,
+      "Service work",
+      at()
+    )
+
+    job = Repo.one!(Oban.Job)
+    o = Repo.one!(Occurrence)
+    assert {:ok, {:gated, 120}} = NotificationWorker.begin_attempt(o.id, at(), job)
+    due = DateTime.add(at(), 120)
+
+    Monitoring.change(Repo.get!(Oban.Job, job.id), %{
+      state: "scheduled",
+      scheduled_at: DateTime.add(due, 30)
+    })
+
+    assert [[nil, deadline]] =
+             Repo.query!("SELECT first_eligible_at, next_due_at FROM occurrences").rows
+
+    assert deadline == DateTime.to_naive(due)
+    assert {:ok, {0, _}} = Mondek.NotificationScheduler.wake(DateTime.add(due, -1, :microsecond))
+    assert {:ok, {1, _}} = Mondek.NotificationScheduler.wake(due)
+    assert {:ok, {0, _}} = Mondek.NotificationScheduler.wake(due)
+    assert Repo.one!(Oban.Job).state == "available"
+    refute Repo.exists?(Attempt)
+
+    assert {:ok, {_, %Attempt{}}} =
+             NotificationWorker.begin_attempt(o.id, due, Repo.one!(Oban.Job))
+
+    assert [[first, nil]] =
+             Repo.query!("SELECT first_eligible_at, next_due_at FROM occurrences").rows
+
+    assert first == DateTime.to_naive(due)
+  end
+
+  test "scheduler startup recovers a missed release and skips a locked job" do
+    incident = fire()
+    reviewed_acknowledgement_fixture(incident.id, options(incident), "Investigating", at())
+    job = Repo.one!(Oban.Job)
+    o = Repo.one!(Occurrence)
+    assert {:ok, {:gated, 86_400}} = NotificationWorker.begin_attempt(o.id, at(), job)
+
+    Monitoring.change(Repo.get!(Oban.Job, job.id), %{
+      state: "scheduled",
+      scheduled_at: DateTime.add(Monitoring.now(), 86_400)
+    })
+
+    reviewed_acknowledgement_fixture(incident.id, 0, "Resume notifications", at())
+
+    assert {:ok, :ok} =
+             Repo.transaction(fn ->
+               Repo.query!("SELECT id FROM oban_jobs FOR UPDATE")
+               task = Task.async(fn -> Mondek.NotificationScheduler.wake(Monitoring.now()) end)
+               assert {:ok, {0, _}} = Task.await(task)
+               :ok
+             end)
+
+    pid = start_supervised!(Mondek.NotificationScheduler)
+    :sys.get_state(pid)
+    assert Repo.one!(Oban.Job).state == "available"
+    refute Repo.exists?(Attempt)
+  end
+
   defp fire(health \\ "CRIT") do
     connect()
     ingest(measurement(health))

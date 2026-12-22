@@ -150,6 +150,13 @@ defmodule Mondek.WebhookNotificationTest do
     configure(directory, url <> "changed")
     assert {:error, :webhook_configuration_unavailable} = NotificationDelivery.deliver(occurrence)
     refute_receive {:received, _, _, _}, 50
+    job = Repo.one!(Oban.Job)
+    assert {:snooze, 30} = Mondek.NotificationWorker.perform(job)
+    refute Repo.exists?(Attempt)
+    assert Repo.get!(Mondek.CorrelationCredit, occurrence.id).spent == 0
+
+    assert [[["transport_unavailable"]]] ==
+             Repo.query!("SELECT hold_reasons FROM occurrences").rows
 
     config = %{
       original

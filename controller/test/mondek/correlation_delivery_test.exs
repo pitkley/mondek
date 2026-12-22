@@ -82,6 +82,10 @@ defmodule Mondek.CorrelationDeliveryTest do
     Application.put_env(:mondek, :notification_adapter, :webhook)
     assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(x.id, at())
     batch = Repo.one!(CorrelationBatch)
+
+    assert [[2]] ==
+             Repo.query!("SELECT count(*) FROM occurrences WHERE first_eligible_at = $1", [at()]).rows
+
     Application.put_env(:mondek, :notification_adapter, :off)
 
     assert {:ok, :delivery_disabled} = CorrelationDelivery.begin_attempt(batch.id, at())

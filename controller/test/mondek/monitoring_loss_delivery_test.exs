@@ -94,6 +94,9 @@ defmodule Mondek.MonitoringLossDeliveryTest do
     refute replacement.id == original_job.id
     assert replacement.max_attempts == original_job.max_attempts
     assert replacement.attempt == 0
+    assert :ok = NotificationWorker.perform(original_job)
+    assert Repo.aggregate(Attempt, :count) == 1
+    assert Repo.get!(Mondek.CorrelationCredit, occurrence.id).spent == 0
 
     audit = Repo.one!(from c in Control, where: c.kind == "notification_retry")
     assert audit.monitoring_incident_id == incident.id

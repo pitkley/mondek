@@ -296,16 +296,25 @@ defmodule Mondek.WebhookNotification do
 
   def render!(template, document), do: NotificationTemplate.render!(template, document)
 
-  def deliver(occurrence) do
+  defp destination(occurrence) do
     envelope = occurrence.payload["webhook_delivery"]
     config = Application.get_env(:mondek, :webhook)
     destination = config && config.destinations[envelope["destination_id"]]
+
+    if destination && fingerprint(destination.url) == envelope["destination_hash"],
+      do: destination
+  end
+
+  def available?(occurrence), do: not is_nil(destination(occurrence))
+
+  def deliver(occurrence) do
+    envelope = occurrence.payload["webhook_delivery"]
 
     cond do
       envelope["render_error"] ->
         {:error, :webhook_template_failed}
 
-      destination && fingerprint(destination.url) == envelope["destination_hash"] ->
+      destination = destination(occurrence) ->
         request(destination, occurrence.id, envelope["body"])
 
       true ->

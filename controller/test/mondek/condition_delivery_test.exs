@@ -426,7 +426,10 @@ defmodule Mondek.ConditionDeliveryTest do
     assert Repo.get!(ConditionIncident, group.id).status == "closed"
     assert Enum.sort(Enum.map(Repo.all(Observation), & &1.id)) == evidence
     assert Repo.aggregate(OccurrenceEvidence, :count) == 3
-    assert :ok = NotificationWorker.perform(job(resolution))
+    # Simulate the missing job being restored after testing retention without it.
+    restored = Monitoring.change(job(resolution), %{state: "available", completed_at: nil})
+    assert :ok = NotificationWorker.perform(restored)
+    Monitoring.change(restored, %{state: "completed", completed_at: at()})
     assert_receive {:condition_webhook, _, _, true}
     assert {:ok, _} = Sweeper.sweep(future)
     assert Repo.aggregate(ConditionIncident, :count) == 0

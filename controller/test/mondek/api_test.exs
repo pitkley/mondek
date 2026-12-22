@@ -92,6 +92,17 @@ defmodule Mondek.APITest do
       )
     )
 
+    notice = Repo.get!(Mondek.Occurrence, job.args["occurrence_id"])
+
+    Mondek.NotificationScheduler.record!(
+      %{notice | gate_revision: -1},
+      job,
+      Monitoring.now(),
+      ["maintenance"],
+      nil,
+      false
+    )
+
     # Replace one read-only dependency of receipt discovery with a slow view.
     # The original evidence table and its constraints stay intact.
     Repo.query!("ALTER TABLE publisher_lifecycle_evidence RENAME TO retention_test_evidence")
@@ -123,6 +134,7 @@ defmodule Mondek.APITest do
     start_supervised!(Mondek.RetentionSweeper)
     backend = wait_for_sleeping_retention(System.monotonic_time(:millisecond) + 4_000)
     start_supervised!(Mondek.Sweeper)
+    start_supervised!(Mondek.NotificationScheduler)
 
     state =
       Map.merge(Map.take(opening, ~w(installation_id session_id assignment_id generation)), %{

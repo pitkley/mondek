@@ -4,6 +4,7 @@ defmodule Mondek.NotificationWorker do
   @moduledoc "Durable at-least-once notification delivery; an attempt starts before external I/O."
   use Oban.Worker, queue: :notifications, max_attempts: 100
   import Ecto.Query
+  alias Mondek.NotificationScheduler
   alias Mondek.{Repo, Monitoring, MonitoringLoss, Conditions, Occurrence, Attempt}
 
   @impl Oban.Worker
@@ -48,6 +49,9 @@ defmodule Mondek.NotificationWorker do
           job.attempt >= job.max_attempts
         )
 
+      {:error, :stale_job} ->
+        :ok
+
       {:error, reason} ->
         {:error, inspect(reason)}
     end
@@ -60,9 +64,26 @@ defmodule Mondek.NotificationWorker do
       case_id = Mondek.CorrelationDelivery.lock_native!(occurrence)
       context = Monitoring.lock_delivery_context!(occurrence, at)
       occurrence = Repo.one!(from o in Occurrence, where: o.id == ^id, lock: "FOR UPDATE")
+      # A discarded job from before a manual retry must never use the new
+      # epoch. A replaced message still returns its own terminal outcome.
+      if job && job.id && occurrence.status not in ["superseded", "delivered", "suppressed"] do
+        current =
+          Repo.one(
+            from j in Oban.Job,
+              where:
+                j.id == ^job.id and j.worker == "Mondek.NotificationWorker" and
+                  j.state in ["executing", "available", "scheduled", "retryable"] and
+                  fragment("?->>'occurrence_id' = ?", j.args, ^id),
+              lock: "FOR UPDATE",
+              select: j.id
+          )
+
+        unless current, do: Repo.rollback(:stale_job)
+      end
+
       # Production dispatch samples the clock after lock waits; tests may inject
       # a controlled instant to exercise exact boundaries.
-      at = at || Monitoring.now()
+      at = at || NotificationScheduler.now()
 
       eligibility = Monitoring.delivery_context_eligibility(occurrence, context, at)
 
@@ -70,6 +91,9 @@ defmodule Mondek.NotificationWorker do
         cond do
           eligibility in [:delivered, :superseded, :suppressed] ->
             {occurrence, eligibility}
+
+          occurrence.status == "exhausted" ->
+            {occurrence, :exhausted}
 
           not Mondek.NotificationDelivery.enabled?() ->
             {occurrence, :delivery_disabled}
@@ -105,16 +129,40 @@ defmodule Mondek.NotificationWorker do
       id = occurrence.id
       job = if job, do: %{job | args: Map.put(job.args, "occurrence_id", id)}
 
-      if job && job.id && not match?({:gated, _, _}, eligibility),
-        do:
-          Repo.update_all(
-            from(j in Oban.Job,
-              where: j.id == ^job.id and fragment("?->>'occurrence_id' = ?", j.args, ^id)
-            ),
-            set: [args: Map.delete(job.args, "mondek_hold_revision")]
-          )
+      eligibility =
+        if eligibility == :eligible and not Mondek.NotificationDelivery.available?(occurrence),
+          do: {:gated, ["transport_unavailable"], DateTime.add(at, 30)},
+          else: eligibility
+
+      {reasons, due} =
+        case eligibility do
+          {:gated, gates, until} -> {gates, until}
+          :delivery_disabled -> {["delivery_disabled"], DateTime.add(at, 30)}
+          _ -> {nil, nil}
+        end
+
+      if job && job.id do
+        # Oban overwrites meta during snooze. Fence the wake against the
+        # exact revision and message even if an edit races the snooze commit.
+        args =
+          if reasons,
+            do: Map.put(job.args, "mondek_hold_revision", occurrence.gate_revision),
+            else: Map.delete(job.args, "mondek_hold_revision")
+
+        Repo.update_all(
+          from(j in Oban.Job,
+            where: j.id == ^job.id and fragment("?->>'occurrence_id' = ?", j.args, ^id)
+          ),
+          set: [args: args]
+        )
+      end
+
+      NotificationScheduler.record!(occurrence, job, at, reasons, due, eligibility == :eligible)
 
       case eligibility do
+        :exhausted ->
+          :exhausted
+
         :delivered ->
           :delivered
 
@@ -129,17 +177,6 @@ defmodule Mondek.NotificationWorker do
           :delivery_disabled
 
         {:gated, _gates, until} ->
-          if job && job.id do
-            # Oban overwrites meta while snoozing; args retain our durable gate
-            # revision so a concurrent cancellation cannot strand a long hold.
-            Repo.update_all(
-              from(j in Oban.Job,
-                where: j.id == ^job.id and fragment("?->>'occurrence_id' = ?", j.args, ^id)
-              ),
-              set: [args: Map.put(job.args, "mondek_hold_revision", occurrence.gate_revision)]
-            )
-          end
-
           seconds =
             if until,
               do: max(1, div(DateTime.diff(until, at, :microsecond) + 999_999, 1_000_000)),

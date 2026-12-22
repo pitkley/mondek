@@ -38,7 +38,7 @@ defmodule Mondek.MonitoringLoss do
   @doc false
   def lock_delivery_incident!(id, at \\ nil) do
     incident = lock_incident!(id)
-    at = at || Monitoring.now()
+    at = at || Mondek.NotificationScheduler.now()
     # Dispatch must honor committed retirement/recovery immediately, including
     # the interval before the next sweep. Reads take no later assignment locks.
     if incident.status == "open" do
