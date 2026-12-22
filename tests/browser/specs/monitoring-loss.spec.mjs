@@ -222,7 +222,13 @@ test('real monitoring failures debounce, group by runner, hold original delivery
     expect(current.current.session_id).toBe(baseline.current.session_id);
     expect((await snapshot(request)).incidents.some((row) => row.assignment_id === consumerId && row.status === 'open' && row.health === 'WARN')).toBe(true);
     await expect.poll(async () => (await occurrence(request, episode.id, 'resolved'))?.status).toBe('delivered');
-    expect((await occurrence(request, episode.id, 'resolved')).payload.closing_evidence).toEqual(ended.closing_evidence);
+    // The receipt also identifies the exact interruption that this receiver saw.
+    const resolved = await occurrence(request, episode.id, 'resolved');
+    const interrupted = opening.payload.member_snapshot[0];
+    expect(interrupted.since_at).toBeTruthy();
+    const restored = ended.closing_evidence.find(row => row.stream_id === interrupted.stream_id);
+    expect(restored).toBeDefined();
+    expect(resolved.payload.closing_evidence).toEqual([{ ...restored, since_at: interrupted.since_at }]);
     await page.setViewportSize({ width: 1280, height: 900 });
     await checkpoint(page, testInfo, 'monitoring-restored-with-warning-target');
     await attachState(request, testInfo, 'monitoring-loss-delivery-and-restoration');
@@ -439,11 +445,19 @@ test('maintenance holds a new monitoring episode until uncovered results join it
     expect((await grouped(request, 3)).id).toBe(episode.id);
     await expect.poll(async () => (await occurrence(request, episode.id))?.status).toBe('delivered');
     const released = await occurrence(request, episode.id);
-    expect(released.id).toBe(held.id);
-    expect(released.payload).toEqual(held.payload);
+    const original = (await snapshot(request)).occurrences.find(row => row.id === held.id);
+    expect(original.status).toBe('superseded');
+    expect(original.attempt_count).toBe(0);
+    expect(original.payload).toEqual(held.payload);
+    expect(released.id).not.toBe(held.id);
+    expect(released.obligation_id).toBeTruthy();
+    expect(released.obligation_id).toBe(held.obligation_id);
+    expect(released.message_version).toBe(held.message_version + 1);
+    expect(released.payload.member_count).toBe(3);
+    expect(released.payload.member_snapshot.map(member => member.stream_id)).toContain(baseline.id);
     expect(released.attempt_count).toBe(1);
     await page.setViewportSize({ width: 390, height: 844 });
-    await checkpoint(page, testInfo, 'partial-maintenance-releases-original-notification');
+    await checkpoint(page, testInfo, 'partial-maintenance-refreshes-unattempted-notification');
 
     await healthy(request);
     await expect(page.locator('#incident-page, #overview-panel').filter({has: page.locator('#preview-loss-evidence')})).toContainText('Monitoring restored');
