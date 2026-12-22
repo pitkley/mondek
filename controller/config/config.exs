@@ -19,6 +19,7 @@ config :mondek, Oban,
     notifications: 4,
     notification_legacy: 2,
     notification_control: 1,
+    notification_comparisons: 2,
     notification_cases: 1,
     correlations: 2,
     provider_decisions: 2

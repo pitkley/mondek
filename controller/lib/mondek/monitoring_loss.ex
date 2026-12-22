@@ -906,6 +906,10 @@ defmodule Mondek.MonitoringLoss do
   defp holds(rows, at) do
     maintenance = Maintenance.active_for_rows(rows, at)
     deferred = Mondek.DeferredOutput.covering_until(rows, at)
+    holds(rows, maintenance, deferred)
+  end
+
+  defp holds(rows, maintenance, deferred) do
     holds = Enum.map(rows, &{Map.get(maintenance, &1["key"], []), deferred[&1["key"]]})
 
     if Enum.all?(holds, fn {windows, until} -> windows != [] or not is_nil(until) end) do
@@ -947,9 +951,34 @@ defmodule Mondek.MonitoringLoss do
     end
   end
 
-  defp delivery_holds(gaps, incident, at) do
-    active = Monitoring.acknowledgement_active?(incident, at)
+  @doc false
+  def decision_gates(incident, ids, at) do
+    query = active_gaps(incident, at)
+
+    gaps = Repo.all(from g in query, where: g.identity in ^ids)
+    rows = Enum.map(gaps, &member/1)
+    maintenance = Maintenance.active_for_rows(rows, at)
+    deferred = Mondek.DeferredOutput.covering_until(rows, at)
+    lookup = fn members, _ -> holds(members, maintenance, deferred) end
     covered = incident.covered_gap_ids && MapSet.new(incident.covered_gap_ids)
+
+    Map.new(gaps, fn gap ->
+      {gap.identity, delivery_holds([gap], incident, at, lookup, covered)}
+    end)
+  end
+
+  defp delivery_holds(gaps, incident, at) do
+    delivery_holds(
+      gaps,
+      incident,
+      at,
+      &holds/2,
+      incident.covered_gap_ids && MapSet.new(incident.covered_gap_ids)
+    )
+  end
+
+  defp delivery_holds(gaps, incident, at, lookup, covered) do
+    active = Monitoring.acknowledgement_active?(incident, at)
 
     uncovered =
       Enum.reject(gaps, fn gap ->
@@ -957,7 +986,7 @@ defmodule Mondek.MonitoringLoss do
       end)
 
     {windows, deferrals} =
-      holds(Enum.map(if(uncovered == [], do: gaps, else: uncovered), &member/1), at)
+      lookup.(Enum.map(if(uncovered == [], do: gaps, else: uncovered), &member/1), at)
 
     if uncovered != [] and windows == [] and deferrals == [] do
       :eligible

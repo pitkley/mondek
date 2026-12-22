@@ -675,6 +675,134 @@ defmodule Mondek.ConditionDeliveryTest do
     end
   end
 
+  @tag :tmp_dir
+  test "comparison reevaluates covered support without adding delivery and does not revive old severity facts",
+       %{tmp_dir: dir} do
+    alias Mondek.{
+      NotificationComparison,
+      NotificationPolicy,
+      NotificationPolicyFixture,
+      NotificationProjectPreview
+    }
+
+    Mondek.NotificationFanout.configure(dir)
+    NotificationPolicyFixture.reset!()
+    on_exit(&NotificationPolicyFixture.reset!/0)
+    [first, peer] = install(check_specs())
+    runner = control()["installation_id"]
+
+    project = %{
+      "version" => 1,
+      "operator" => %{"recipient" => "ops", "destination" => "a"},
+      "recipients" => [
+        %{"id" => "limited", "destinations" => ["c"], "fallback" => "c"},
+        %{"id" => "ops", "destinations" => ~w(a b), "fallback" => "a", "interrupting" => ["b"]}
+      ],
+      "defaults" => %{"warn" => "routine", "crit" => "routine"},
+      "overrides" => [
+        %{
+          "priority" => 1,
+          "id" => "page-peer",
+          "source_id" => "delivery-tests",
+          "check_key" => peer.source_key,
+          "warn" => "immediate"
+        }
+      ],
+      "mappings" => [
+        %{
+          "id" => "first-only",
+          "recipient" => "limited",
+          "match" => %{
+            "kind" => "health",
+            "runner_id" => runner,
+            "source_id" => "delivery-tests",
+            "check_key" => first.source_key
+          }
+        },
+        %{
+          "id" => "health",
+          "recipient" => "ops",
+          "match" => %{
+            "kind" => "health",
+            "runner_id" => runner,
+            "source_id" => "controller-fixture-source"
+          }
+        },
+        %{
+          "id" => "delivery",
+          "recipient" => "ops",
+          "match" => %{"kind" => "health", "runner_id" => runner, "source_id" => "delivery-tests"}
+        },
+        %{
+          "id" => "runner",
+          "recipient" => "ops",
+          "match" => %{"kind" => "runner", "runner_id" => runner}
+        }
+      ],
+      "routes" => [
+        %{
+          "id" => "page",
+          "priority" => 1,
+          "recipient" => "ops",
+          "match" => %{"kind" => "health", "urgency" => "immediate"},
+          "destinations" => ["b"]
+        }
+      ]
+    }
+
+    assert {:ok, %{valid: true} = preview} =
+             NotificationProjectPreview.review(%{"manifest" => project})
+
+    assert {:ok, 1} = NotificationPolicy.install(project, preview.review_token, 0, "operator")
+    send_sample(first, "WARN", 1, at())
+    initial = Repo.aggregate(Occurrence, :count)
+    send_sample(peer, "WARN", 1, at())
+    assert Repo.aggregate(Occurrence, :count) == initial
+
+    run = fn ->
+      assert {:ok, n} = NotificationComparison.tick()
+
+      for job <-
+            Repo.all(
+              from j in Oban.Job,
+                where: j.worker == "Mondek.NotificationComparison",
+                order_by: [desc: j.id],
+                limit: ^n
+            ),
+          do: assert(:ok == NotificationComparison.perform(job))
+    end
+
+    run.()
+
+    choices = fn ->
+      Repo.query!("""
+      SELECT recipient,actions->0->'preference'->>'urgency',gates
+      FROM notification_decisions WHERE active AND actions->0->>'status'='direct' ORDER BY recipient
+      """).rows
+    end
+
+    assert [["limited", "routine", []], ["ops", "immediate", []]] = choices.()
+    assert {:ok, _} = reviewed_maintenance_fixture(peer.id, 3600, "Hold urgent supporter")
+    run.()
+
+    assert [["limited", "routine", []], ["ops", "routine", [%{"reason" => "maintenance"}]]] =
+             choices.()
+
+    assert {:ok, _} = reviewed_maintenance_fixture(peer.id, 0, "End hold")
+    run.()
+    assert [["limited", "routine", []], ["ops", "immediate", []]] = choices.()
+
+    send_sample(peer, "CRIT", 2, at())
+    send_sample(peer, "WARN", 3, at())
+    send_sample(peer, "CRIT", 4, at())
+    run.()
+
+    assert [[1]] =
+             Repo.query!(
+               "SELECT count(*) FROM notification_decisions d, jsonb_array_elements(d.actions) a WHERE active AND a->>'status'='direct' AND a->>'severity'='CRIT'"
+             ).rows
+  end
+
   defp fire_pair do
     rows = install(check_specs())
     [warning, critical] = rows

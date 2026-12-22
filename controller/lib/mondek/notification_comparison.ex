@@ -1,0 +1,357 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationComparison do
+  @moduledoc """
+  Durable comparison only. The scheduler transaction never locks a native
+  owner. Its short lease identifies one Oban job and repairs abandoned work.
+  Comparison never admits a delivery, calls a receiver or allocates credit.
+  """
+  use Oban.Worker, queue: :notification_comparisons, max_attempts: 5
+
+  alias Mondek.{
+    Correlations,
+    Maintenance,
+    NotificationActivation,
+    NotificationDecision,
+    NotificationDecisionControls,
+    NotificationPolicy,
+    NotificationProject,
+    NotificationRestrictions,
+    NotificationScheduler,
+    Repo
+  }
+
+  @impl true
+  def timeout(_), do: 60_000
+
+  def tick do
+    Repo.transaction(fn ->
+      NotificationRestrictions.repair!()
+      sweep()
+      lease = Ecto.UUID.bingenerate()
+
+      rows =
+        Repo.query!(
+          """
+          WITH due AS (
+            SELECT event_id FROM notification_decision_work
+            WHERE due_at <= statement_timestamp()
+              AND NOT EXISTS (SELECT FROM oban_jobs j WHERE j.id=notification_decision_work.job_id
+                AND j.state IN ('available','scheduled','retryable','executing')
+                AND j.worker='Mondek.NotificationComparison'
+                AND j.args->>'lease'=notification_decision_work.lease::text)
+            ORDER BY due_at,event_id
+            LIMIT 64 FOR UPDATE SKIP LOCKED
+          )
+          UPDATE notification_decision_work w SET lease=$1, due_at=statement_timestamp()+interval '2 minutes'
+          FROM due WHERE w.event_id=due.event_id RETURNING w.event_id::text
+          """,
+          [lease]
+        ).rows
+
+      jobs = for [id] <- rows, do: new(%{event_id: id, lease: Ecto.UUID.load!(lease)})
+
+      if jobs != [] do
+        inserted = Oban.insert_all(jobs)
+
+        Repo.query!(
+          """
+          UPDATE notification_decision_work w SET job_id=j.id FROM oban_jobs j
+          WHERE j.id=ANY($1::bigint[]) AND w.event_id=(j.args->>'event_id')::uuid
+          """,
+          [Enum.map(inserted, & &1.id)]
+        )
+      end
+
+      length(jobs)
+    end)
+  rescue
+    error in Postgrex.Error ->
+      # Never wait for work while holding a signal. A worker can be waiting
+      # for the recipient guard of a writer invalidating this same signal.
+      if error.postgres[:code] == :lock_not_available,
+        do: {:ok, 0},
+        else: reraise(error, __STACKTRACE__)
+  end
+
+  # Cursor reset by a fresh edit. Keep the singleton activation writer free
+  # of scans and avoid unbounded repair transactions after an outage.
+  defp sweep do
+    case Repo.query!("""
+         SELECT kind,owner_id,cursor_id FROM notification_decision_signals
+         ORDER BY inserted_at LIMIT 1 FOR UPDATE SKIP LOCKED
+         """).rows do
+      [] ->
+        :ok
+
+      [[kind, owner, cursor]] ->
+        rows =
+          Repo.query!(
+            """
+            WITH batch AS (
+              SELECT event_id FROM notification_decision_work
+              WHERE due_at IS NOT NULL AND lease IS NULL AND ($1='all' OR (kind,owner_id)=($1,$2))
+                AND ($3::uuid IS NULL OR event_id>$3)
+              ORDER BY event_id LIMIT 128 FOR UPDATE NOWAIT
+            )
+            UPDATE notification_decision_work w SET due_at=statement_timestamp(),
+              dirty_at=statement_timestamp(),lease=NULL
+            FROM batch WHERE w.event_id=batch.event_id AND w.due_at IS NOT NULL
+            RETURNING w.event_id
+            """,
+            [kind, owner, cursor]
+          ).rows
+
+        if length(rows) == 128 do
+          [last] = Enum.max(rows)
+
+          Repo.query!(
+            "UPDATE notification_decision_signals SET cursor_id=$3,inserted_at=clock_timestamp() WHERE kind=$1 AND owner_id=$2",
+            [kind, owner, last]
+          )
+        else
+          Repo.query!("DELETE FROM notification_decision_signals WHERE kind=$1 AND owner_id=$2", [
+            kind,
+            owner
+          ])
+        end
+    end
+  end
+
+  @impl true
+  def perform(%Oban.Job{args: %{"event_id" => id, "lease" => lease}}) do
+    case Repo.transaction(fn ->
+           NotificationActivation.lock!()
+           compare(Ecto.UUID.dump!(id), Ecto.UUID.dump!(lease))
+         end) do
+      {:ok, _} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp compare(event, lease) do
+    case Repo.query!(
+           "SELECT kind,owner_id::text,policy_revision,evidence FROM notification_decision_work WHERE event_id=$1 AND lease=$2",
+           [event, lease]
+         ).rows do
+      [] ->
+        :obsolete
+
+      [[kind, owner, revision, evidence]] ->
+        pinned = NotificationPolicy.snapshot!(revision)
+        checked = NotificationPolicy.active_revision!()
+        project = NotificationProject.compile!(pinned.manifest)
+
+        current_snapshot =
+          if revision == checked, do: pinned, else: NotificationPolicy.snapshot!(checked)
+
+        current =
+          cond do
+            revision == checked -> project
+            current_snapshot -> NotificationProject.compile!(current_snapshot.manifest)
+            true -> nil
+          end
+
+        Maintenance.lock!(:shared)
+        Correlations.lock!(:shared)
+        context = NotificationDecisionControls.lock(kind, owner, evidence)
+
+        case Repo.query!(
+               "SELECT generation,signature FROM notification_decision_work WHERE event_id=$1 AND lease=$2 FOR UPDATE",
+               [event, lease]
+             ).rows do
+          [] ->
+            :obsolete
+
+          [[generation, prior]] ->
+            recipients = Map.keys(project.recipients)
+            NotificationRestrictions.guard!(recipients)
+
+            restrictions =
+              Repo.query!(
+                "SELECT scope,recipient FROM notification_restrictions WHERE recipient=ANY($1) AND status<>'cancelled'",
+                [recipients]
+              ).rows
+              |> Enum.group_by(&hd/1, &List.last/1)
+
+            at = NotificationScheduler.now()
+
+            {facts, gates, done} =
+              NotificationDecisionControls.evaluate(context, evidence, at, restrictions)
+
+            actions =
+              NotificationDecision.evaluate(
+                project,
+                current,
+                facts,
+                available(pinned, current_snapshot)
+              )
+
+            signature =
+              :crypto.hash(
+                :sha256,
+                :erlang.term_to_binary({checked, actions, gates, done}, [:deterministic])
+              )
+
+            due =
+              unless done do
+                deadlines =
+                  for %{until: until} <- gates, until && DateTime.after?(until, at), do: until
+
+                Enum.min([DateTime.add(at, 300) | deadlines], DateTime)
+              end
+
+            if signature == prior do
+              Repo.query!(
+                "UPDATE notification_decision_work SET lease=NULL,job_id=NULL,due_at=$2,evaluated_at=$3 WHERE event_id=$1",
+                [event, due, at]
+              )
+            else
+              persist(
+                event,
+                generation + 1,
+                checked,
+                evidence,
+                pinned,
+                actions,
+                gates,
+                at,
+                due,
+                signature
+              )
+            end
+        end
+    end
+  end
+
+  defp available(_, nil), do: MapSet.new()
+
+  defp available(pinned, current) do
+    case Application.get_env(:mondek, :notification_destinations) do
+      file when is_map(file) ->
+        endpoints = NotificationActivation.endpoint_identities(file)
+
+        for {id, key} <- pinned.endpoints,
+            endpoints[id] == key,
+            current.endpoints[id] == key,
+            into: MapSet.new(),
+            do: id
+
+      _ ->
+        MapSet.new()
+    end
+  end
+
+  defp persist(event, generation, checked, evidence, pinned, actions, gates, at, due, signature) do
+    groups = Enum.group_by(actions, & &1.recipient)
+    # Empty recipient is reserved for an operator-only diagnosis. It has no
+    # delivery identity and never creates an intended action.
+    considered = MapSet.new(actions, & &1.fact_id)
+
+    missing =
+      for fact <- evidence["facts"],
+          fact["supporters"] != [],
+          fact["id"] not in considered,
+          do: %{fact: fact["id"], reason: "no_current_grant", until: nil}
+
+    groups = if groups == %{} or missing != [], do: Map.put(groups, "", []), else: groups
+
+    rows =
+      for {recipient, proposed} <- groups do
+        allowed =
+          for action <- proposed,
+              supporter <- action.gate_supporter_ids,
+              into: MapSet.new(),
+              do: {action.fact_id, supporter}
+
+        visible =
+          Enum.filter(gates, fn
+            %{fact: fact, supporter: supporter} -> {fact, supporter} in allowed
+            _ -> true
+          end)
+
+        %{
+          recipient: recipient,
+          actions: Enum.map(proposed, &Map.delete(&1, :gate_supporter_ids)),
+          gates: if(recipient == "", do: missing ++ visible, else: visible)
+        }
+      end
+
+    intentions =
+      for action <- actions, id <- action.destinations do
+        %{recipient: action.recipient, endpoint: Map.fetch!(pinned.endpoints, id)}
+      end
+
+    Repo.query!("UPDATE notification_decisions SET active=false WHERE event_id=$1 AND active", [
+      event
+    ])
+
+    Repo.query!(
+      """
+      WITH decisions AS (
+        INSERT INTO notification_decisions(event_id,generation,recipient,checked_revision,actions,gates,next_due_at,evaluated_at)
+        SELECT $1,$2,x.recipient,$3,x.actions,x.gates,$4,$5 FROM jsonb_to_recordset($6) AS x(recipient text,actions jsonb,gates jsonb)
+        RETURNING id,actions,recipient
+      )
+      INSERT INTO notification_decision_facts(decision_id,fact_id)
+      SELECT d.id,f.id FROM decisions d JOIN notification_event_facts f ON f.event_id=$1
+      WHERE d.recipient='' OR EXISTS (
+        SELECT FROM jsonb_array_elements(d.actions) a WHERE a->>'fact_id'=f.native_id
+      ) OR f.native_id LIKE 'episode:%'
+      """,
+      [event, generation, checked, due, at, rows]
+    )
+
+    if intentions != [] do
+      Repo.query!(
+        """
+        INSERT INTO notification_intentions(event_id,recipient,endpoint,purpose)
+        SELECT $1,x.recipient,x.endpoint,$2 FROM jsonb_to_recordset($3) AS x(recipient text,endpoint jsonb)
+        ON CONFLICT DO NOTHING
+        """,
+        [event, evidence["purpose"], intentions]
+      )
+    end
+
+    Repo.query!(
+      "UPDATE notification_decision_work SET generation=$2,lease=NULL,job_id=NULL,due_at=$3,evaluated_at=$4,signature=$5 WHERE event_id=$1",
+      [event, generation, due, at, signature]
+    )
+  end
+
+  @doc "Operator comparison of current projections with the original receiver outcomes."
+  def report(id) do
+    rows =
+      Repo.query!(
+        """
+        SELECT w.policy_revision,d.checked_revision,d.generation,nullif(d.recipient,''),d.actions,d.gates,
+               w.due_at,w.evaluated_at
+        FROM notification_decision_work w JOIN notification_decisions d USING(event_id)
+        WHERE event_id=$1 AND d.active ORDER BY d.recipient
+        """,
+        [Ecto.UUID.dump!(id)]
+      ).rows
+
+    proposed =
+      for [selected, checked, generation, recipient, actions, gates, due, at] <- rows do
+        %{
+          selected_revision: selected,
+          checked_revision: checked,
+          generation: generation,
+          recipient: recipient,
+          actions: actions,
+          gates: gates,
+          next_due_at: due,
+          evaluated_at: at
+        }
+      end
+
+    legacy =
+      Mondek.NotificationEvent.details(id)
+      |> Enum.map(
+        &Map.take(&1, ~w(native_id destination_id original_outcome reason occurrence_id status))
+      )
+
+    %{legacy: legacy, comparison: proposed}
+  end
+end
