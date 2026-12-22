@@ -131,10 +131,16 @@ The `notification_activation_test.exs` regressions observe both queued requests 
 
 ## Notification events and transaction capacity
 
-The native owner lock serializes evaluation. A qualifying transition writes one `notification_events` row for its kind, owner and replay key, with the generation observed under the shared activation lock. New work, a durable deferred flap boundary or a new suppression warrants a record. Existing coverage and unchanged skips alone do not. Ingestion replay returns the prior disposition without planning against today's destinations.
+The native owner lock serializes evaluation. A qualifying transition writes one `notification_events` row for its kind, owner and replay key, with the generation observed under the shared activation lock. New work, a durable deferred flap boundary or a new suppression warrants a record. With an internal comparison policy, a change to shared support or a coalesced interruption can also require a comparison without another native occurrence. Ingestion replay returns the prior disposition without planning against today's destinations.
 
 Group `notification_event_facts` by destination identity to recover the original set. Each fact carries the permanent ID when available, the native identity, decision and reason. A shared fact can be covered at one endpoint and newly required at another. A coalesced interruption attaches to an existing opening for subsequent splits. The gate-only membership can be discarded once the gap ends. For rendered work, `notification_event_messages` joins each fact to its exact occurrence versions, which already own obligations, attempts and case reservations. A split transfers only matching interruptions. A later message can satisfy both a deferred event and a fresh observation. A deferred fact without a message is still waiting only while the live stream references its event.
 
 Retention protects the initiating observation, including when a later sample or another contributor supplies the message. Compaction discards an old suppression event only after the final linked message is gone. Historical work from before this migration has no inferred event.
 
 In file mode, native and case workers acquire a local slot before entering the admission or completion transaction. The limit is half the configured pool, rounded down, with a minimum of one and a maximum of four. Waiting workers hold no connection or database lock. A process monitor frees capacity if a caller dies. Every slot is returned before external I/O. The database locks and persisted credits remain authoritative across processes and restarts.
+
+## Comparison work and recipient guards
+
+The [comparison worker](NOTIFICATION-COMPARISON.md) takes shared activation, maintenance and topology before the relevant assignment, condition or loss lock, then validates its work lease. Acquire persistent recipient guards in sorted order last. Read current restrictions in a fresh statement after waiting. A denial writer takes only its exclusive recipient guard and records the pending request and retry work in one short transaction. Conversion and reviewed cancellation use separate exclusive activation transactions. Never upgrade from a recipient guard to activation.
+
+Scheduler transactions finish before worker transactions acquire owners. A signal sweep must never wait for a work lock while holding a signal, since the worker can be waiting for a recipient guard whose writer is invalidating that signal. A failed NOWAIT sweep rolls back its cursor and retries on a later tick.

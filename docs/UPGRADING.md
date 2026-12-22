@@ -10,6 +10,12 @@ The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATIO
 
 After 0.0.17, `/health` checks database access and the controller’s active notification generation. It can wait briefly for a pool connection. The generation query has a one-second timeout with no checkout retries, and the entire database probe has a 1.5-second limit. It returns HTTP 503 during database outages and after a handover. Use it as a readiness probe. Remove any automatic restart policy tied to this endpoint before upgrading. For process liveness, use the process supervisor or a TCP check on the HTTP listener.
 
+## Notification comparison after 0.0.18
+
+Back up PostgreSQL and the matching destination file, then stop previous controllers and workers before upgrading. Packaged startup runs migrations `20261223010000` and `20261223020000`. Allow time and space for an additional unique index on notification obligations. It checks owner, evidence, frozen endpoint and purpose independently of recipient. An unexpected collision stops migration. Preserve the affected data for investigation. Never delete or relabel historical obligations to force migration through.
+
+The initial revision has no comparison policy. Existing delivery stays on the installation selection. No historical events, proposed decisions, attempts or credits are synthesized. Startup adds the comparison queue and control invalidations. Keep the matching database backup for binary rollback after new writes. Removing an internal [comparison policy](NOTIFICATION-COMPARISON.md) leaves the database schema and historical decisions in place.
+
 ## Notification destination activation
 
 Migration `20261222170000` creates one activation record. Existing installations keep their settings and activate automatically on startup. Stop pre-upgrade controllers before migration because they do not check the generation. To adopt a [private destination file](NOTIFICATION-DESTINATIONS.md), include prior receivers whose work must drain. After first activation an enabled controller requires a valid file. Roll back configuration with a higher file revision. Never clear the activation record to bypass a mismatch.
