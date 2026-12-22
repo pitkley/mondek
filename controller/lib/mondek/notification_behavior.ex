@@ -275,6 +275,7 @@ defmodule Mondek.NotificationBehavior do
       Enum.map_join(gates, " and ", fn
         "acknowledgement" -> "shared acknowledgement"
         "individual_acknowledgement" -> "contributor acknowledgement"
+        "warning_evidence" -> "a contributor reporting Warning"
         "higher_severity_delivery" -> "higher severity delivery"
         "maintenance" -> "maintenance"
         "case_acknowledgement" -> "case acknowledgement"
