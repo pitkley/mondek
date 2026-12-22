@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule MondekWeb.NotificationsLive do
   use MondekWeb, :live_view
+  alias Mondek.NotificationTests
   alias Mondek.{FlappingPolicy, Monitoring, NotificationFilters}
 
   alias MondekWeb.{
@@ -33,6 +34,9 @@ defmodule MondekWeb.NotificationsLive do
        policy: nil,
        policy_draft: nil,
        policy_feedback: nil,
+       test_feedback: nil,
+       confirming: nil,
+       testing: nil,
        now: Monitoring.now(),
        page_title: "Notifications"
      )}
@@ -63,6 +67,7 @@ defmodule MondekWeb.NotificationsLive do
      socket
      |> assign(
        filters: filters,
+       confirming: nil,
        return_to: return_to,
        back:
          if(params["id"] && return_to, do: return_to, else: NotificationNavigation.path(filters)),
@@ -180,7 +185,61 @@ defmodule MondekWeb.NotificationsLive do
       else: {:noreply, socket}
   end
 
+  def handle_event(
+        "validate_file",
+        _,
+        %{assigns: %{selection: "", full_page: false, testing: nil, panel: %{}}} = socket
+      ) do
+    {:noreply,
+     socket
+     |> assign(testing: :validate, confirming: nil, test_feedback: nil)
+     |> start_async(:receiver_check, fn -> NotificationTests.validate_file() end)}
+  end
+
+  def handle_event(
+        "prepare_test",
+        %{"id" => id},
+        %{
+          assigns: %{
+            selection: "",
+            full_page: false,
+            testing: nil,
+            panel: %{destinations: entries}
+          }
+        } = socket
+      ) do
+    if Enum.any?(entries, &(&1.id == id)) and Mondek.NotificationDelivery.enabled?(),
+      do: {:noreply, assign(socket, confirming: id, test_feedback: nil)},
+      else: {:noreply, socket}
+  end
+
+  def handle_event("cancel_test", _, socket), do: {:noreply, assign(socket, confirming: nil)}
+
+  def handle_event(
+        "send_test",
+        %{"id" => id},
+        %{assigns: %{selection: "", full_page: false, testing: nil, confirming: id}} = socket
+      )
+      when is_binary(id) do
+    actor = MondekWeb.OperatorAccess.operator_actor(socket)
+
+    {:noreply,
+     socket
+     |> assign(testing: id, confirming: nil)
+     |> start_async(:receiver_check, fn -> NotificationTests.send_test(id, actor) end)}
+  end
+
   def handle_event(_, _, socket), do: {:noreply, socket}
+
+  @impl true
+  def handle_async(:receiver_check, result, socket) do
+    {:noreply,
+     assign(socket,
+       panel: NotificationTests.panel(),
+       testing: nil,
+       test_feedback: MondekWeb.DestinationTests.feedback(result)
+     )}
+  end
 
   defp policy_result(socket, result) do
     message =
@@ -231,6 +290,7 @@ defmodule MondekWeb.NotificationsLive do
       if socket.assigns.policy_draft, do: socket.assigns.policy, else: FlappingPolicy.current()
 
     assign(socket,
+      panel: NotificationTests.panel(),
       policy: policy,
       policy_feedback: if(policy == socket.assigns.policy, do: socket.assigns.policy_feedback),
       now: now,
@@ -273,6 +333,14 @@ defmodule MondekWeb.NotificationsLive do
           <p :if={@snapshot["delivery_enabled"] == false} id="notification-delivery-off">
             Notification delivery is off for this installation.
           </p>
+          <MondekWeb.DestinationTests.panel
+            :if={@panel}
+            panel={@panel}
+            testing={@testing}
+            confirming={@confirming}
+            feedback={@test_feedback}
+            enabled={@snapshot["delivery_enabled"]}
+          />
           <.flapping_settings policy={@policy} draft={@policy_draft} feedback={@policy_feedback} />
           <div class="notification-matching-count preview-caption">
             {@page["total"]} matching notifications
@@ -362,6 +430,7 @@ defmodule MondekWeb.NotificationsLive do
                                                                                                                           "Health incident"}<span :if={
                       get_in(notice, ["payload", "environment"])
                     }> · {get_in(notice, ["payload", "environment"])}</span></span>
+                    <MondekWeb.DeliveryEvidence.summaries events={notice["delivery_events"]} />
                   </td>
                   <td class="pf-v6-c-table__td" data-label="Event">
                     {NotificationDetail.event(notice["kind"])}
@@ -376,6 +445,11 @@ defmodule MondekWeb.NotificationsLive do
                     {if String.starts_with?(notice["destination"] || "", "mailto:"),
                       do: "Email",
                       else: "Webhook"}
+                    <span
+                      :if={notice["destination_id"]}
+                      class="preview-caption notification-secondary"
+                      data-receiver-id
+                    >{notice["destination_id"]}</span>
                   </td>
                   <td class="pf-v6-c-table__td" data-label="Attempts">
                     {notice["attempt_count"] || 0}

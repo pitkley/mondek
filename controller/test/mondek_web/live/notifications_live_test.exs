@@ -41,6 +41,97 @@ defmodule MondekWeb.NotificationsLiveTest do
     end
   end
 
+  @tag :tmp_dir
+  test "mixed destination outcomes agree across panels, pages and the outstanding list", %{
+    tmp_dir: dir
+  } do
+    pid =
+      start_supervised!(
+        {Bandit, plug: {Mondek.NotificationFanout, self()}, port: 0, ip: {127, 0, 0, 1}}
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(pid)
+    Mondek.NotificationFanout.configure(dir, "http://127.0.0.1:#{port}")
+    connect()
+    ingest(measurement("CRIT"))
+
+    [accepted, retrying] = Repo.all(from o in Occurrence, order_by: o.destination)
+
+    job = fn notice ->
+      Repo.one!(from j in Oban.Job, where: fragment("?->>'occurrence_id'", j.args) == ^notice.id)
+    end
+
+    assert :ok = Mondek.NotificationWorker.perform(job.(accepted))
+    assert {:error, _} = Mondek.NotificationWorker.perform(job.(retrying))
+
+    summary = "1 of 2 delivered · 1 retrying"
+    {:ok, listing, _} = live(build_conn(), "/notifications")
+    row = "#notification-row-#{retrying.id}"
+    assert has_element?(listing, row <> " [data-delivery-summary]", summary)
+    assert has_element?(listing, row <> " [data-receiver-id]", "b")
+
+    stream = Repo.get_by!(Mondek.ResultStream, result_key: "capacity")
+
+    for suffix <- ["", "/full"] do
+      {:ok, view, html} = live(build_conn(), "/notifications/#{retrying.id}#{suffix}")
+      refute html =~ "127.0.0.1"
+      scope = if suffix == "", do: "#overview-panel", else: "#notification-page"
+      event = scope <> " [data-notification-body] [data-delivery-event]"
+      assert has_element?(view, event <> " [data-delivery-summary]", summary)
+      a = event <> " [data-delivery-destination=a]"
+      b = event <> " [data-delivery-destination=b]"
+      assert has_element?(view, a <> " summary", "Receiver accepted")
+      assert has_element?(view, a <> " a", String.slice(accepted.id, 0, 8))
+      assert has_element?(view, b <> " summary", "Retrying")
+      assert has_element?(view, b <> " p", "Unused attempt budget")
+      assert has_element?(view, b <> " p", "Retry delivery")
+      assert has_element?(view, b <> " li", "Direct")
+
+      view |> element(a <> " a") |> render_click()
+
+      assert has_element?(
+               view,
+               "#overview-panel [data-delivery-destination=a] strong",
+               "This notification"
+             )
+
+      id = retrying.condition_incident_id || retrying.incident_id
+      {:ok, incident, _} = live(build_conn(), "/incidents/health/#{id}#{suffix}")
+      scope = if suffix == "", do: "#overview-panel", else: "#incident-page"
+      delivery = scope <> " [aria-label='Delivery details']"
+      assert has_element?(incident, delivery <> " [data-delivery-summary]", summary)
+      assert has_element?(incident, delivery <> " a", "View notification · b")
+
+      {:ok, result, _} = live(build_conn(), "/results/#{stream.id}#{suffix}")
+      scope = if suffix == "", do: "#overview-panel", else: "#preview-result-page"
+
+      assert has_element?(
+               result,
+               scope <> " [data-result-timeline] [data-delivery-summary]",
+               summary
+             )
+
+      assert has_element?(
+               result,
+               scope <> " [data-result-notifications] [data-delivery-summary]",
+               summary
+             )
+    end
+
+    set_notification_adapter(:off)
+    {:ok, paused, _} = live(build_conn(), "/notifications/#{retrying.id}")
+
+    assert has_element?(
+             paused,
+             "#overview-panel [data-delivery-summary]",
+             "1 of 2 delivered · 1 paused"
+           )
+
+    set_notification_adapter(:webhook)
+    {:ok, resumed, _} = live(build_conn(), "/notifications/#{retrying.id}")
+    assert has_element?(resumed, "#overview-panel [data-delivery-summary]", summary)
+  end
+
   test "a missing transport explains the hold in the panel and full page" do
     smtp = Application.get_env(:mondek, :smtp)
 
@@ -63,6 +154,14 @@ defmodule MondekWeb.NotificationsLiveTest do
     for {suffix, surface} <- [{"", "#overview-panel"}, {"/full", "#notification-page"}] do
       {:ok, view, _} = live(build_conn(), "/notifications/#{notice.id}#{suffix}")
       assert has_element?(view, surface <> " td", "Restore its configuration to resume delivery")
+
+      assert has_element?(
+               view,
+               surface <> " [data-delivery-summary]",
+               "0 of 1 delivered · 1 blocked"
+             )
+
+      assert has_element?(view, surface <> " [data-delivery-destination]", "Delivery deadline")
       refute has_element?(view, surface <> " td", "Acknowledgement has no scheduled expiry")
     end
 
@@ -87,6 +186,12 @@ defmodule MondekWeb.NotificationsLiveTest do
                view,
                surface <> " td",
                "The original destination was unavailable past the delivery deadline"
+             )
+
+      assert has_element?(
+               view,
+               surface <> " [data-delivery-summary]",
+               "0 of 1 delivered · 1 expired"
              )
 
       refute has_element?(view, surface <> " #retry-notification-#{notice.id}")
@@ -241,6 +346,7 @@ defmodule MondekWeb.NotificationsLiveTest do
       for suffix <- ["", "/full"] do
         {:ok, view, _} = live(build_conn(), "/notifications/#{item.id}#{suffix}")
         assert has_element?(view, "[data-notification-body] td", label)
+        refute has_element?(view, "[data-notification-body] [data-delivery-summary]")
         assert has_element?(view, "[data-notification-body]", "Failure update")
         assert has_element?(view, "[data-notification-body]", "Volume #{n}")
         assert has_element?(view, "[data-notification-body]", "result-#{n}")

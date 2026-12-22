@@ -144,12 +144,7 @@ defmodule MondekWeb.CorrelationTest do
     assert json_response(post_json("/api/v1/incidents/correlation/preview", p), 422)
   end
 
-  test "merge UI accepts plain case id and reviews both cases" do
-    a = episode()
-    {:ok, draft} = Mondek.Correlations.preview(proposal([a]))
-    {:ok, receipt} = Mondek.Correlations.apply(draft["review_token"])
-    original = receipt["case_id"]
-
+  defp app_incident do
     {:ok, other} =
       create_source_fixture("python", "App", %{
         "path" => "/",
@@ -159,7 +154,45 @@ defmodule MondekWeb.CorrelationTest do
 
     connect(%{"prepared" => %{other["id"] => 1}})
     ingest(measurement("CRIT", 1, %{"assignment_id" => other["id"]}))
-    i = Repo.get_by!(Incident, assignment_id: other["id"])
+    Repo.get_by!(Incident, assignment_id: other["id"])
+  end
+
+  @tag :tmp_dir
+  test "case batch members retain links to their own event and its receiver count", %{
+    tmp_dir: dir
+  } do
+    Mondek.NotificationFanout.configure(dir)
+    refs = [episode(), ref(app_incident())]
+    {:ok, draft} = Mondek.Correlations.preview(proposal(refs), at())
+    {:ok, receipt} = Mondek.Correlations.apply(draft["review_token"], at())
+    id = receipt["case_id"]
+
+    {:ok, review} =
+      Mondek.CaseControls.preview(
+        id,
+        %{"action" => "enable", "note" => "Reviewed", "request_id" => Ecto.UUID.generate()},
+        at()
+      )
+
+    assert {:ok, _} = Mondek.CaseControls.apply(review["review_token"], at())
+
+    [first, second] = Repo.all(from o in Occurrence, where: o.destination == "webhook:a")
+    assert {:ok, {:gated, _}} = Mondek.NotificationWorker.begin_attempt(first.id, at())
+    {:ok, view, _} = live(build_conn(), "/incidents/cases/#{id}")
+
+    for member <- [first, second] do
+      selector = "a[href='/notifications/#{member.id}/full'] + [data-delivery-summary]"
+      assert has_element?(view, selector, "0 of 2 delivered")
+    end
+  end
+
+  test "merge UI accepts plain case id and reviews both cases" do
+    a = episode()
+    {:ok, draft} = Mondek.Correlations.preview(proposal([a]))
+    {:ok, receipt} = Mondek.Correlations.apply(draft["review_token"])
+    original = receipt["case_id"]
+
+    i = app_incident()
     {:ok, review} = Mondek.Correlations.preview(proposal([ref(i)]))
     {:ok, receipt} = Mondek.Correlations.apply(review["review_token"])
     source = receipt["case_id"]

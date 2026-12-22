@@ -38,3 +38,18 @@
   :is(.result-notification, [data-notification-body]) .preview-incident-fact-table th { width: 39%; }
   .result-notification .preview-incident-fact-table td > a { display: block; }
 }
+
+[data-delivery-event] { font-size: 13px; overflow-wrap: anywhere; }
+[data-delivery-event] + [data-delivery-event] { border-top: 1px solid var(--preview-line); }
+.delivery-event-summary { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; padding: 10px var(--preview-content-inset); }
+.delivery-receiver-evidence { display: grid; gap: 8px; padding: 0 var(--preview-content-inset) 12px; }
+.delivery-message { display: grid; gap: 4px; border-inline-start: 2px solid var(--preview-line); padding-inline-start: 10px; }
+.delivery-message ul { margin: 0; padding-inline-start: 16px; }
+[data-delivery-summary], [data-receiver-id] { overflow-wrap: anywhere; }
+
+.destination-tests { display: grid; gap: 10px; padding: 0 var(--preview-content-inset) 12px; font-size: 13px; overflow-wrap: anywhere; }
+.destination-tests > div { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.destination-tests p { margin: 0; }
+.destination-tests [role=status]:empty { display: none; }
+.destination-tests details p { margin-top: 8px; }
+.destination-tests summary { cursor: pointer; }

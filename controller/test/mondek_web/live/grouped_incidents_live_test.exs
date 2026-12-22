@@ -688,6 +688,7 @@ defmodule MondekWeb.GroupedIncidentsLiveTest do
 
     html =
       render_component(&MondekWeb.PreviewIncidentSections.sections/1,
+        notification_path: fn id -> "/notifications/#{id}" end,
         incident: detail["incident"],
         detail: Map.put(detail, "occurrences", [notice]),
         kind: "health",

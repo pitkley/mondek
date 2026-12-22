@@ -124,6 +124,7 @@ defmodule MondekWeb.ResultTimeline do
               <span :if={e[:until] && e.kind == "acknowledgement"}>Scheduled until {time(e.until)}</span>
               <span :if={e[:reason]}>{humanize(e.reason)}</span>
               <span :if={e[:shared]}>Shared condition</span>
+              <MondekWeb.DeliveryEvidence.summaries events={e[:delivery_events]} />
               <.evidence
                 :if={e.link}
                 link={e.link}

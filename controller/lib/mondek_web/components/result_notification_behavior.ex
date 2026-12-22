@@ -93,6 +93,7 @@ defmodule MondekWeb.ResultNotificationBehavior do
                   {age(recipient.latest.at, @now)}
                 </time>
               </span>
+              <MondekWeb.DeliveryEvidence.summaries events={recipient.latest[:delivery_events]} />
               <span :if={recipient.latest.reason} class="preview-caption notification-secondary">
                 {recipient.latest.reason}
               </span>

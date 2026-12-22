@@ -17,6 +17,7 @@ defmodule MondekWeb.PreviewIncidentDetail do
   attr :type_label, :string, required: true
   attr :now, :any, required: true
   attr :current, :string, required: true
+  attr :notification_path, :any, required: true
   attr :id_prefix, :string, required: true
   attr :full_page, :boolean, required: true
   attr :provider_review, :any, default: nil
@@ -199,6 +200,7 @@ defmodule MondekWeb.PreviewIncidentDetail do
     />
     <PreviewIncidentSections.sections
       :if={@incident}
+      notification_path={@notification_path}
       full_page={@full_page}
       incident={@incident}
       detail={@detail}
