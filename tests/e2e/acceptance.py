@@ -148,6 +148,19 @@ class Acceptance(TextProtocolMixin):
             endpoints.append(f"http://{address}")
         self.base, self.fixture = endpoints
 
+    def controller_ready(self) -> bool:
+        # The HTTP listener can be up before notification configuration activates.
+        try:
+            with urllib.request.urlopen(self.base + "/health", timeout=5) as response:
+                return (
+                    response.status == 200 and json.load(response).get("status") == "ok"
+                )
+        except urllib.error.HTTPError as error:
+            with error:
+                if error.code == 503:
+                    raise OSError("controller not ready (HTTP 503)") from error
+                raise AssertionError(f"Unexpected /health HTTP {error.code}") from error
+
     def request(
         self,
         path: str,
@@ -827,7 +840,7 @@ db.close()
                 if not start.done():
                     return False
                 start.result()
-                return self.request("/health").get("status") == "ok"
+                return self.controller_ready()
 
             self.eventually("controller ready after outage", controller_ready)
 
@@ -981,9 +994,7 @@ db.close()
             ),
         )
         self.compose("restart", "controller")
-        self.eventually(
-            "controller returns", lambda: self.request("/health").get("status") == "ok"
-        )
+        self.eventually("controller returns", self.controller_ready)
         self.mode(webhook="ok")
         self.eventually(
             "same occurrence eventually delivered",
@@ -1113,9 +1124,7 @@ db.close()
             lambda: self.assignment("http")["current"]["health"] == "OK",
         )
         self.compose("restart", "controller")
-        self.eventually(
-            "controller returns", lambda: self.request("/health").get("status") == "ok"
-        )
+        self.eventually("controller returns", self.controller_ready)
         self.mode(ready=False)
         self.eventually(
             "failure recurs after restart",

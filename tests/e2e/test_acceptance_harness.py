@@ -3,6 +3,8 @@
 """Deterministic acceptance-harness assertions; these do not replace real E2E."""
 
 import copy
+import io
+import urllib.error
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +13,43 @@ from unittest.mock import Mock, patch
 import acceptance
 from acceptance import Acceptance, reconcile_spool_samples
 from gateway import GatewayAcceptance
+
+
+class ReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.proof = Acceptance.__new__(Acceptance)
+        self.proof.base = "http://localhost"
+
+    def failure(self, status):
+        return urllib.error.HTTPError(
+            self.proof.base, status, "error", {}, io.BytesIO()
+        )
+
+    @patch("acceptance.time.sleep")
+    @patch("acceptance.urllib.request.urlopen")
+    def test_only_readiness_retries_503(self, get, sleep):
+        ready = io.BytesIO(b'{"status":"ok"}')
+        ready.status = 200
+        get.side_effect = [
+            self.failure(503),
+            ready,
+            self.failure(503),
+            self.failure(500),
+        ]
+        self.assertTrue(self.proof.eventually("startup", self.proof.controller_ready))
+        with self.assertRaisesRegex(AssertionError, "got 503"):
+            self.proof.request("/health")
+        with self.assertRaisesRegex(AssertionError, "HTTP 500"):
+            self.proof.eventually("startup", self.proof.controller_ready)
+        sleep.assert_called_once()
+
+    @patch("acceptance.time.monotonic", side_effect=[0, 0, 60])
+    @patch("acceptance.time.sleep")
+    @patch("acceptance.urllib.request.urlopen")
+    def test_unavailable_controller_times_out(self, get, sleep, clock):
+        get.side_effect = self.failure(503)
+        with self.assertRaisesRegex(AssertionError, "Timed out: startup.*503"):
+            self.proof.eventually("startup", self.proof.controller_ready)
 
 
 class PublishedPortsTests(unittest.TestCase):

@@ -129,7 +129,7 @@ class PolicyAcceptance(DurableRulesAcceptance):
         self.compose("restart", "controller")
         self.eventually(
             "controller HTTP endpoint is ready after restart",
-            lambda: self.request("/health").get("status") == "ok",
+            self.controller_ready,
         )
 
     def history(self, assignment_id: str) -> list[dict[str, Any]]:

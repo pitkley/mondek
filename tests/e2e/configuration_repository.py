@@ -88,9 +88,7 @@ class RepositoryAcceptance(DurableRulesAcceptance):
             "Reconciled settings measured", lambda: self.measured(DEFAULTS, "OK")
         )
         self.compose("restart", "controller")
-        self.eventually(
-            "Controller returns after restart", lambda: self.request("/health")
-        )
+        self.eventually("Controller returns after restart", self.controller_ready)
         self.git("fetch", "origin")
         assert self.git("rev-parse", "origin/main").strip() == final
         self.eventually(
