@@ -112,6 +112,21 @@ defmodule Mondek.SMTPNotificationTest do
     Application.put_env(:mondek, :smtp, mailboxes[definitions[active].to])
   end
 
+  test "synthetic receiver test uses only the chosen relay and carries no incident data" do
+    Repo.delete_all(Mondek.NotificationTests)
+    on_exit(fn -> Repo.delete_all(Mondek.NotificationTests) end)
+    relay = receiver()
+    destinations("ops", [{"ops", config(relay.smtp_port)}])
+    assert {:ok, "accepted"} = Mondek.NotificationTests.send_test("ops", "Operator")
+    [test] = Mondek.NotificationTests.history()
+    assert [mail] = request(relay, "/records")
+    assert mail["subject"] == "Mondek test notification"
+    assert mail["body"] =~ test.id
+    assert is_nil(mail["occurrence_id"])
+    refute Repo.exists?(Occurrence)
+    refute Repo.exists?(Attempt)
+  end
+
   test "file adoption requires the exact legacy mailbox and uses that entry's relay for recovery" do
     active = receiver()
     former = receiver()
