@@ -11,7 +11,7 @@ curl --fail-with-body --json @examples/notification-urgency/review.json \
   "$MONDEK_URL/api/v1/notification-project/preview"
 ```
 
-The example grants operations access to one installation's database outputs. The backup team can see only the restore output of one expanded check. A backup CRIT can wait for email. The qualified `last-copy` impact sends operations to the pager in the simulation. Runner and coverage loss have separate grants. Expect missing destinations and unmapped rows until you substitute your destination IDs and the exact selectors from your own inventory.
+The example grants operations access to one installation's database outputs. The backup team can see only the restore output of one expanded check. A backup CRIT can wait for email. On the age output, the `no-restore-point` impact raises CRIT to Immediate. The ordinary urgent route then selects the operations pager. Runner and coverage loss have separate grants. Expect missing destinations and unmapped rows until you substitute your destination IDs and the exact selectors from your own inventory.
 
 ## Define the project
 
@@ -21,7 +21,7 @@ Put the complete version 1 proposal under `manifest`. Start with [urgency defaul
 - Set `operator` to a recipient and one owned destination for installation issues. The preview reports local availability and an issue count. It sends no notice.
 - Each `mappings` entry grants one recipient access. A health match requires `kind: health`, the runner installation UUID in `runner_id` and `source_id`. Narrow by `check_key` and then `output_key`. Grant each contributor independently, including each new installation publishing the same source. These identifiers are reported by trusted clients. A malicious trusted client could impersonate both identifiers.
 - For loss, use `kind: runner` with `runner_id` or `kind: coverage` with `coverage_source_id`. Health mappings grant neither.
-- Each route selects owned destinations within one recipient's grants. Match the kind and optionally its identifiers and `urgency` (`routine` or `immediate`). Health routes may also match `environment`, `target_kind`, `target_key`, `condition_namespace`, `condition_key` with its namespace, `severity` (WARN or CRIT), and `impact_key` qualified by source, check and output. All comparisons are exact. A shared label, target or condition grants no access.
+- Each route selects owned destinations within one recipient's grants. Match the kind and optionally its identifiers and `urgency` (`routine` or `immediate`). Health routes may also match `environment`, `target_kind`, `target_key`, `condition_namespace`, `condition_key` with its namespace, `severity` (WARN or CRIT), and `impact_key` qualified by source, check and output. Use an impact override to change urgency for all authorized recipients. An impact selector on a route only chooses a different destination within that urgency, for example a specialist mailbox. All comparisons are exact. A shared label, target or condition grants no access.
 - Highest integer priority wins. A winning tie blocks, even when the overlap could first occur in future inventory. Unspecified urgency always takes the recipient fallback. Routine uses it when no route matches. Immediate requires a winning route with at least one interrupting destination. Set `protected` for direct delivery even on a Routine route.
 - Review every unmapped scope. To deliberately exclude an entire scope, copy its exact `scope` into `intentional_blocks`. This excludes every recipient for that scope. Stale exclusions appear in `unknown_blocks` and invalidate review.
 
@@ -44,4 +44,4 @@ Only a direct action has an allowed `evidence_scope`. Keep the surrounding opera
 
 Use top-level `page` and `work_page` starting at 1 for ten items each. Totals and rule diagnostics cover the whole inventory. Repeat the same manifest with the returned `review_token` to check consistency across pages. HTTP 409 means the proposal, inventory or configuration changed, or the 15-minute token expired. Start again without the token. Work pages remain live. Revision zero and the token confer no authority to apply or replay anything.
 
-Malformed proposals and excessive evaluations return HTTP 422. Review supports up to 16 owned destinations, 256 entries per rule category, 32 impact routes, 5,000 scopes and 100,000 action scenarios. `conflict_count` includes all potential winning pairs. The report lists the first 100 pairs.
+Malformed proposals and excessive evaluations return HTTP 422. Review supports up to 16 owned destinations, 256 entries per rule category, 32 impact routes and overrides combined, 5,000 scopes and 100,000 action scenarios. `conflict_count` includes all potential winning pairs. The report lists the first 100 pairs.

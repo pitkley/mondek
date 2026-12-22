@@ -18,6 +18,15 @@
       "warn": "immediate"
     },
     {
+      "id": "last-backup",
+      "priority": 20,
+      "source_id": "database",
+      "check_key": "backup.production",
+      "output_key": "age",
+      "impact_key": "no-restore-point",
+      "crit": "immediate"
+    },
+    {
       "id": "audit-default",
       "priority": 10,
       "source_id": "database",
