@@ -8,6 +8,8 @@ defmodule Mondek.NotificationActivation do
   require Logger
   alias Mondek.{NotificationDelivery, NotificationOwnership, NotificationQueues, Repo}
 
+  @live_timeout 2_000
+
   def child_spec(_),
     do: %{id: __MODULE__, start: {__MODULE__, :start_link, [[]]}, restart: :temporary}
 
@@ -26,6 +28,8 @@ defmodule Mondek.NotificationActivation do
   def activate do
     Repo.transaction(
       fn ->
+        writer_gate!()
+
         [[previous, routing, owners]] =
           Repo.query!(
             "SELECT file_revision, routing, mailboxes FROM notification_activation FOR UPDATE"
@@ -223,12 +227,51 @@ defmodule Mondek.NotificationActivation do
     ]
   end
 
+  # A queued exclusive advisory request prevents later readers from repeatedly
+  # bypassing the writer on the singleton tuple. Never reverse these two locks.
+  defp writer_gate!, do: Repo.query!("SELECT pg_advisory_xact_lock(774022)")
+
+  @doc "Take shared activation at the beginning of a planning or admission transaction."
   def lock! do
+    Repo.query!("SELECT pg_advisory_xact_lock_shared(774022)")
+    check_binding!("SELECT generation,file_revision FROM notification_activation FOR SHARE")
+  end
+
+  @doc """
+  Run one bounded live revision transaction without changing startup generation.
+  Prepare the proposal before calling. On timeout, reread the durable revision
+  and request ID before retrying because the commit response may have been lost.
+  """
+  def exclusive(fun) when is_function(fun, 0) do
+    if Repo.in_transaction?(), do: raise(ArgumentError, "Activation requires its own transaction")
+
+    Repo.transaction(
+      fn ->
+        # PostgreSQL bounds the whole transaction, even if a series of short
+        # statements individually fit. Cancel ordinary waits before disconnect.
+        Repo.query!("SET LOCAL transaction_timeout = '1900ms'")
+        Repo.query!("SET LOCAL statement_timeout = '1750ms'")
+        writer_gate!()
+        check_binding!("SELECT generation,file_revision FROM notification_activation FOR UPDATE")
+        fun.()
+      end,
+      timeout: @live_timeout
+    )
+  rescue
+    error in Postgrex.Error ->
+      if error.postgres[:code] in [:transaction_timeout, :query_canceled, :lock_not_available],
+        do: {:error, :activation_timeout},
+        else: reraise(error, __STACKTRACE__)
+
+    DBConnection.ConnectionError ->
+      {:error, :activation_timeout}
+  end
+
+  defp check_binding!(query) do
     {generation, revision} = bound()
 
-    unless Repo.query!("SELECT generation,file_revision FROM notification_activation FOR SHARE").rows ==
-             [[generation, revision]],
-           do: Repo.rollback(:stale_notification_config)
+    unless Repo.query!(query).rows == [[generation, revision]],
+      do: Repo.rollback(:stale_notification_config)
 
     :ok
   end

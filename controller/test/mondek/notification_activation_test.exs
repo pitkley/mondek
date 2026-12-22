@@ -338,4 +338,89 @@ defmodule Mondek.NotificationActivationTest do
     assert {:ok, task} = pending
     assert Task.await(task) == {:error, :stale_notification_config}
   end
+
+  test "a queued revision writer runs before later ingestion without fencing the controller" do
+    connect()
+    parent = self()
+    report = measurement("CRIT")
+
+    {:ok, {writer, reader}} =
+      Repo.transaction(fn ->
+        NotificationActivation.lock!()
+
+        writer =
+          Task.async(fn ->
+            NotificationActivation.exclusive(fn ->
+              send(parent, :writing)
+
+              receive do
+                :finish -> :revised
+              after
+                1500 -> raise "revision writer not released"
+              end
+            end)
+          end)
+
+        await_waiter("ExclusiveLock")
+        reader = Task.async(fn -> ingest(report) end)
+        await_waiter("ShareLock")
+        {writer, reader}
+      end)
+
+    assert_receive :writing, 1000
+    refute Repo.exists?(Observation)
+    send(writer.pid, :finish)
+    assert Task.await(writer) == {:ok, :revised}
+    assert disposition(Task.await(reader)) == "current"
+    assert NotificationActivation.current?()
+    assert Repo.aggregate(Occurrence, :count) == 1
+  end
+
+  test "a blocked revision attempt times out and releases its place in the gate" do
+    {:ok, :ok} =
+      Repo.transaction(fn ->
+        NotificationActivation.lock!()
+
+        caller =
+          Task.async(fn ->
+            NotificationActivation.exclusive(fn -> flunk("writer bypassed shared holder") end)
+          end)
+
+        assert Task.await(caller, 3000) == {:error, :activation_timeout}
+        :ok
+      end)
+
+    assert {:ok, :retry} = NotificationActivation.exclusive(fn -> :retry end)
+  end
+
+  test "the live deadline includes all statements and rolls back earlier writes" do
+    capture_log(fn ->
+      assert {:error, :activation_timeout} =
+               NotificationActivation.exclusive(fn ->
+                 Repo.query!("UPDATE notification_activation SET generation=generation+1")
+                 Repo.query!("SELECT pg_sleep(1)")
+                 Repo.query!("SELECT pg_sleep(1.2)")
+               end)
+    end)
+
+    assert NotificationActivation.current?()
+  end
+
+  defp await_waiter(mode, attempts \\ 100) do
+    [[waiting]] =
+      Repo.query!(
+        """
+        SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+          AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+          AND classid=0 AND objid=774022 AND mode=$1 AND NOT granted)
+        """,
+        [mode]
+      ).rows
+
+    unless waiting do
+      if attempts == 0, do: flunk("No queued activation #{mode}")
+      Process.sleep(5)
+      await_waiter(mode, attempts - 1)
+    end
+  end
 end
