@@ -364,7 +364,9 @@ class ConsumerAcceptance(NumericMetricsMixin, ParityAcceptance):
             ),
         )
 
-    def measured_recovery(self, target: str, failed: dict, incident: dict) -> dict:
+    def measured_recovery(
+        self, target: str, failed: dict, incident: dict, *, flapping: bool = False
+    ) -> dict:
         recovered = self.eventually(
             "same result has a new healthy measurement",
             lambda: (
@@ -378,30 +380,10 @@ class ConsumerAcceptance(NumericMetricsMixin, ParityAcceptance):
             ),
         )
         assert recovered["id"] == failed["id"]
-        closed = self.eventually(
-            "the exact incident closes with linked measured evidence",
-            lambda: next(
-                (
-                    item
-                    for item in self.detail(recovered)["incidents"]
-                    if item["id"] == incident["id"] and item["status"] == "closed"
-                ),
-                None,
-            ),
-        )
-        assert closed["closure_reason"] == "measured_recovery"
-        assert closed["closing_observation_id"]
-        details = self.detail(recovered)
-        closing = next(
-            item
-            for item in details["evidence"]
-            if item["id"] == closed["closing_observation_id"]
-        )
-        assert any(
-            result["key"] == recovered["result_key"] and result["health"] == "OK"
-            for result in closing["payload"]["results"]
-        )
-        return {"stream": recovered, "incident": closed}
+        return {
+            "stream": recovered,
+            "incident": self.recovery_outcome(recovered, incident, flapping=flapping),
+        }
 
     def file_failures(self) -> dict[str, Any]:
         results = []
@@ -437,12 +419,14 @@ class ConsumerAcceptance(NumericMetricsMixin, ParityAcceptance):
                     assert source - mutation["modified_at"] > 7200
                 self.capture(f"03-file-{mode}", (self.file_target,))
                 self.file_mode("healthy")
-                recovery = self.measured_recovery(self.file_target, failed, incident)
+                recovery = self.measured_recovery(
+                    self.file_target, failed, incident, flapping=mode == "stale"
+                )
                 results.append(
                     {
                         "mutation": mutation,
                         "failure": failed,
-                        "closed_incident": recovery["incident"],
+                        "incident_after_recovery": recovery["incident"],
                     }
                 )
 
