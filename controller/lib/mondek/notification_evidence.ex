@@ -1,0 +1,159 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationEvidence do
+  @moduledoc """
+  Capture route inputs at the native transition. A delayed comparison can
+  reject stale support but never reconstruct a transition from current state.
+  """
+  import Ecto.Query
+
+  alias Mondek.{
+    Assignment,
+    ConditionFact,
+    ConditionIncident,
+    Incident,
+    MonitoringIncident,
+    NotificationReviewInventory,
+    Repo,
+    ResultStream
+  }
+
+  def capture!(event, kind, owner, revision, outcomes) do
+    ids = outcomes |> Enum.map(&elem(&1, 3)) |> Enum.uniq() |> Enum.sort()
+    evidence = Map.put(snapshot(kind, owner, ids, outcomes), :event_id, Ecto.UUID.load!(event))
+
+    Repo.query!(
+      """
+      INSERT INTO notification_decision_work(event_id,kind,owner_id,policy_revision,evidence,due_at)
+      VALUES ($1,$2,$3,$4,$5,clock_timestamp())
+      """,
+      [event, kind, Ecto.UUID.dump!(owner), revision, evidence]
+    )
+
+    Repo.query!("SELECT pg_notify('public.oban_mondek_due','{}')")
+  end
+
+  defp snapshot("individual", stream, ids, outcomes) do
+    # Native suppression and terminal debt can differ per legacy receiver.
+    # Do not let file ordering turn an ambiguous boundary into a new page.
+    variants =
+      Enum.uniq_by(outcomes, fn {_, status, reason, _, message} ->
+        {status, reason, message && message.incident_id}
+      end)
+
+    {_, outcome, reason, _, message} =
+      Enum.min_by(variants, fn {_, status, reason, _, message} ->
+        {status, reason, message && message.incident_id}
+      end)
+
+    mixed = length(variants) > 1
+
+    {s, a} =
+      Repo.one!(
+        from s in ResultStream,
+          join: a in Assignment,
+          on: a.id == s.assignment_id,
+          where: s.id == ^stream,
+          select: {s, a}
+      )
+
+    payload = if is_map(message), do: message.payload, else: s.current
+    severity = payload["health"]
+    impacts = Enum.map(payload["impacts"] || [], & &1["key"])
+    supporter = support(s, a, payload["incident_id"])
+    # These are variants of the same observation, not independent messages.
+    supporters = for impact <- [nil | impacts], do: Map.put(supporter, :impact_key, impact)
+    source = Enum.find(ids, &String.starts_with?(&1, "observation:"))
+
+    %{
+      purpose: if(mixed, do: "mixed_boundary", else: reason),
+      assignment_id: a.id,
+      incident_id: payload["incident_id"],
+      revision: payload["attention_revision"],
+      outcome: if(mixed, do: :native_only, else: outcome),
+      facts: [%{id: source, severity: severity, supporters: supporters}]
+    }
+  end
+
+  defp snapshot("condition", id, _, _) do
+    group = Repo.get!(ConditionIncident, id)
+
+    members =
+      Repo.all(
+        from i in Incident,
+          join: s in ResultStream,
+          on: i.stream_id == s.id,
+          join: a in Assignment,
+          on: a.id == i.assignment_id,
+          where: i.condition_incident_id == ^id and i.status == "open",
+          order_by: i.id,
+          select: {i, s, a}
+      )
+
+    active =
+      Repo.all(
+        from f in ConditionFact,
+          where: f.condition_incident_id == ^id and is_nil(f.ended_at),
+          order_by: f.id
+      )
+
+    facts =
+      for fact <- active do
+        supporters =
+          for {i, s, a} <- members, supports?(i, fact) do
+            Map.put(support(s, a, i.id), :severity, i.health)
+          end
+
+        %{
+          id: fact.id,
+          supporters: supporters,
+          severity: if(fact.kind == "severity", do: fact.key),
+          impact_key: if(fact.kind == "impact", do: fact.key)
+        }
+      end
+
+    %{
+      purpose: if(group.status == "open", do: "support", else: "closure"),
+      fingerprint: group.support_fingerprint,
+      revision: group.attention_revision,
+      facts: facts
+    }
+  end
+
+  defp snapshot("monitoring", id, ids, _) do
+    incident = Repo.get!(MonitoringIncident, id)
+
+    selector =
+      case incident.scope_kind do
+        "runner" -> %{kind: "runner", runner_id: incident.runner_id}
+        "coverage" -> %{kind: "coverage", coverage_source_id: incident.source_id}
+      end
+
+    supporter = %{id: incident.scope_key, selector: selector}
+
+    %{
+      purpose: if(incident.status == "open", do: "interruption", else: "closure"),
+      facts: for(gap <- ids, do: %{id: gap, supporters: [supporter]})
+    }
+  end
+
+  defp support(s, a, incident) do
+    %{
+      id: "output:" <> s.id,
+      incident_id: incident,
+      selector:
+        NotificationReviewInventory.health_selector(
+          a.runner_id,
+          a.source_id,
+          a.source_key,
+          s.result_key,
+          s.environment,
+          s.target,
+          s.condition
+        )
+    }
+  end
+
+  defp supports?(i, %{kind: "severity", key: key}), do: i.health == key
+  defp supports?(i, %{kind: "impact", key: key}), do: Enum.any?(i.impacts, &(&1["key"] == key))
+end

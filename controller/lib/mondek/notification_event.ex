@@ -9,25 +9,44 @@ defmodule Mondek.NotificationEvent do
   alias Mondek.{NotificationOwnership, Repo}
 
   def record!(kind, owner, replay, at, outcomes) do
-    if Enum.any?(outcomes, fn {_, decision, _, _, _} ->
-         decision in [:created, :deferred, :suppressed]
-       end) do
+    material =
+      Enum.any?(outcomes, fn {_, decision, _, _, _} ->
+        decision in [:created, :deferred, :suppressed]
+      end)
+
+    if !material and kind == "monitoring", do: coalesce!(outcomes)
+
+    if outcomes != [] do
       id = Ecto.UUID.bingenerate()
       key = [kind, Ecto.UUID.dump!(owner), replay]
 
+      # A covered support change may alter a proposed route even though
+      # the installation already has a message. Never create another one.
       case Repo.query!(
              """
-             INSERT INTO notification_events(kind,owner_id,replay_key,id,inserted_at,generation)
-             SELECT $1,$2,$3,$4,$5,generation FROM notification_activation
-             ON CONFLICT (kind,owner_id,replay_key) DO NOTHING
+             WITH policy AS MATERIALIZED (
+               SELECT p.revision FROM notification_policy_pointer p
+               JOIN notification_policy_snapshots s USING(revision)
+               WHERE s.manifest IS NOT NULL
+             ), inserted AS (
+               INSERT INTO notification_events(kind,owner_id,replay_key,id,inserted_at,generation)
+               SELECT $1,$2,$3,$4,$5,generation FROM notification_activation
+               WHERE $6 OR EXISTS (SELECT FROM policy)
+               ON CONFLICT (kind,owner_id,replay_key) DO NOTHING RETURNING id
+             )
+             SELECT id,(SELECT revision FROM policy) FROM inserted
              """,
-             key ++ [id, at]
-           ).num_rows do
-        1 ->
+             key ++ [id, at, material]
+           ).rows do
+        [[^id, revision]] ->
           store!(id, outcomes)
+
+          if revision,
+            do: Mondek.NotificationEvidence.capture!(id, kind, owner, revision, outcomes)
+
           Ecto.UUID.load!(id)
 
-        0 ->
+        [] when material ->
           [[existing]] =
             Repo.query!(
               "SELECT id FROM notification_events WHERE kind=$1 AND owner_id=$2 AND replay_key=$3",
@@ -35,10 +54,10 @@ defmodule Mondek.NotificationEvent do
             ).rows
 
           Ecto.UUID.load!(existing)
+
+        [] ->
+          nil
       end
-    else
-      if kind == "monitoring", do: coalesce!(outcomes)
-      nil
     end
   end
 
@@ -176,6 +195,7 @@ defmodule Mondek.NotificationEvent do
       DELETE FROM notification_events WHERE id IN (
         SELECT e.id FROM notification_events e
         WHERE e.inserted_at < $1
+          AND NOT EXISTS (SELECT FROM notification_decision_work w WHERE w.event_id=e.id AND w.due_at IS NOT NULL)
           AND NOT EXISTS (SELECT FROM notification_event_facts f
             JOIN notification_event_messages m ON m.fact_id=f.id WHERE f.event_id=e.id)
           AND NOT EXISTS (SELECT FROM result_streams s WHERE s.id=e.owner_id AND s.retired_at IS NULL
