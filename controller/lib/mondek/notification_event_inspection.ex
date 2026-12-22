@@ -1,0 +1,377 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationEventInspection do
+  @moduledoc """
+  Inspect frozen intent by destination. A message can belong to both a deferred
+  boundary and its qualifying observation. Facts, replacements and split messages
+  do not increase the number of receivers.
+  """
+  import Ecto.Query
+  alias Mondek.{Monitoring, NotificationDelivery, Occurrence, Repo}
+
+  @message_limit 8
+  @attempt_limit 5
+  @order ~w(covered partial retrying blocked held paused pending delivering ambiguous expired exhausted suppressed superseded skipped)
+
+  def for_occurrences(ids, at, mode \\ :detail, inspected \\ %{})
+  def for_occurrences([], _, _, _), do: %{}
+
+  def for_occurrences(ids, at, mode, inspected) do
+    # Prior coverage cannot establish the opening intent of an older message.
+    # A monitoring split can, however, give a previously coalesced gap its
+    # own named message. Only use that event when the child has no opening.
+    links =
+      query(
+        """
+          WITH linked AS (
+            SELECT m.occurrence_id,f.event_id,e.inserted_at,
+              bool_or(f.outcome <> 'covered' OR f.reason='coalesced_member') AS own
+            FROM notification_event_messages m JOIN notification_event_facts f ON f.id=m.fact_id
+            JOIN notification_events e ON e.id=f.event_id
+            WHERE m.occurrence_id=ANY($1::uuid[])
+              AND (f.outcome <> 'covered' OR f.reason='coalesced_member' OR
+                (e.kind='monitoring' AND f.reason='coalesced' AND EXISTS (
+                  SELECT FROM monitoring_notice_members n WHERE n.occurrence_id=m.occurrence_id
+                    AND n.position IS NOT NULL
+                    AND n.gap_id=CASE WHEN f.reason='coalesced' THEN f.native_id::uuid END)))
+            GROUP BY m.occurrence_id,f.event_id,e.inserted_at
+          ), ranked AS (
+            SELECT *,row_number() OVER (PARTITION BY occurrence_id ORDER BY own DESC,inserted_at,event_id) AS position
+            FROM linked
+          )
+          SELECT occurrence_id::text,event_id::text FROM ranked WHERE own OR position=1 ORDER BY position
+        """,
+        [Enum.map(ids, &Ecto.UUID.dump!/1)]
+      )
+
+    events = links |> Enum.map(& &1["event_id"]) |> Enum.uniq() |> events(at, mode, inspected)
+
+    links
+    |> Enum.group_by(& &1["occurrence_id"], &events[&1["event_id"]])
+    |> Map.new(fn {id, rows} -> {id, Enum.reject(rows, &is_nil/1)} end)
+  end
+
+  defp events([], _, _, _), do: %{}
+
+  defp events(ids, at, mode, inspected) do
+    # Collapse large interruption memberships before consulting receipts.
+    rows =
+      query(
+        """
+          WITH messages AS MATERIALIZED (
+            SELECT DISTINCT f.event_id,f.destination_identity,f.destination_id,
+              CASE WHEN f.reason='coalesced_member' THEN 'created' ELSE f.outcome END AS outcome,
+              m.occurrence_id
+            FROM notification_event_facts f
+            LEFT JOIN notification_event_messages m ON m.fact_id=f.id
+            WHERE f.event_id=ANY($1::uuid[])
+          )
+          SELECT m.event_id::text,m.destination_identity,m.destination_id,m.outcome,
+            m.occurrence_id::text,o.message_version,o.status,o.inserted_at,
+            o.transport_expires_at,c."limit"-c.spent AS remaining,c.handover_until,
+            mondek_condition_receipt(o.id) AS accepted,
+            s.id IS NOT NULL AS waiting,
+            o.status='superseded' AND EXISTS(SELECT FROM attempts a WHERE a.occurrence_id=o.id AND a.status IN ('started','failed_or_ambiguous')) AS uncertain,
+            o.condition_fact_id IS NOT NULL AND o.status='superseded' AND EXISTS (
+              SELECT FROM occurrences higher WHERE higher.condition_incident_id=o.condition_incident_id
+                AND higher.covered_warn_fact_id=o.condition_fact_id
+                AND mondek_recipient(higher.destination,higher.payload)=m.destination_identity
+                AND mondek_condition_receipt(higher.id)) AS covered
+          FROM messages m
+          JOIN notification_events e ON e.id=m.event_id
+          LEFT JOIN result_streams s ON s.id=e.owner_id AND s.retired_at IS NULL
+            AND s.flap_delivery->>'deferred_event_id'=e.id::text
+          LEFT JOIN occurrences o ON o.id=m.occurrence_id
+          LEFT JOIN correlation_credits c ON c.occurrence_id=o.id
+          ORDER BY o.inserted_at DESC,o.message_version DESC,o.attention_revision DESC,o.id
+        """,
+        [Enum.map(ids, &Ecto.UUID.dump!/1)]
+      )
+
+    live = live_work(rows, at, inspected)
+
+    projected =
+      rows
+      |> Enum.group_by(& &1["event_id"])
+      |> Map.new(fn {id, members} ->
+        destinations =
+          members
+          |> Enum.group_by(& &1["destination_identity"])
+          |> Enum.map(fn {key, items} -> destination(key, items, live, mode) end)
+
+        {id, event(id, destinations, mode)}
+      end)
+
+    if mode == :summary, do: projected, else: with_attempts(projected)
+  end
+
+  defp live_work(rows, at, inspected) do
+    ids =
+      for %{"status" => s, "occurrence_id" => id, "outcome" => outcome} <- rows,
+          s in ["pending", "retrying"],
+          outcome != "covered",
+          not Map.has_key?(inspected, id),
+          uniq: true,
+          do: id
+
+    # Only load off-page siblings that need gate evaluation. Keep payloads
+    # scoped to a single batch even on a large page of unrelated events.
+    ids
+    |> Enum.chunk_every(100)
+    |> Enum.reduce(inspected, fn batch, acc ->
+      Repo.all(from o in Occurrence, where: o.id in ^batch)
+      |> Monitoring.inspect_occurrences(at, :without_events)
+      |> Enum.reduce(acc, fn row, map ->
+        Map.put(
+          map,
+          row["id"],
+          Map.take(row, ~w(gates waiting_on_gates next_retry_at gated_until))
+        )
+      end)
+    end)
+  end
+
+  defp destination(key, [first | _] = rows, live, mode) do
+    work = Enum.reject(rows, &(&1["outcome"] in ["covered", "skipped"]))
+
+    messages =
+      work
+      |> Enum.filter(& &1["occurrence_id"])
+      |> Enum.uniq_by(& &1["occurrence_id"])
+      |> Enum.map(fn row ->
+        gate = live[row["occurrence_id"]]
+        if mode == :summary, do: %{"status" => state(row, gate)}, else: message(row, gate)
+      end)
+
+    status = destination_status(rows, messages)
+
+    if mode == :summary do
+      %{"status" => status}
+    else
+      id = first["destination_id"]
+
+      %{
+        "id" => id,
+        "label" => label(key, id),
+        "status" => status,
+        "reason" => reason(status),
+        "messages" => Enum.take(messages, @message_limit),
+        "more_messages" => length(messages) > @message_limit
+      }
+    end
+  end
+
+  defp label(key, id) do
+    case Application.get_env(:mondek, :notification_destinations) do
+      %{destinations: %{^id => config}} ->
+        if key == configured_key(id, config),
+          do: "#{config.label} (#{id})",
+          else: "#{id} (prior endpoint)"
+
+      _ ->
+        id || "Historical receiver " <> String.slice(key, 0, 8)
+    end
+  end
+
+  defp configured_key(_id, %{type: :smtp, to: mailbox}) do
+    Mondek.NotificationOwnership.key(%{destination: "mailto:" <> mailbox, payload: %{}})
+  end
+
+  defp configured_key(id, %{type: :webhook, url: url}) do
+    hash = Mondek.WebhookNotification.fingerprint(url)
+
+    Mondek.NotificationOwnership.key(%{
+      destination: "webhook:" <> id,
+      payload: %{"webhook_delivery" => %{"destination_hash" => hash}}
+    })
+  end
+
+  defp destination_status(rows, []) do
+    cond do
+      Enum.any?(rows, &(&1["outcome"] == "deferred" and &1["waiting"])) -> "held"
+      Enum.any?(rows, &(&1["outcome"] == "covered")) -> "covered"
+      Enum.any?(rows, &(&1["outcome"] == "suppressed")) -> "suppressed"
+      true -> "skipped"
+    end
+  end
+
+  defp destination_status(_, messages) do
+    # Superseded parents describe historical work. A receipt on one split
+    # child cannot stand in for the other children.
+    states =
+      messages |> Enum.map(& &1["status"]) |> Enum.reject(&(&1 == "superseded")) |> Enum.uniq()
+
+    case states do
+      [] ->
+        "superseded"
+
+      [single] ->
+        single
+
+      _ ->
+        cond do
+          Enum.all?(states, &(&1 in ["covered", "delivered"])) -> "delivered"
+          "delivered" in states -> "partial"
+          true -> Enum.find(@order -- ["covered"], &(&1 in states))
+        end
+    end
+  end
+
+  defp message(row, live) do
+    status = state(row, live)
+    gates = if live, do: live["gates"], else: []
+    handover = if "exact_batch_delivery" in gates, do: row["handover_until"]
+
+    %{
+      "id" => row["occurrence_id"],
+      "version" => row["message_version"],
+      "status" => status,
+      "remaining_attempts" => row["remaining"],
+      "next_action" => if(status == "held", do: held_action(gates), else: action(status)),
+      "next_at" =>
+        if(live && status in ["pending", "retrying", "held"],
+          do: live["next_retry_at"] || live["gated_until"]
+        ),
+      "deadline" => iso(row["transport_expires_at"] || handover)
+    }
+  end
+
+  defp state(%{"accepted" => true}, _), do: "delivered"
+  defp state(%{"covered" => true}, _), do: "covered"
+  defp state(%{"status" => s}, _) when s in ["expired", "suppressed", "exhausted"], do: s
+  defp state(%{"status" => "superseded", "uncertain" => true}, _), do: "ambiguous"
+  defp state(%{"status" => "superseded"}, _), do: "superseded"
+  defp state(%{"status" => "delivered"}, _), do: "ambiguous"
+  defp state(%{"status" => "delivering"}, _), do: "delivering"
+
+  defp state(row, live) do
+    cond do
+      not NotificationDelivery.enabled?() -> "paused"
+      live && "transport_unavailable" in live["gates"] -> "blocked"
+      live && live["waiting_on_gates"] -> "held"
+      true -> row["status"]
+    end
+  end
+
+  defp action("retrying"), do: "Retry delivery"
+  defp action("blocked"), do: "Restore the original destination"
+  defp action("paused"), do: "Resume delivery"
+  defp action("pending"), do: "Attempt delivery"
+  defp action("delivering"), do: "Await receiver response"
+  defp action("exhausted"), do: "Review attempts before retrying"
+  defp action("ambiguous"), do: "Verify receipt with the receiver"
+  defp action(_), do: "No further action"
+
+  defp held_action(gates) do
+    cond do
+      "exact_batch_delivery" in gates ->
+        "Recheck case batch delivery"
+
+      "case_acknowledgement" in gates ->
+        "Recheck case acknowledgement"
+
+      "maintenance" in gates ->
+        "Recheck maintenance coverage"
+
+      "acknowledgement" in gates or "individual_acknowledgement" in gates ->
+        "Recheck acknowledgement"
+
+      "higher_severity_delivery" in gates ->
+        "Recheck higher severity delivery"
+
+      "warning_evidence" in gates ->
+        "Await warning evidence"
+
+      true ->
+        "Recheck delivery conditions"
+    end
+  end
+
+  defp reason("delivered"), do: "Receiver accepted delivery."
+  defp reason("partial"), do: "Only some messages have been accepted."
+  defp reason("covered"), do: "Existing work covers this destination."
+  defp reason("held"), do: "Waiting for delivery conditions to clear."
+  defp reason("blocked"), do: "The original transport is unavailable."
+  defp reason("paused"), do: "Notification delivery is paused."
+  defp reason("expired"), do: "The transport restoration deadline passed."
+  defp reason("retrying"), do: "Delivery failed or acceptance is uncertain."
+  defp reason("exhausted"), do: "Automatic attempts ended without confirmed acceptance."
+  defp reason("suppressed"), do: "Notification policy suppressed this message."
+  defp reason("superseded"), do: "Later evidence replaced this work."
+  defp reason("ambiguous"), do: "Receiver acceptance is unknown."
+  defp reason("skipped"), do: "No message was required."
+  defp reason("delivering"), do: "An attempt started without a recorded result."
+  defp reason("pending"), do: "Delivery is queued."
+
+  defp event(id, targets, mode) do
+    counts = Enum.frequencies_by(targets, & &1["status"])
+    delivered = Map.get(counts, "delivered", 0)
+    total = length(targets)
+    extras = for status <- @order, count = counts[status], do: "#{count} #{status}"
+    summary = Enum.join(["#{delivered} of #{total} delivered" | extras], " · ")
+    event = %{"id" => id, "summary" => summary, "total" => total, "delivered" => delivered}
+
+    if mode == :summary,
+      do: event,
+      else: Map.put(event, "destinations", Enum.sort_by(targets, & &1["label"]))
+  end
+
+  defp with_attempts(events) do
+    ids =
+      for {_, event} <- events,
+          d <- event["destinations"],
+          m <- d["messages"],
+          uniq: true,
+          do: Ecto.UUID.dump!(m["id"])
+
+    by_message = attempts(ids)
+
+    Map.new(events, fn {id, event} ->
+      {id,
+       update_in(event, ["destinations", Access.all(), "messages", Access.all()], fn m ->
+         history = Map.get(by_message, m["id"], [])
+
+         Map.merge(m, %{
+           "attempts" => Enum.take(history, @attempt_limit),
+           "more_attempts" => length(history) > @attempt_limit
+         })
+       end)}
+    end)
+  end
+
+  defp attempts([]), do: %{}
+
+  defp attempts(ids) do
+    query(
+      """
+        SELECT src.id::text AS message,a.id::text,a.status,a.started_at,a.finished_at,a.via
+        FROM unnest($1::uuid[]) AS src(id)
+        CROSS JOIN LATERAL (
+          SELECT t.id,t.status,t.started_at,t.finished_at,'native' AS via
+            FROM attempts t WHERE t.occurrence_id=src.id
+          UNION ALL
+          SELECT t.id,t.status,t.started_at,t.finished_at,'case' AS via
+            FROM correlation_reservations r JOIN correlation_attempts t ON t.batch_id=r.batch_id
+            WHERE r.occurrence_id=src.id AND t.kind='failure'
+          ORDER BY started_at DESC,id DESC LIMIT $2
+        ) a ORDER BY a.started_at DESC,a.id DESC
+      """,
+      [ids, @attempt_limit + 1]
+    )
+    |> Enum.group_by(& &1["message"], fn row ->
+      row
+      |> Map.delete("message")
+      |> Map.update!("started_at", &iso/1)
+      |> Map.update!("finished_at", &iso/1)
+    end)
+  end
+
+  defp iso(nil), do: nil
+  defp iso(%NaiveDateTime{} = dt), do: dt |> DateTime.from_naive!("Etc/UTC") |> Monitoring.iso()
+  defp iso(dt), do: Monitoring.iso(dt)
+
+  defp query(sql, params) do
+    result = Repo.query!(sql, params)
+    Enum.map(result.rows, &Map.new(Enum.zip(result.columns, &1)))
+  end
+end

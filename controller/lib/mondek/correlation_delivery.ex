@@ -775,8 +775,33 @@ defmodule Mondek.CorrelationDelivery do
           limit: 25
       )
 
+    now = Monitoring.now()
+    batch_ids = Enum.map(batches, & &1.id)
+
+    members =
+      Repo.all(
+        from r in CorrelationReservation,
+          where: r.batch_id in ^batch_ids,
+          order_by: r.occurrence_id,
+          select: map(r, [:batch_id, :occurrence_id, :status])
+      )
+
+    summaries =
+      Mondek.NotificationEventInspection.for_occurrences(
+        Enum.map(members, & &1.occurrence_id),
+        now,
+        :summary
+      )
+
+    by_batch =
+      Enum.group_by(members, & &1.batch_id, fn member ->
+        member
+        |> Map.delete(:batch_id)
+        |> Map.put(:delivery_events, Map.get(summaries, member.occurrence_id, []))
+      end)
+
     %{
-      acknowledgement: CaseControls.data(id, Monitoring.now()),
+      acknowledgement: CaseControls.data(id, now),
       delivery_enabled: Mondek.NotificationDelivery.enabled?(),
       batching_enabled: Repo.get!(CorrelationCase, id).batching_enabled,
       batch_page: %{
@@ -799,7 +824,7 @@ defmodule Mondek.CorrelationDelivery do
           ])
           |> Map.put(
             :members,
-            Enum.map(reservations(b.id), &Map.take(&1, [:occurrence_id, :status]))
+            Map.get(by_batch, b.id, [])
           )
         end)
     }

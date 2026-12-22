@@ -72,7 +72,7 @@ defmodule Mondek.ResultTimeline do
         measurement_events(readings, stream.flapping["timeline"] || []),
         qualification_events(stream, readings, notices),
         incident_events(incidents),
-        notification_events(notices),
+        notification_events(notices, now),
         control_events(controls),
         maintenance_events(windows, now),
         flap_events(history, sequences),
@@ -335,10 +335,18 @@ defmodule Mondek.ResultTimeline do
     end)
   end
 
-  defp notification_events(notices) do
+  defp notification_events(notices, now) do
+    summaries =
+      Mondek.NotificationEventInspection.for_occurrences(
+        Enum.map(notices, & &1.id),
+        now,
+        :summary
+      )
+
     Enum.map(notices, fn n ->
       event("notifications", n.at, 60, n.id, if(n.suppressed, do: :suppressed, else: :queued),
         observation: n.observation,
+        delivery_events: Map.get(summaries, n.id, []),
         channel: n.channel,
         kind: n.kind,
         policy: n.policy,

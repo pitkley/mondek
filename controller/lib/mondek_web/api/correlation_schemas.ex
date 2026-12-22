@@ -394,7 +394,11 @@ defmodule MondekWeb.API.CorrelationSchemas do
             members:
               S.array(
                 S.record(
-                  %{occurrence_id: S.uuid(), status: S.enum(~w(reserved released accepted))},
+                  %{
+                    occurrence_id: S.uuid(),
+                    status: S.enum(~w(reserved released accepted)),
+                    delivery_events: S.array(S.ref("NotificationEvent"))
+                  },
                   [:occurrence_id, :status]
                 )
               )

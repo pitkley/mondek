@@ -350,7 +350,13 @@ defmodule Mondek.NotificationBehavior do
         _ -> nil
       end
 
-    %{id: o["id"], at: o["inserted_at"], status: o["status"], reason: reason}
+    %{
+      id: o["id"],
+      at: o["inserted_at"],
+      status: o["status"],
+      reason: reason,
+      delivery_events: o["delivery_events"] || []
+    }
   end
 
   defp time(value) when is_binary(value), do: time(Monitoring.parse!(value))

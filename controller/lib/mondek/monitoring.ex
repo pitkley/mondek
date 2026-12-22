@@ -1988,9 +1988,10 @@ defmodule Mondek.Monitoring do
     |> Map.new(&{{&1.assignment_id, &1.generation}, &1.params})
   end
 
-  def inspect_occurrences([], _at), do: []
+  def inspect_occurrences(occurrences, at, mode \\ :summary)
+  def inspect_occurrences([], _at, _mode), do: []
 
-  def inspect_occurrences(occurrences, at) do
+  def inspect_occurrences(occurrences, at, mode) do
     ids = Enum.map(occurrences, & &1.id)
 
     parents =
@@ -2080,98 +2081,117 @@ defmodule Mondek.Monitoring do
 
     # Ordinary history may expire between the bounded reads. Current and open
     # work is protected; omit a concurrently expired historical parent.
-    occurrences
-    |> Enum.filter(&Map.has_key?(parents, &1.id))
-    |> Enum.map(fn occurrence ->
-      {incident, assignment} = Map.fetch!(parents, occurrence.id)
+    rows =
+      occurrences
+      |> Enum.filter(&Map.has_key?(parents, &1.id))
+      |> Enum.map(fn occurrence ->
+        {incident, assignment} = Map.fetch!(parents, occurrence.id)
 
-      eligible_maintenance =
-        cond do
-          occurrence.monitoring_incident_id ->
-            Mondek.MonitoringLoss.maintenance_windows(incident, at)
+        eligible_maintenance =
+          cond do
+            occurrence.monitoring_incident_id ->
+              Mondek.MonitoringLoss.maintenance_windows(incident, at)
 
-          assignment ->
-            Map.get(maintenance_windows, incident.id, [])
+            assignment ->
+              Map.get(maintenance_windows, incident.id, [])
 
-          true ->
-            Conditions.supporting_maintenance(
-              occurrence,
-              Map.fetch!(condition_contexts, incident.id)
-            )
-        end
-
-      eligibility =
-        cond do
-          occurrence.monitoring_incident_id ->
-            Mondek.MonitoringLoss.delivery_eligibility(occurrence, incident, at)
-
-          assignment ->
-            delivery_eligibility(occurrence, incident, assignment, at, eligible_maintenance)
-
-          true ->
-            Conditions.delivery_eligibility(
-              occurrence,
-              incident,
-              at,
-              Map.fetch!(condition_contexts, incident.id)
-            )
-        end
-
-      eligibility =
-        if eligibility == :eligible,
-          do: Mondek.CorrelationDelivery.inspect_gate(occurrence, at),
-          else: eligibility
-
-      eligibility =
-        if delivery_enabled and eligibility == :eligible and
-             occurrence.status in ["pending", "retrying"] and
-             not Mondek.NotificationDelivery.available?(occurrence),
-           do: {:gated, ["transport_unavailable"], nil},
-           else: eligibility
-
-      {gates, gated_until} =
-        case eligibility do
-          {:gated, gates, until} -> {gates, until}
-          _ -> {[], nil}
-        end
-
-      next_retry =
-        if delivery_enabled and eligibility not in [:delivered, :superseded, :suppressed] and
-             occurrence.status not in ["exhausted", "delivering"] and
-             not (gates != [] and is_nil(gated_until)) do
-          case Map.get(scheduled, occurrence.id) do
-            nil ->
-              nil
-
-            scheduled_at ->
-              Enum.max([scheduled_at, gated_until] |> Enum.reject(&is_nil/1), DateTime)
+            true ->
+              Conditions.supporting_maintenance(
+                occurrence,
+                Map.fetch!(condition_contexts, incident.id)
+              )
           end
-        end
 
-      occurrence
-      |> public()
-      |> Map.merge(%{
-        "assignment_id" => assignment && assignment.id,
-        "check_label" => if(assignment, do: assignment.label, else: incident.label),
-        "incident_status" => incident.status,
-        "gates" => gates,
-        "waiting_on_gates" => gates != [] and occurrence.status in ["pending", "retrying"],
-        "gated_until" => iso(gated_until),
-        "gated_indefinitely" => gates != [] and is_nil(gated_until),
-        "maintenance_windows" =>
-          Enum.map(eligible_maintenance, fn window ->
-            if assignment, do: public(window), else: Mondek.Maintenance.reference(window)
-          end),
-        "next_retry_at" => iso(next_retry),
-        "latest_attempt" => Map.get(latest_attempts, occurrence.id),
-        "attempt_count" => Map.get(attempt_counts, occurrence.id, 0),
-        "delivery_enabled" => delivery_enabled,
-        "can_retry" =>
-          delivery_enabled and occurrence.status == "exhausted" and
-            eligibility not in [:delivered, :superseded, :suppressed] and
-            not MapSet.member?(active_jobs, occurrence.id)
-      })
-    end)
+        eligibility =
+          cond do
+            occurrence.monitoring_incident_id ->
+              Mondek.MonitoringLoss.delivery_eligibility(occurrence, incident, at)
+
+            assignment ->
+              delivery_eligibility(occurrence, incident, assignment, at, eligible_maintenance)
+
+            true ->
+              Conditions.delivery_eligibility(
+                occurrence,
+                incident,
+                at,
+                Map.fetch!(condition_contexts, incident.id)
+              )
+          end
+
+        eligibility =
+          if eligibility == :eligible,
+            do: Mondek.CorrelationDelivery.inspect_gate(occurrence, at),
+            else: eligibility
+
+        # A running restoration deadline takes precedence over a later
+        # acknowledgement or maintenance hold, as it does at admission.
+        eligibility =
+          if delivery_enabled and occurrence.status in ["pending", "retrying"] and
+               (eligibility == :eligible or
+                  (not is_nil(occurrence.transport_expires_at) and
+                     eligibility not in [:delivered, :superseded, :suppressed])) and
+               not Mondek.NotificationDelivery.available?(occurrence),
+             do: {:gated, ["transport_unavailable"], nil},
+             else: eligibility
+
+        {gates, gated_until} =
+          case eligibility do
+            {:gated, gates, until} -> {gates, until}
+            _ -> {[], nil}
+          end
+
+        next_retry =
+          if delivery_enabled and eligibility not in [:delivered, :superseded, :suppressed] and
+               occurrence.status not in ["exhausted", "delivering"] and
+               not (gates != [] and is_nil(gated_until)) do
+            case Map.get(scheduled, occurrence.id) do
+              nil ->
+                nil
+
+              scheduled_at ->
+                Enum.max([scheduled_at, gated_until] |> Enum.reject(&is_nil/1), DateTime)
+            end
+          end
+
+        occurrence
+        |> public()
+        |> Map.merge(%{
+          "destination_id" =>
+            get_in(occurrence.payload, ["email", "destination_id"]) ||
+              get_in(occurrence.payload, ["webhook_delivery", "destination_id"]),
+          "assignment_id" => assignment && assignment.id,
+          "check_label" => if(assignment, do: assignment.label, else: incident.label),
+          "incident_status" => incident.status,
+          "gates" => gates,
+          "waiting_on_gates" => gates != [] and occurrence.status in ["pending", "retrying"],
+          "gated_until" => iso(gated_until),
+          "gated_indefinitely" => gates != [] and is_nil(gated_until),
+          "maintenance_windows" =>
+            Enum.map(eligible_maintenance, fn window ->
+              if assignment, do: public(window), else: Mondek.Maintenance.reference(window)
+            end),
+          "next_retry_at" => iso(next_retry),
+          "latest_attempt" => Map.get(latest_attempts, occurrence.id),
+          "attempt_count" => Map.get(attempt_counts, occurrence.id, 0),
+          "delivery_enabled" => delivery_enabled,
+          "can_retry" =>
+            delivery_enabled and occurrence.status == "exhausted" and
+              eligibility not in [:delivered, :superseded, :suppressed] and
+              not MapSet.member?(active_jobs, occurrence.id)
+        })
+      end)
+
+    if mode == :without_events do
+      rows
+    else
+      by_id = Map.new(rows, &{&1["id"], &1})
+
+      events =
+        Mondek.NotificationEventInspection.for_occurrences(Map.keys(by_id), at, mode, by_id)
+
+      Enum.map(rows, &Map.put(&1, "delivery_events", Map.get(events, &1["id"], [])))
+    end
   end
 
   defp recent(schema, order, count),
