@@ -115,8 +115,20 @@ defmodule Mondek.NotificationUrgency do
 
   defp loss_scope!(rule) do
     case Map.keys(Map.take(rule, ~w(runner_id coverage_source_id))) do
-      [key] -> {:loss, key, identity!(rule, key)}
-      _ -> invalid!("Loss requires exactly one runner_id or coverage_source_id")
+      ["runner_id"] ->
+        # As in Protocol, exclude raw 16-byte values accepted by Ecto.UUID.cast/1.
+        with <<_::binary-size(36)>> = id <- rule["runner_id"],
+             {:ok, uuid} <- Ecto.UUID.cast(id) do
+          {:loss, "runner_id", uuid}
+        else
+          _ -> invalid!("Expected runner_id to be a runner installation UUID")
+        end
+
+      ["coverage_source_id"] ->
+        {:loss, "coverage_source_id", identity!(rule, "coverage_source_id")}
+
+      _ ->
+        invalid!("Loss requires exactly one runner_id or coverage_source_id")
     end
   end
 

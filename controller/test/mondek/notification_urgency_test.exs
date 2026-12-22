@@ -4,6 +4,8 @@ defmodule Mondek.NotificationUrgencyTest do
   use ExUnit.Case, async: true
   alias Mondek.NotificationUrgency, as: Urgency
 
+  @east "41c9ee22-9179-4ba5-a6c8-d762673b5eda"
+  @west "5b360421-0c53-47c9-a39e-11b159d65761"
   @fact %{"source_id" => "backup", "check_key" => "daily.prod", "output_key" => "age"}
   @check %{
     "id" => "daily",
@@ -27,7 +29,7 @@ defmodule Mondek.NotificationUrgencyTest do
 
   test "no project preserves installation selection, empty project has no preference" do
     assert Urgency.health(nil, @fact) == :installation
-    assert Urgency.loss(nil, %{"runner_id" => "east"}, "ops") == :installation
+    assert Urgency.loss(nil, %{"runner_id" => @east}, "ops") == :installation
     empty = Urgency.compile!(%{"version" => 1})
 
     assert Urgency.health(empty, @fact)["crit"] == %{
@@ -37,7 +39,7 @@ defmodule Mondek.NotificationUrgencyTest do
   end
 
   test "resolve fields independently across runners, without prefix expansion" do
-    for rules <- [[@check, @output], [@output, @check]], runner <- ~w(east west) do
+    for rules <- [[@check, @output], [@output, @check]], runner <- [@east, @west] do
       policy = Urgency.compile!(%{@project | "overrides" => rules})
       check = %{"warn" => "routine", "crit" => "routine"}
       output = %{"warn" => "immediate", "crit" => "immediate"}
@@ -89,7 +91,7 @@ defmodule Mondek.NotificationUrgencyTest do
   end
 
   test "loss is independent of health, qualified by scope type and recipient" do
-    general = %{"id" => "runner", "priority" => 1, "runner_id" => "east", "loss" => "immediate"}
+    general = %{"id" => "runner", "priority" => 1, "runner_id" => @east, "loss" => "immediate"}
 
     specific =
       Map.merge(general, %{
@@ -102,7 +104,7 @@ defmodule Mondek.NotificationUrgencyTest do
     source = %{
       "id" => "source",
       "priority" => 1,
-      "coverage_source_id" => "east",
+      "coverage_source_id" => @east,
       "loss" => "routine"
     }
 
@@ -115,15 +117,15 @@ defmodule Mondek.NotificationUrgencyTest do
     project = Urgency.compile!(policy)
 
     for {fact, recipient, rule, level} <- [
-          {%{"runner_id" => "east"}, "db", "runner", "immediate"},
-          {%{"runner_id" => "east"}, "ops", "ops", "unspecified"},
-          {%{"coverage_source_id" => "east"}, "ops", "source", "routine"}
+          {%{"runner_id" => String.upcase(@east)}, "db", "runner", "immediate"},
+          {%{"runner_id" => @east}, "ops", "ops", "unspecified"},
+          {%{"coverage_source_id" => @east}, "ops", "source", "routine"}
         ] do
       assert %{rule_id: ^rule, urgency: ^level} = Urgency.loss(project, fact, recipient)
     end
 
     assert %{origin: "installation_default", urgency: "routine"} =
-             Urgency.loss(project, %{"runner_id" => "west"}, "ops")
+             Urgency.loss(project, %{"runner_id" => @west}, "ops")
 
     assert_raise ArgumentError, ~r/Expected an ID/, fn ->
       Urgency.compile!(%{policy | "loss_overrides" => [%{specific | "recipient" => "ops team"}]})

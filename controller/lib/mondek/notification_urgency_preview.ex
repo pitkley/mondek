@@ -70,8 +70,11 @@ defmodule Mondek.NotificationUrgencyPreview do
     end
   end
 
-  defp warnings(%{"warn" => %{urgency: "immediate"}, "crit" => %{urgency: "routine"}}),
-    do: ["CRIT is less urgent than WARN. A failed WARN page may stop retrying on escalation."]
+  defp warnings(%{"warn" => %{urgency: "immediate"}, "crit" => %{urgency: crit}})
+       when crit != "immediate",
+       do: [
+         "WARN is Immediate but CRIT is #{crit}. A failed WARN page may stop retrying on escalation."
+       ]
 
   defp warnings(_), do: []
 
