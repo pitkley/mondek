@@ -6,8 +6,43 @@ defmodule Mondek.NotificationQueues do
   and blocked retries. Case reconciliation has its own slot so blocked work
   cannot queue ahead of it. Queue names never contain receiver input.
   """
+  use GenServer
   import Ecto.Query
   alias Mondek.{CorrelationBatch, NotificationActivation, NotificationDelivery, Occurrence, Repo}
+
+  def start_link(_) do
+    if Oban.config().queues == [] do
+      :ignore
+    else
+      GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+    end
+  end
+
+  @impl true
+  def init(_) do
+    :ok = Oban.Notifier.listen(Oban, :mondek_activation)
+    {:ok, nil, 1000}
+  end
+
+  # A missed notification or restarted producer must not leave a stale
+  # controller competing for work. Pausing lets admitted sends finish.
+  @impl true
+  def handle_info({:notification, :mondek_activation, _}, state), do: handle_info(:timeout, state)
+
+  def handle_info(:timeout, state) do
+    case Application.get_env(:mondek, :notification_generation) do
+      {generation, _} when generation > 0 ->
+        if NotificationActivation.readiness() == {:error, :stale_notification_config} and
+             Enum.any?(Oban.check_all_queues(), &(not &1.paused)) do
+          Oban.pause_all_queues(local_only: true)
+        end
+
+      _ ->
+        :ok
+    end
+
+    {:noreply, state, 1000}
+  end
 
   @workers ["Mondek.NotificationWorker", "Mondek.CorrelationDeliveryWorker"]
   @waiting ~w(available scheduled retryable)
