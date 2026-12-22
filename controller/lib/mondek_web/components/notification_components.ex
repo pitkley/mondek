@@ -8,7 +8,8 @@ defmodule MondekWeb.NotificationComponents do
     do:
       Enum.find(
         occurrences,
-        &(&1["status"] not in ["delivered", "superseded", "suppressed", "expired"])
+        &(Mondek.NotificationFilters.outstanding_expiry?(&1) or
+            &1["status"] not in ["delivered", "superseded", "suppressed", "expired"])
       ) ||
         List.first(occurrences)
 

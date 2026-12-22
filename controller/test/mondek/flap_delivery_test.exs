@@ -491,6 +491,25 @@ defmodule Mondek.FlapDeliveryTest do
     assert Repo.get!(ResultStream, stream_id).flapping["active"] == false
   end
 
+  test "an expired healthy flap boundary is history even while its incident stays open" do
+    start = start_flapping()
+    notice = sample("OK", 5)
+    assert notice.kind == "flapping_started"
+    assert Repo.get!(Incident, start.incident_id).status == "open"
+    Monitoring.change(notice, %{status: "expired", transport_expires_at: DateTime.add(at(), 5)})
+    pending = Monitoring.delivery_inspection(%{}, DateTime.add(at(), 6))["occurrences"]
+    refute Enum.any?(pending, &(&1["id"] == notice.id))
+
+    refute Mondek.NotificationFilters.outstanding_expiry?(
+             hd(
+               Monitoring.delivery_inspection(
+                 %{"notification_status" => "expired"},
+                 DateTime.add(at(), 6)
+               )["occurrences"]
+             )
+           )
+  end
+
   test "a healthy start alone cannot authorize recovery of a held failure" do
     start = start_flapping()
     assert %{"kind" => "flapping_started", "health" => "OK"} = deliver(sample("OK", 5))

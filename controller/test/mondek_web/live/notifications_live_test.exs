@@ -72,7 +72,11 @@ defmodule MondekWeb.NotificationsLiveTest do
              Mondek.NotificationWorker.begin_attempt(notice.id, deadline, Repo.one!(Oban.Job))
 
     {:ok, outstanding, _} = live(build_conn(), "/notifications")
-    refute has_element?(outstanding, "#notification-row-#{notice.id}")
+    assert has_element?(outstanding, "#notification-row-#{notice.id}", "Expired")
+    assert Monitoring.delivery_inspection(%{}, deadline)["notification_backlog"]["total"] == 1
+    snapshot = Monitoring.snapshot(deadline)
+    assert snapshot["notification_backlog"]["total"] == 1
+    assert Enum.count(snapshot["occurrences"], &(&1["id"] == notice.id)) == 1
     {:ok, history, _} = live(build_conn(), "/notifications?notification_status=expired")
     assert has_element?(history, "#notification-row-#{notice.id}", "Expired")
 
@@ -87,6 +91,11 @@ defmodule MondekWeb.NotificationsLiveTest do
 
       refute has_element?(view, surface <> " #retry-notification-#{notice.id}")
     end
+
+    ingest(measurement("OK", 2))
+    {:ok, closed, _} = live(build_conn(), "/notifications")
+    refute has_element?(closed, "#notification-row-#{notice.id}")
+    assert Repo.reload!(notice).status == "expired"
   end
 
   test "delivery off keeps history visible and hides retry in both detail routes" do

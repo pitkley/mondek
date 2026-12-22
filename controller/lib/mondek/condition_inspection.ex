@@ -378,8 +378,7 @@ defmodule Mondek.ConditionInspection do
           all
 
         "unresolved" ->
-          from o in all,
-            where: o.status not in ["delivered", "superseded", "suppressed", "expired"]
+          Mondek.NotificationFilters.outstanding(all)
 
         other ->
           from o in all, where: o.status == ^other
