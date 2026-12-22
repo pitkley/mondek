@@ -6,6 +6,12 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Notification scheduling
+
+After 0.0.17, stop old workers before applying `20261215140000_schedule_notification_decisions`. Packaged startup adds an index and scheduling fields to occurrences. Allow time for the migration to read retained attempts and active jobs and update affected occurrences. The earliest recorded native attempt supplies historical eligibility where known. Existing held jobs retain their deadlines unless their gate revision changed, in which case they are due immediately. Check pending deliveries after startup. No jobs, credits or attempts are recreated.
+
+A missing SMTP configuration or a missing or repointed webhook now holds queued delivery and retries the configuration check every 30 seconds without spending delivery credit. Restore the original webhook ID and URL to resume. A fresh monitoring interruption after an exhausted opening can create a separate notification. The exhausted message keeps its original budget.
+
 ## Notification obligations and message versions
 
 Back up PostgreSQL and stop all old controllers and workers before starting one upgraded controller. Allow disk space and startup time for one obligation per retained occurrence, updates to the occurrence table and index creation. The packaged migrator holds the migration lock and installs the schema, backfills up to 500 records per transaction, then validates the one-to-one mapping, destination fingerprints and active reservation budgets before switching indexes. Web and worker processes start only after successful migration.

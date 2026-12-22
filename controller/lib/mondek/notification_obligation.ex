@@ -49,6 +49,20 @@ defmodule Mondek.NotificationObligation do
   # Rebind the existing job in place, including the executing job. A restart
   # or snooze must see the successor without resetting the Oban attempt count.
   def transfer!(previous, successor) do
+    # The successor inherits elapsed eligibility time. Its own admission
+    # records fresh gates, while the superseded version no longer owns a wake.
+    Repo.query!(
+      """
+      WITH prior AS (
+        UPDATE occurrences SET held_job_id = NULL, next_due_at = NULL, hold_reasons = NULL
+        WHERE id = $1 RETURNING first_eligible_at
+      )
+      UPDATE occurrences SET first_eligible_at = prior.first_eligible_at FROM prior
+      WHERE id = $2 AND prior.first_eligible_at IS NOT NULL
+      """,
+      [Ecto.UUID.dump!(previous.id), Ecto.UUID.dump!(successor.id)]
+    )
+
     {moved, _} =
       Repo.update_all(from(c in CorrelationCredit, where: c.occurrence_id == ^previous.id),
         set: [occurrence_id: successor.id]

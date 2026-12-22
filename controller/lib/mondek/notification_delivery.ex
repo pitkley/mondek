@@ -132,6 +132,16 @@ defmodule Mondek.NotificationDelivery do
     {put_in(payload, ["email", "message"], frozen), destination}
   end
 
+  def available?(%{destination: "webhook:" <> _} = occurrence),
+    do: Mondek.WebhookNotification.available?(occurrence)
+
+  def available?(%{destination: "mailto:" <> recipient} = occurrence),
+    do:
+      not is_nil(Application.get_env(:mondek, :smtp)) and valid_mailbox?(recipient) and
+        valid_mailbox?(get_in(occurrence.payload, ["email", "from"]))
+
+  def available?(_), do: true
+
   def deliver(%{destination: "mailto:" <> recipient} = occurrence) do
     options = Application.get_env(:mondek, :smtp)
     metadata = occurrence.payload["email"] || %{}

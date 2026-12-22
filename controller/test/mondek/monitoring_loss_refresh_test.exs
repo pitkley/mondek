@@ -80,6 +80,7 @@ defmodule Mondek.MonitoringLossRefreshTest do
 
     old = Repo.reload!(original)
     queued = Monitoring.change(job(), %{attempt: 3, max_attempts: 7})
+    Mondek.NotificationScheduler.record!(old, queued, time(10), ["maintenance"], time(15), false)
     deadline = time(12)
     credit = Repo.get!(CorrelationCredit, original.id)
     Monitoring.change(credit, %{epoch: 2, limit: 7, handover_until: deadline})
@@ -100,6 +101,11 @@ defmodule Mondek.MonitoringLossRefreshTest do
     assert Repo.reload!(original).payload == original.payload
     assert Repo.reload!(original).status == "superseded"
     refute Repo.get(CorrelationCredit, original.id)
+
+    assert [[nil, nil]] ==
+             Repo.query!("SELECT held_job_id, next_due_at FROM occurrences WHERE id=$1", [
+               Ecto.UUID.dump!(original.id)
+             ]).rows
 
     assert %{epoch: 2, spent: 1, limit: 7, handover_until: ^deadline} =
              Repo.get!(CorrelationCredit, next.id)

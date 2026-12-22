@@ -3,8 +3,7 @@
 defmodule Mondek.Sweeper do
   @moduledoc "Reconstructable freshness ticks and reference-aware history cleanup."
   use GenServer
-  import Ecto.Query
-  alias Mondek.{Repo, Monitoring, MonitoringLoss, Occurrence}
+  alias Mondek.{Repo, Monitoring, MonitoringLoss}
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   def init(_),
@@ -19,7 +18,6 @@ defmodule Mondek.Sweeper do
     Mondek.MaintenanceSchedules.refill_due(at)
     MonitoringLoss.reconcile(at)
     Monitoring.notify()
-    wake_held_notifications(Monitoring.now())
     Mondek.ConsumerState.cleanup()
     Repo.transaction(fn -> Mondek.CorrelationDelivery.repair!() end)
 
@@ -30,38 +28,7 @@ defmodule Mondek.Sweeper do
   end
 
   @doc "Wake durable holds after a gate edit, including edits racing Oban's snooze commit."
-  def wake_held_notifications(at) do
-    result =
-      Repo.transaction(fn ->
-        candidates =
-          Repo.all(
-            from j in Oban.Job,
-              join: o in Occurrence,
-              on: fragment("?->>'occurrence_id'", j.args) == type(o.id, :string),
-              where:
-                j.worker == "Mondek.NotificationWorker" and
-                  j.state in ["scheduled", "retryable"] and
-                  o.status not in ["delivered", "exhausted", "suppressed"] and
-                  fragment("(?->>'mondek_hold_revision') IS NOT NULL", j.args) and
-                  fragment("(?->>'mondek_hold_revision')::bigint", j.args) != o.gate_revision,
-              order_by: j.id,
-              limit: 1000,
-              select: j.id
-          )
-
-        Repo.update_all(
-          from(j in Oban.Job,
-            where: j.id in ^candidates and j.state in ["scheduled", "retryable"]
-          ),
-          set: [scheduled_at: at, state: "available"]
-        )
-      end)
-
-    if match?({:ok, {count, _}} when count > 0, result),
-      do: Oban.Notifier.notify(Oban, :insert, %{"queue" => "notifications"})
-
-    result
-  end
+  defdelegate wake_held_notifications(at), to: Mondek.NotificationScheduler, as: :wake
 
   @doc "Run one pass of independently committed history cleanup steps."
   defdelegate sweep(at, limit \\ 1000), to: Mondek.RetentionSweeper

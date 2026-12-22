@@ -46,6 +46,22 @@ defmodule NotificationUpgrade do
           assert history() == saved
           verify_monitoring_members()
 
+          assert [[held, held]] =
+                   Repo.query!("""
+                   SELECT count(*), count(*) FILTER (WHERE o.held_job_id = j.id
+                     AND o.next_due_at IS NOT NULL AND o.processed_revision = 0)
+                   FROM occurrences o JOIN oban_jobs j ON j.args->>'occurrence_id' = o.id::text
+                   WHERE j.worker = 'Mondek.NotificationWorker' AND j.state = 'scheduled'
+                   """).rows
+
+          assert held > 0
+
+          assert [[0]] ==
+                   Repo.query!("""
+                   SELECT count(*) FROM occurrences o JOIN attempts a ON a.occurrence_id=o.id
+                   WHERE o.first_eligible_at IS NULL OR o.first_eligible_at > a.started_at
+                   """).rows
+
           for {id, identity} <- expected do
             assert [identity] ==
                      Repo.query!(
@@ -101,9 +117,10 @@ defmodule NotificationUpgrade do
   defp history do
     for table <-
           ~w(occurrences attempts correlation_credits correlation_reservations correlation_batches oban_jobs) do
-      Repo.query!(
-        "SELECT to_jsonb(t) - 'obligation_id' - 'message_version' FROM #{table} t ORDER BY 1"
-      ).rows
+      Repo.query!("""
+      SELECT to_jsonb(t) - 'obligation_id' - 'message_version' - 'held_job_id' - 'hold_reasons'
+        - 'processed_revision' - 'next_due_at' - 'first_eligible_at' FROM #{table} t ORDER BY 1
+      """).rows
     end
   end
 
