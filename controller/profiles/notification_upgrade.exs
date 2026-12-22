@@ -119,7 +119,7 @@ defmodule NotificationUpgrade do
           ~w(occurrences attempts correlation_credits correlation_reservations correlation_batches oban_jobs) do
       Repo.query!("""
       SELECT to_jsonb(t) - 'obligation_id' - 'message_version' - 'held_job_id' - 'hold_reasons'
-        - 'processed_revision' - 'next_due_at' - 'first_eligible_at' FROM #{table} t ORDER BY 1
+        - 'processed_revision' - 'next_due_at' - 'first_eligible_at' - 'transport_expires_at' FROM #{table} t ORDER BY 1
       """).rows
     end
   end

@@ -284,7 +284,7 @@ defmodule MondekWeb.API.Contract do
 
       name == "notification_status" ->
         S.enum(
-          ~w(unresolved exhausted pending retrying delivering delivered suppressed superseded all)
+          ~w(unresolved exhausted pending retrying delivering delivered suppressed superseded expired all)
         )
 
       name == "notification_event" ->

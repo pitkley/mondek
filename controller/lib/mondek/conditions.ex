@@ -19,7 +19,7 @@ defmodule Mondek.Conditions do
     OccurrenceEvidence
   }
 
-  @terminal ~w(delivered superseded)
+  @terminal ~w(delivered superseded expired)
 
   @doc "The generation-specific exact identity. A missing environment is an identity, not a wildcard."
   def identity(definition, result_key) do
@@ -554,7 +554,7 @@ defmodule Mondek.Conditions do
       occurrence.status == "delivered" ->
         :delivered
 
-      occurrence.status == "superseded" ->
+      occurrence.status in ["superseded", "expired"] ->
         :superseded
 
       occurrence.kind == "resolved" ->

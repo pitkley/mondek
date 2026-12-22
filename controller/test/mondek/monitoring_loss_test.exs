@@ -415,6 +415,7 @@ defmodule Mondek.MonitoringLossTest do
         kind: "firing",
         attention_revision: original.attention_revision,
         destination: original.destination <> "/other",
+        transport_expires_at: time(20),
         inserted_at: time(6),
         payload: Map.put(original.payload, "occurrence_id", id)
       })
@@ -440,6 +441,9 @@ defmodule Mondek.MonitoringLossTest do
           order_by: o.attention_revision
       )
 
+    assert first.transport_expires_at == time(20)
+    assert second.transport_expires_at == time(20)
+
     assert {:gated, ["acknowledgement"], nil} =
              MonitoringLoss.delivery_eligibility(first, episode(), time(7))
 
@@ -449,6 +453,21 @@ defmodule Mondek.MonitoringLossTest do
              from(m in MonitoringNoticeMember, where: m.occurrence_id == ^original.id),
              :count
            ) == 2
+  end
+
+  test "a fresh loss cannot join an overdue opening before its worker restarts" do
+    connect()
+    readiness = "10000000-0000-4000-8000-000000000002"
+    sample_other(readiness, "readiness", "OK", 1, 1)
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    opening = Monitoring.change(Repo.one!(Occurrence), %{transport_expires_at: time(12)})
+    sample_other(readiness, "readiness", "UNKNOWN", 2, 7)
+    tick(12)
+    fresh = Repo.one!(from o in Occurrence, where: o.id != ^opening.id)
+    assert is_nil(fresh.transport_expires_at)
+    assert {:ok, :expired} = NotificationWorker.begin_attempt(opening.id, time(12))
+    assert {:ok, {_, %Attempt{}}} = NotificationWorker.begin_attempt(fresh.id, time(12))
   end
 
   test "a fresh interruption gets its own notice after the opening exhausted its budget" do

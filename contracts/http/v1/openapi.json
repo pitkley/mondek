@@ -5220,7 +5220,8 @@
               "pending",
               "delivering",
               "exhausted",
-              "accepted"
+              "accepted",
+              "expired"
             ],
             "type": "string"
           }
@@ -5811,7 +5812,8 @@
               "exhausted",
               "delivered",
               "suppressed",
-              "superseded"
+              "superseded",
+              "expired"
             ],
             "type": "string"
           },
@@ -5894,6 +5896,11 @@
               }
             ],
             "nullable": true
+          },
+          "transport_expires_at": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
           },
           "gated_until": {
             "format": "date-time",
@@ -9056,6 +9063,7 @@
                 "delivered",
                 "suppressed",
                 "superseded",
+                "expired",
                 "all"
               ],
               "type": "string"
@@ -24880,6 +24888,7 @@
                 "delivered",
                 "suppressed",
                 "superseded",
+                "expired",
                 "all"
               ],
               "type": "string"

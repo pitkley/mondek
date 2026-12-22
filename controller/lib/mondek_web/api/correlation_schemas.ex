@@ -388,7 +388,8 @@ defmodule MondekWeb.API.CorrelationSchemas do
             deadline: S.time(),
             inserted_at: S.time(),
             terminal_id: S.uuid(),
-            terminal_status: S.enum(~w(none waiting pending delivering exhausted accepted)),
+            terminal_status:
+              S.enum(~w(none waiting pending delivering exhausted accepted expired)),
             terminal_attempts: S.integer(),
             members:
               S.array(

@@ -353,7 +353,7 @@ defmodule Mondek.ConditionInspection do
     counts =
       Map.merge(
         Map.new(
-          ~w(pending retrying delivering exhausted delivered superseded suppressed),
+          ~w(pending retrying delivering exhausted delivered superseded suppressed expired),
           &{&1, 0}
         ),
         counts
@@ -365,7 +365,7 @@ defmodule Mondek.ConditionInspection do
     status =
       case if(focused, do: "all", else: filters["notification_status"]) do
         value
-        when value in ~w(all unresolved pending retrying delivering exhausted delivered superseded suppressed) ->
+        when value in ~w(all unresolved pending retrying delivering exhausted delivered superseded suppressed expired) ->
           value
 
         _ ->
@@ -378,7 +378,8 @@ defmodule Mondek.ConditionInspection do
           all
 
         "unresolved" ->
-          from o in all, where: o.status not in ["delivered", "superseded", "suppressed"]
+          from o in all,
+            where: o.status not in ["delivered", "superseded", "suppressed", "expired"]
 
         other ->
           from o in all, where: o.status == ^other
@@ -406,7 +407,7 @@ defmodule Mondek.ConditionInspection do
     {page, meta} = page(selected, requested_page)
 
     ordered =
-      if status in ~w(all delivered superseded suppressed),
+      if status in ~w(all delivered superseded suppressed expired),
         do: from(o in selected, order_by: [desc: o.inserted_at, desc: o.id]),
         else: from(o in selected, order_by: [asc: o.inserted_at, asc: o.id])
 

@@ -124,7 +124,7 @@ defmodule Mondek.MonitoringMembership do
     )
   end
 
-  def coalesce(incident, target) do
+  def coalesce(incident, target, at) do
     key = NotificationOwnership.key(target)
 
     Repo.one(
@@ -134,7 +134,8 @@ defmodule Mondek.MonitoringMembership do
         where:
           opening.incident_id == type(^incident.id, Ecto.UUID) and
             opening.destination_identity == ^key,
-        where: o.status not in ["superseded", "exhausted"],
+        where: o.status not in ["superseded", "exhausted", "expired"],
+        where: is_nil(o.transport_expires_at) or o.transport_expires_at > ^at,
         where:
           fragment(
             "EXISTS (SELECT FROM monitoring_notice_members m WHERE m.occurrence_id=?)",
@@ -158,7 +159,7 @@ defmodule Mondek.MonitoringMembership do
             NOT EXISTS (
               SELECT FROM monitoring_notice_members m JOIN occurrences o ON o.id=m.occurrence_id
               WHERE m.gap_id=? AND m.position IS NOT NULL AND
-                (o.status <> 'superseded' OR EXISTS (SELECT FROM attempts WHERE occurrence_id=o.id))
+                (o.status NOT IN ('superseded','expired') OR EXISTS (SELECT FROM attempts WHERE occurrence_id=o.id))
             )
             """,
             i.gap_id

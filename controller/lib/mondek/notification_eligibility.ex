@@ -9,7 +9,9 @@ defmodule Mondek.NotificationEligibility do
 
   def individual(%{status: "delivered"}, _, _, _, _), do: :delivered
   def individual(%{status: "suppressed"}, _, _, _, _), do: :suppressed
-  def individual(%{status: "superseded"}, _, _, _, _), do: :superseded
+
+  def individual(%{status: status}, _, _, _, _) when status in ["superseded", "expired"],
+    do: :superseded
 
   def individual(occurrence, incident, assignment, at, windows) do
     cond do

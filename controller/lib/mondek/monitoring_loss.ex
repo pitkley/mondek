@@ -522,7 +522,7 @@ defmodule Mondek.MonitoringLoss do
 
       opening =
         if incident.acknowledgement_scope == "episode",
-          do: MonitoringMembership.coalesce(incident, target)
+          do: MonitoringMembership.coalesce(incident, target, at)
 
       if opening do
         MonitoringMembership.link!(opening, ids, :coalesced)
@@ -548,6 +548,7 @@ defmodule Mondek.MonitoringLoss do
             where:
               o.monitoring_incident_id == ^incident.id and o.kind == "firing" and
                 o.status == "pending",
+            where: is_nil(o.transport_expires_at) or o.transport_expires_at > ^at,
             where: fragment("NOT EXISTS (SELECT 1 FROM attempts WHERE occurrence_id=?)", o.id),
             order_by: o.attention_revision
         )
@@ -637,7 +638,7 @@ defmodule Mondek.MonitoringLoss do
       from(o in Occurrence,
         where:
           o.monitoring_incident_id == ^incident.id and o.kind == "firing" and
-            o.status != "delivered"
+            o.status not in ["delivered", "expired"]
       ),
       set: [status: "superseded"]
     )
@@ -792,6 +793,10 @@ defmodule Mondek.MonitoringLoss do
         message_version: if(previous, do: previous.message_version + 1, else: 1),
         gate_revision: if(previous, do: previous.gate_revision, else: 0),
         monitoring_incident_id: incident.id,
+        transport_expires_at:
+          if(kind == "firing" and is_struct(original, Occurrence),
+            do: original.transport_expires_at
+          ),
         kind: kind,
         attention_revision: incident.attention_revision,
         payload: payload,
@@ -867,7 +872,8 @@ defmodule Mondek.MonitoringLoss do
       o.status == "delivered" ->
         :delivered
 
-      o.status == "superseded" or (o.kind != "resolved" and incident.status != "open") ->
+      o.status in ["superseded", "expired"] or
+          (o.kind != "resolved" and incident.status != "open") ->
         :superseded
 
       o.kind == "resolved" ->
@@ -1275,7 +1281,7 @@ defmodule Mondek.MonitoringLoss do
   def prune!(cutoff, limit) do
     terminal = """
     SELECT i.id FROM monitoring_incidents i WHERE i.status='closed' AND i.closed_at < $1
-    AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.monitoring_incident_id=i.id AND o.status NOT IN ('delivered','superseded','suppressed'))
+    AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.monitoring_incident_id=i.id AND o.status NOT IN ('delivered','superseded','suppressed', 'expired'))
     AND NOT EXISTS (SELECT 1 FROM oban_jobs j JOIN occurrences o ON j.args->>'occurrence_id'=o.id::text WHERE o.monitoring_incident_id=i.id AND j.state NOT IN ('completed','cancelled','discarded'))
     ORDER BY i.closed_at,i.id LIMIT $2
     """

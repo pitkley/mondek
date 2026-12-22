@@ -323,6 +323,19 @@ defmodule Mondek.ConditionInspectionTest do
     assert length(window["selections"]) == 512
   end
 
+  test "expired shared notices remain in history outside outstanding work" do
+    [one] = inventory(1)
+    sample(one, "CRIT", 1)
+    group = Repo.one!(ConditionIncident)
+    o = Monitoring.change(Repo.one!(Occurrence), %{status: "expired", transport_expires_at: at()})
+    assert ConditionInspection.detail(group.id, %{}, at())["occurrences"] == []
+    history = ConditionInspection.detail(group.id, %{"notification_status" => "expired"}, at())
+    assert history["notification_counts"]["expired"] == 1
+    assert [notice] = history["occurrences"]
+    assert notice["id"] == o.id
+    refute notice["can_retry"]
+  end
+
   test "notification references contain only supporting maintenance and direct links find older facts" do
     [one, two] = inventory(2)
     sample(one, "CRIT", 1, [%{"key" => "local-impact", "label" => "Local consequence"}])

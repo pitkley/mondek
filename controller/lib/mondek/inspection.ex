@@ -1958,12 +1958,14 @@ defmodule Mondek.Inspection do
           {status, from(o in Occurrence)}
 
         value
-        when value in ~w(pending retrying delivering exhausted delivered superseded suppressed) ->
+        when value in ~w(pending retrying delivering exhausted delivered superseded suppressed expired) ->
           {value, from(o in Occurrence, where: o.status == ^value)}
 
         _ ->
           {"unresolved",
-           from(o in Occurrence, where: o.status not in ["delivered", "superseded", "suppressed"])}
+           from(o in Occurrence,
+             where: o.status not in ["delivered", "superseded", "suppressed", "expired"]
+           )}
       end
 
     query = notification_filters(query, filters)
@@ -1974,7 +1976,7 @@ defmodule Mondek.Inspection do
       page(query, %{"page" => filters["notification_page"], "page_size" => 25})
 
     ordered =
-      if status in ~w(all delivered superseded suppressed),
+      if status in ~w(all delivered superseded suppressed expired),
         do: from(o in query, order_by: [desc: o.inserted_at, desc: o.id]),
         else:
           from(o in query,
@@ -2181,7 +2183,7 @@ defmodule Mondek.Inspection do
     counts =
       Repo.all(
         from o in Occurrence,
-          where: o.status not in ["delivered", "superseded", "suppressed"],
+          where: o.status not in ["delivered", "superseded", "suppressed", "expired"],
           group_by: o.status,
           select: {o.status, count()}
       )

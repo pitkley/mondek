@@ -4,7 +4,7 @@ defmodule Mondek.NotificationWorker do
   @moduledoc "Durable at-least-once notification delivery; an attempt starts before external I/O."
   use Oban.Worker, queue: :notifications, max_attempts: 100
   import Ecto.Query
-  alias Mondek.NotificationScheduler
+  alias Mondek.{NotificationDelivery, NotificationScheduler}
   alias Mondek.{Repo, Monitoring, MonitoringLoss, Conditions, Occurrence, Attempt}
 
   @impl Oban.Worker
@@ -27,7 +27,7 @@ defmodule Mondek.NotificationWorker do
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"occurrence_id" => id}} = job) do
     case begin_attempt(id, nil, job) do
-      {:ok, status} when status in [:suppressed, :superseded, :exhausted, :delivered] ->
+      {:ok, status} when status in [:suppressed, :superseded, :exhausted, :delivered, :expired] ->
         :ok
 
       {:ok, :delivery_disabled} ->
@@ -66,7 +66,8 @@ defmodule Mondek.NotificationWorker do
       occurrence = Repo.one!(from o in Occurrence, where: o.id == ^id, lock: "FOR UPDATE")
       # A discarded job from before a manual retry must never use the new
       # epoch. A replaced message still returns its own terminal outcome.
-      if job && job.id && occurrence.status not in ["superseded", "delivered", "suppressed"] do
+      if job && job.id &&
+           occurrence.status not in ["superseded", "delivered", "suppressed", "expired"] do
         current =
           Repo.one(
             from j in Oban.Job,
@@ -85,18 +86,33 @@ defmodule Mondek.NotificationWorker do
       # a controlled instant to exercise exact boundaries.
       at = at || NotificationScheduler.now()
 
+      occurrence =
+        if occurrence.transport_expires_at && not NotificationDelivery.expired?(occurrence, at) &&
+             NotificationDelivery.available?(occurrence),
+           do: Monitoring.change(occurrence, %{transport_expires_at: nil}),
+           else: occurrence
+
       eligibility = Monitoring.delivery_context_eligibility(occurrence, context, at)
 
       {occurrence, eligibility} =
         cond do
+          occurrence.status == "expired" ->
+            {occurrence, :expired}
+
           eligibility in [:delivered, :superseded, :suppressed] ->
             {occurrence, eligibility}
 
           occurrence.status == "exhausted" ->
             {occurrence, :exhausted}
 
+          NotificationDelivery.expired?(occurrence, at) ->
+            {occurrence, :expired}
+
           not Mondek.NotificationDelivery.enabled?() ->
             {occurrence, :delivery_disabled}
+
+          not is_nil(occurrence.transport_expires_at) ->
+            {occurrence, transport_hold(occurrence, at)}
 
           match?({:replace, _}, eligibility) ->
             {:replace, evidence} = eligibility
@@ -129,10 +145,17 @@ defmodule Mondek.NotificationWorker do
       id = occurrence.id
       job = if job, do: %{job | args: Map.put(job.args, "occurrence_id", id)}
 
-      eligibility =
-        if eligibility == :eligible and not Mondek.NotificationDelivery.available?(occurrence),
-          do: {:gated, ["transport_unavailable"], DateTime.add(at, 30)},
-          else: eligibility
+      {occurrence, eligibility} =
+        if eligibility == :eligible and not NotificationDelivery.available?(occurrence) do
+          blocked =
+            Monitoring.change(occurrence, %{
+              transport_expires_at: NotificationDelivery.transport_deadline(at)
+            })
+
+          {blocked, transport_hold(blocked, at)}
+        else
+          {occurrence, eligibility}
+        end
 
       {reasons, due} =
         case eligibility do
@@ -160,6 +183,10 @@ defmodule Mondek.NotificationWorker do
       NotificationScheduler.record!(occurrence, job, at, reasons, due, eligibility == :eligible)
 
       case eligibility do
+        :expired ->
+          Monitoring.change(occurrence, %{status: "expired"})
+          :expired
+
         :exhausted ->
           :exhausted
 
@@ -201,6 +228,11 @@ defmodule Mondek.NotificationWorker do
     end)
   end
 
+  defp transport_hold(notice, at) do
+    due = Enum.min([notice.transport_expires_at, DateTime.add(at, 30)], DateTime)
+    {:gated, ["transport_unavailable"], due}
+  end
+
   defp finish_attempt(occurrence, attempt, result, at, exhausted?) do
     {success?, status, error} =
       case result do
@@ -236,7 +268,7 @@ defmodule Mondek.NotificationWorker do
 
       # A rescued execution may finish after a newer attempt was accepted.
       # Retain each attempt's result without erasing known delivery or its time.
-      unless current.status in ["superseded", "delivered", "suppressed"],
+      unless current.status in ["superseded", "delivered", "suppressed", "expired"],
         do:
           Monitoring.change(current, %{
             status:

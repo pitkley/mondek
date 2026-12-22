@@ -469,7 +469,7 @@ defmodule MondekWeb.NotificationsLive do
   end
 
   defp ordering(%{"notification_status" => status})
-       when status in ~w(all delivered suppressed superseded),
+       when status in ~w(all delivered suppressed superseded expired),
        do: "Newest first."
 
   defp ordering(_), do: "Exhausted retries first, then retrying and queued work. Oldest first."

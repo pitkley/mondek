@@ -173,6 +173,90 @@ defmodule Mondek.WebhookNotificationTest do
     assert_receive {:received, _, _, false}
   end
 
+  test "transport restoration before the persisted deadline admits the original message", %{
+    directory: directory
+  } do
+    url = receiver()
+    original = configure(directory, url)
+    notice = fire()
+    job = Repo.one!(Oban.Job)
+    configure(directory, url <> "changed")
+    assert {:ok, {:gated, 30}} = NotificationWorker.begin_attempt(notice.id, at(), job)
+    deadline = Repo.reload!(notice).transport_expires_at
+    assert deadline == DateTime.add(at(), 604_800)
+    Application.put_env(:mondek, :webhook, original)
+
+    assert {:ok, {sent, %Attempt{}}} =
+             NotificationWorker.begin_attempt(
+               notice.id,
+               DateTime.add(deadline, -1, :microsecond),
+               Repo.reload!(job)
+             )
+
+    assert sent.payload == notice.payload
+    assert is_nil(Repo.reload!(notice).transport_expires_at)
+  end
+
+  test "a removed destination expires a closure across scheduler restart without spending credit",
+       %{directory: directory} do
+    old = Application.fetch_env!(:mondek, :transport_hold_seconds)
+    on_exit(fn -> Application.put_env(:mondek, :transport_hold_seconds, old) end)
+    Application.put_env(:mondek, :transport_hold_seconds, 45)
+    url = receiver()
+    original = configure(directory, url)
+    opening = fire()
+    assert {:ok, {_, %Attempt{}}} = NotificationWorker.begin_attempt(opening.id, at())
+    Monitoring.change(opening, %{status: "delivered", delivered_at: at()})
+    ingest(measurement("OK", 2))
+    closure = Repo.get_by!(Occurrence, kind: "resolved")
+
+    job =
+      Repo.one!(
+        from j in Oban.Job, where: fragment("?->>'occurrence_id' = ?", j.args, ^closure.id)
+      )
+
+    Application.delete_env(:mondek, :webhook)
+    assert {:ok, {:gated, 30}} = NotificationWorker.begin_attempt(closure.id, at(), job)
+    assert Repo.reload!(closure).transport_expires_at == DateTime.add(at(), 45)
+    Application.put_env(:mondek, :transport_hold_seconds, old)
+
+    Monitoring.change(Repo.reload!(job), %{
+      state: "scheduled",
+      scheduled_at: DateTime.add(at(), 30)
+    })
+
+    pid = start_supervised!(Mondek.NotificationScheduler)
+    :sys.get_state(pid)
+    assert Repo.reload!(job).state == "available"
+
+    assert {:ok, {:gated, 15}} =
+             NotificationWorker.begin_attempt(
+               closure.id,
+               DateTime.add(at(), 30),
+               Repo.reload!(job)
+             )
+
+    assert {:ok, :expired} =
+             NotificationWorker.begin_attempt(
+               closure.id,
+               DateTime.add(at(), 45),
+               Repo.reload!(job)
+             )
+
+    assert Repo.reload!(closure).status == "expired"
+    Application.put_env(:mondek, :webhook, original)
+    assert :ok = NotificationWorker.perform(Repo.reload!(job))
+    assert Repo.get!(Mondek.CorrelationCredit, closure.id).spent == 0
+    assert Repo.aggregate(Attempt, :count) == 1
+
+    assert [[nil]] ==
+             Repo.query!("SELECT next_due_at FROM occurrences WHERE kind='resolved'").rows
+
+    Repo.update_all(Oban.Job, set: [state: "completed", completed_at: at()])
+    assert {:ok, _} = Mondek.Sweeper.sweep(DateTime.add(at(), 90, :day))
+    refute Repo.get(Occurrence, closure.id)
+  end
+
   test "rate limits retain failed attempts and use bounded recorded retries", %{
     directory: directory
   } do

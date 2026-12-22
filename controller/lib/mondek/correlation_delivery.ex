@@ -50,6 +50,7 @@ defmodule Mondek.CorrelationBatch do
     field :terminal_id, Ecto.UUID
     field :terminal_payload, :map
     field :terminal_attempts, :integer, default: 0
+    field :transport_expires_at, :utc_datetime_usec
     field :terminal_status, :string, default: "none"
   end
 end
@@ -271,7 +272,7 @@ defmodule Mondek.CorrelationDelivery do
           credit = Repo.get(CorrelationCredit, x.id)
 
           is_nil(x.payload["flapping"]) and x.kind not in ["resolved", "flapping_recovery"] and
-            x.status == "pending" and
+            x.status == "pending" and is_nil(x.transport_expires_at) and
             not is_nil(credit) and
             credit.limit - credit.spent >= 2 and
             is_nil(credit.handover_until) and transport_key(x) == transport_key(o) and
@@ -492,8 +493,13 @@ defmodule Mondek.CorrelationDelivery do
         b.terminal_status == "delivering" ->
           recover_attempt!(b, at)
 
+        b.terminal_status in ["waiting", "pending"] and
+            Mondek.NotificationDelivery.expired?(b, at) ->
+          CaseControls.change_row(b, %{terminal_status: "expired"})
+          :done
+
         b.terminal_status in ["waiting", "pending"] ->
-          if Mondek.NotificationDelivery.enabled?() and Mondek.NotificationDelivery.available?(b),
+          if Mondek.NotificationDelivery.enabled?(),
             do: terminal!(b, refs, at),
             else: :delivery_disabled
 
@@ -538,51 +544,62 @@ defmodule Mondek.CorrelationDelivery do
     episodes = Enum.map(refs, &CaseControls.episode/1)
 
     if Enum.all?(episodes, &(&1.status == "closed")) do
-      if b.terminal_attempts >= 3 do
-        CaseControls.change_row(b, %{terminal_status: "exhausted"})
-        :done
-      else
-        payload =
-          b.terminal_payload ||
-            %{
-              "occurrence_id" => b.terminal_id,
-              "incident_type" => "correlation",
-              "correlation_case_id" => b.case_id,
-              "kind" => "resolved",
-              "created_at" => Monitoring.iso(at),
-              "scope" => "All episodes in this notification batch ended",
-              "failure_batch_id" => b.id,
-              "closure_reason" => "batch_episodes_ended",
-              "members" =>
-                Enum.zip(refs, episodes)
-                |> Enum.map(fn {r, x} ->
-                  Map.merge(r, %{
-                    "closed_at" => Monitoring.iso(x.closed_at),
-                    "closure_reason" => x.closure_reason
-                  })
-                end)
-            }
+      cond do
+        not Mondek.NotificationDelivery.available?(b) ->
+          deadline = b.transport_expires_at || Mondek.NotificationDelivery.transport_deadline(at)
 
-        {payload, _} =
-          if b.terminal_payload,
-            do: {payload, nil},
-            else: Mondek.CorrelationTransport.terminal!(payload, b.transport)
+          unless b.transport_expires_at,
+            do: CaseControls.change_row(b, %{transport_expires_at: deadline})
 
-        attempt =
-          Repo.insert!(%CorrelationAttempt{
-            batch_id: b.id,
-            kind: "terminal",
-            status: "started",
-            started_at: at
+          {:blocked, min(30, max(1, DateTime.diff(deadline, at, :second)))}
+
+        b.terminal_attempts >= 3 ->
+          CaseControls.change_row(b, %{terminal_status: "exhausted"})
+          :done
+
+        true ->
+          payload =
+            b.terminal_payload ||
+              %{
+                "occurrence_id" => b.terminal_id,
+                "incident_type" => "correlation",
+                "correlation_case_id" => b.case_id,
+                "kind" => "resolved",
+                "created_at" => Monitoring.iso(at),
+                "scope" => "All episodes in this notification batch ended",
+                "failure_batch_id" => b.id,
+                "closure_reason" => "batch_episodes_ended",
+                "members" =>
+                  Enum.zip(refs, episodes)
+                  |> Enum.map(fn {r, x} ->
+                    Map.merge(r, %{
+                      "closed_at" => Monitoring.iso(x.closed_at),
+                      "closure_reason" => x.closure_reason
+                    })
+                  end)
+              }
+
+          {payload, _} =
+            if b.terminal_payload,
+              do: {payload, nil},
+              else: Mondek.CorrelationTransport.terminal!(payload, b.transport)
+
+          attempt =
+            Repo.insert!(%CorrelationAttempt{
+              batch_id: b.id,
+              kind: "terminal",
+              status: "started",
+              started_at: at
+            })
+
+          CaseControls.change_row(b, %{
+            transport_expires_at: nil,
+            terminal_payload: payload,
+            terminal_status: "delivering",
+            terminal_attempts: b.terminal_attempts + 1
           })
 
-        CaseControls.change_row(b, %{
-          terminal_payload: payload,
-          terminal_status: "delivering",
-          terminal_attempts: b.terminal_attempts + 1
-        })
-
-        {:send, b, attempt, payload}
+          {:send, b, attempt, payload}
       end
     else
       :wait
@@ -623,14 +640,14 @@ defmodule Mondek.CorrelationDelivery do
               o = Repo.get!(Occurrence, r.occurrence_id)
               if o.condition_incident_id, do: Conditions.delivery_accepted!(o, at)
 
-              if o.status not in ["delivered", "superseded", "suppressed"],
+              if o.status not in ["delivered", "superseded", "suppressed", "expired"],
                 do: CaseControls.change_row(o, %{status: "superseded"})
             end
           else
             if b.status != "accepted", do: release!(b)
           end
         else
-          if b.terminal_status != "accepted",
+          if b.terminal_status not in ["accepted", "expired"],
             do:
               CaseControls.change_row(b, %{
                 terminal_status:
@@ -794,6 +811,9 @@ defmodule Mondek.CorrelationDeliveryWorker do
 
       {:ok, :delivery_disabled} ->
         {:snooze, 30}
+
+      {:ok, {:blocked, seconds}} ->
+        {:snooze, seconds}
 
       {:ok, :wait} ->
         {:snooze, 2}

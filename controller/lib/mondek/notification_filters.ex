@@ -12,6 +12,7 @@ defmodule Mondek.NotificationFilters do
       {"delivered", "Receiver accepted"},
       {"suppressed", "Suppressed"},
       {"superseded", "Superseded"},
+      {"expired", "Expired"},
       {"all", "Any status"}
     ],
     "notification_event" => [

@@ -6,7 +6,10 @@ defmodule MondekWeb.NotificationComponents do
 
   def notification_focus(occurrences),
     do:
-      Enum.find(occurrences, &(&1["status"] not in ["delivered", "superseded", "suppressed"])) ||
+      Enum.find(
+        occurrences,
+        &(&1["status"] not in ["delivered", "superseded", "suppressed", "expired"])
+      ) ||
         List.first(occurrences)
 
   def notification_explanation(%{
@@ -26,6 +29,10 @@ defmodule MondekWeb.NotificationComponents do
   def notification_explanation(%{"status" => "superseded"}),
     do:
       "This notification is no longer needed because the incident or its severity changed. It will not be retried."
+
+  def notification_explanation(%{"status" => "expired"}),
+    do:
+      "The original destination was unavailable past the delivery deadline. Delivery ended without redirecting the notification."
 
   def notification_explanation(%{"status" => "exhausted"}),
     do:
@@ -88,6 +95,14 @@ defmodule MondekWeb.NotificationComponents do
       _ -> "Incident ended · " <> humanize(get_in(occurrence, ["payload", "closure_reason"]))
     end
   end
+
+  def notification_gate_summary(%{
+        "gates" => ["transport_unavailable"],
+        "transport_expires_at" => deadline
+      })
+      when is_binary(deadline),
+      do:
+        "The original notification destination is unavailable. Restore its configuration to resume delivery before #{acknowledgement_time(deadline)}."
 
   def notification_gate_summary(%{"gates" => ["transport_unavailable"]}),
     do:
