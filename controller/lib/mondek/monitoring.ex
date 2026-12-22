@@ -1035,20 +1035,73 @@ defmodule Mondek.Monitoring do
 
       originals = Enum.uniq_by(originals ++ legacy, &Mondek.NotificationOwnership.key/1)
 
-      for {owner, notice, flap, target} <-
-            Mondek.FlapDelivery.plan(
-              stream,
-              incident,
-              kind,
-              event,
-              originals,
-              deferred,
-              legacy != []
-            ) do
-        occurrence(owner, notice, o, at, flap, target)
-      end
+      plans =
+        Mondek.FlapDelivery.plan(
+          stream,
+          incident,
+          kind,
+          event,
+          originals,
+          deferred,
+          legacy != []
+        )
+
+      work =
+        for {owner, notice, flap, target} <- plans do
+          message = occurrence(owner, notice, o, at, flap, target)
+
+          if (is_map(deferred) and deferred.event_id) && flap &&
+               flap["event"] in ["started", "ended"] do
+            Mondek.NotificationEvent.link!(deferred.event_id, message)
+          end
+
+          {target, message}
+        end
+
+      # A retired destination can own the old boundary without being
+      # selected for today's failure. Only overlapping messages link both.
+      current =
+        if is_map(deferred) do
+          if is_nil(kind),
+            do: [],
+            else: Enum.reject(work, fn {target, _} -> target[:notice_kind] == :boundary_only end)
+        else
+          work
+        end
+
+      record_delivery_event(stream.id, o.id, at, current, originals)
     end
   end
+
+  defp record_delivery_event(_, _, _, [], _), do: :ok
+
+  defp record_delivery_event(stream, observation, at, work, originals) do
+    source = "observation:" <> observation
+
+    outcomes =
+      for {target, message} <- work,
+          native <- [source | episode_ids(message)] do
+        if message.suppression do
+          {target, :suppressed, message.suppression["reason"], native, message}
+        else
+          {target, :created, message.kind, native, message}
+        end
+      end
+
+    recorded = MapSet.new(work, fn {target, _} -> Mondek.NotificationOwnership.key(target) end)
+
+    skipped =
+      for target <- originals,
+          not MapSet.member?(recorded, Mondek.NotificationOwnership.key(target)),
+          do: {target, :skipped, "unattempted", source, nil}
+
+    Mondek.NotificationEvent.record!("individual", stream, observation, at, outcomes ++ skipped)
+  end
+
+  defp episode_ids(%{payload: %{"flapping" => %{"episode_id" => episode}}}),
+    do: ["episode:" <> episode]
+
+  defp episode_ids(_), do: []
 
   defp reduce_incident(a, health, o, at, stream, definition) do
     result = Enum.find(o.payload["results"], &(&1["key"] == stream.result_key))
@@ -1187,16 +1240,32 @@ defmodule Mondek.Monitoring do
   end
 
   defp recovery_targets(incident, :temporary_recovery) do
-    targets = Mondek.NotificationOwnership.recoveries(incident.id, :current_cycle)
-    {if(targets == [], do: :unattempted, else: "flapping_recovery"), targets}
+    attempted = Mondek.NotificationOwnership.recoveries(incident.id, :current_cycle)
+    owed = Enum.map(attempted, &Map.put(&1, :notice_kind, "flapping_recovery"))
+
+    # An unattempted sibling can still need a suppression record or carry
+    # a pending flap boundary. It cannot inherit another receiver's debt.
+    previous =
+      Repo.all(
+        from n in Occurrence,
+          where:
+            n.incident_id == ^incident.id and
+              n.attention_revision == ^(incident.attention_revision - 1),
+          select: map(n, [:destination, :payload])
+      )
+
+    {:unattempted, owed ++ previous}
   end
 
   defp recovery_targets(incident, {:closure, recovering?}) do
     stability? = recovering? and Mondek.FlappingPolicy.mode() != "observe"
     scope = if stability?, do: :stability, else: :unresolved
     targets = Mondek.NotificationOwnership.recoveries(incident.id, scope)
-    resolved = targets != [] and not stability?
-    {if(resolved, do: "resolved", else: :unattempted), targets}
+
+    targets =
+      if stability?, do: targets, else: Enum.map(targets, &Map.put(&1, :notice_kind, "resolved"))
+
+    {:unattempted, targets}
   end
 
   defp recovery_targets(_, kind), do: {kind, []}

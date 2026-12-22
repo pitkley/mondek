@@ -34,9 +34,59 @@ defmodule Mondek.NotificationBehavior do
         get_in(List.first(inspection["incidents"]) || %{}, ["condition_incident_id"])
 
     shared = not is_nil(group || stream.condition)
-    # Resolve once so the latest message and accepted receipt
-    # describe the same frozen destination across configuration changes.
-    destination = Mondek.NotificationOwnership.current()
+    windows = Maintenance.active_for_rows([Map.put(result, "key", stream.id)], at)[stream.id]
+    controls = NotificationEligibility.controls(open, windows, at) ++ case_controls(open, at)
+    enabled = NotificationDelivery.enabled?()
+
+    named =
+      match?(%{active_ids: [_, _ | _]}, Application.get_env(:mondek, :notification_destinations))
+
+    targets = if enabled or named, do: NotificationDelivery.active_targets(), else: [nil]
+    base = if shared, do: "Shared condition", else: "Individual result"
+
+    scope = %{
+      stream: stream,
+      open: open,
+      group: group,
+      shared: shared,
+      controls: controls,
+      enabled: enabled
+    }
+
+    recipients =
+      for target <- targets do
+        key = target && Mondek.NotificationOwnership.key(target)
+        label = if length(targets) > 1, do: base <> " · " <> target_label(target), else: base
+        recipient(inspection, at, scope, key, label)
+      end
+
+    %{recipients: recipients}
+  end
+
+  defp target_label(target) do
+    id =
+      get_in(target.payload, ["email", "destination_id"]) ||
+        get_in(target.payload, ["webhook_delivery", "destination_id"])
+
+    config = Application.fetch_env!(:mondek, :notification_destinations)
+    label = config.destinations[id].label
+
+    if Enum.any?(config.active_ids, &(&1 != id and config.destinations[&1].label == label)),
+      do: "#{label} (#{id})",
+      else: label
+  end
+
+  defp recipient(inspection, at, scope, destination, label) do
+    %{
+      stream: stream,
+      open: open,
+      group: group,
+      shared: shared,
+      controls: controls,
+      enabled: enabled
+    } = scope
+
+    result = inspection["stream"]
 
     query =
       case destination do
@@ -50,10 +100,6 @@ defmodule Mondek.NotificationBehavior do
     # incident that never created delivery work (e.g. delivery was off).
     current =
       if open && !group, do: Enum.find(notices, &(&1["incident_id"] == open.id)), else: latest
-
-    windows = Maintenance.active_for_rows([Map.put(result, "key", stream.id)], at)[stream.id]
-    controls = NotificationEligibility.controls(open, windows, at) ++ case_controls(open, at)
-    enabled = NotificationDelivery.enabled?()
 
     flap =
       if !shared && stream.flapping["active"] && !result["retired"],
@@ -76,8 +122,8 @@ defmodule Mondek.NotificationBehavior do
 
     {headline, next} = summary(context)
 
-    recipient = %{
-      label: if(shared, do: "Shared condition", else: "Individual result"),
+    %{
+      label: label,
       headline: headline,
       next: next,
       reasons:
@@ -91,14 +137,20 @@ defmodule Mondek.NotificationBehavior do
       accepted: accepted_failure(stream.id, group, query),
       flap: flap
     }
-
-    %{recipients: [recipient]}
   end
 
   defp omitted_history(stream_id) do
     case Mondek.FlapHistory.omitted(stream_id) do
-      0 -> []
-      count -> [Mondek.FlapHistory.caption(count)]
+      0 ->
+        []
+
+      count ->
+        caption = Mondek.FlapHistory.caption(count)
+
+        case Application.get_env(:mondek, :notification_destinations) do
+          %{active_ids: [_, _ | _]} -> ["Across destinations: " <> caption]
+          _ -> [caption]
+        end
     end
   end
 

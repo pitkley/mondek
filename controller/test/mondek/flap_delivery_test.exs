@@ -65,6 +65,97 @@ defmodule Mondek.FlapDeliveryTest do
     sample("WARN", 4)
   end
 
+  defp receivers(dir) do
+    pid =
+      start_supervised!(
+        {Bandit, plug: {Mondek.NotificationFanout, self()}, port: 0, ip: {127, 0, 0, 1}},
+        id: :fanout
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(pid)
+    Mondek.NotificationFanout.configure(dir, "http://127.0.0.1:#{port}")
+  end
+
+  defp notices(health, second) do
+    now = upload(health, second, [])
+
+    Repo.all(
+      from o in Occurrence,
+        where: o.inserted_at == ^now and not is_nil(o.incident_id),
+        order_by: o.destination
+    )
+  end
+
+  defp send_to(o) do
+    job = Repo.one!(from j in Oban.Job, where: fragment("?->>'occurrence_id'", j.args) == ^o.id)
+    result = NotificationWorker.perform(job)
+    id = o.id
+    path = "/" <> String.replace_prefix(o.destination, "webhook:", "")
+    assert_receive {:received, ^path, ^id}
+    result
+  end
+
+  @tag :tmp_dir
+  test "acceptance, eligibility preview, retries and final stability belong to each receiver", %{
+    tmp_dir: dir
+  } do
+    receivers(dir)
+    for {h, t} <- Enum.with_index(~w(WARN OK WARN OK)), do: notices(h, t)
+    [a, b] = notices("WARN", 4)
+    assert :ok = send_to(a)
+    assert {:error, _} = send_to(b)
+    assert Repo.reload!(b).status == "retrying"
+    assert Repo.reload!(a).status == "delivered"
+    [recovered_a, recovered_b] = notices("OK", 5)
+    suppressed(recovered_a)
+    assert recovered_b.payload["flapping"]["event"] == "started"
+
+    [repeat_a, repeat_b] = notices("WARN", 6)
+    suppressed(repeat_a)
+    assert repeat_b.status == "pending"
+    stream_id = a.payload["stream_id"]
+    inspection = Monitoring.stream_inspection(stream_id, at())
+    [first, second] = Mondek.NotificationBehavior.for_result(inspection, at()).recipients
+    assert first.label =~ "Receiver a"
+    assert first.accepted.id == a.id
+    assert first.latest.id == repeat_a.id
+    assert second.label =~ "Receiver b"
+    refute second.accepted
+    assert second.latest.id == repeat_b.id
+
+    [crit_a, crit_b] = notices("CRIT", 7)
+    assert :ok = send_to(crit_a)
+    assert {:error, _} = send_to(crit_b)
+    Mondek.NotificationFanout.select(["c"])
+    notices("OK", 8)
+    assert [] == notices("OK", 3700)
+
+    assert [
+             %{destination: "webhook:a", kind: "flapping_ended"},
+             %{destination: "webhook:b", kind: "flapping_ended"}
+           ] = notices("OK", 3701)
+  end
+
+  @tag :tmp_dir
+  test "a sibling without a failure attempt records suppression but earns no recovery", %{
+    tmp_dir: dir
+  } do
+    receivers(dir)
+    for {h, t} <- Enum.with_index(~w(WARN OK WARN OK)), do: notices(h, t)
+    Mondek.NotificationFanout.select(["a"])
+    [a] = notices("WARN", 4)
+    assert :ok = send_to(a)
+    [_] = notices("OK", 5)
+    Mondek.NotificationFanout.select(~w(a b))
+    [critical_a, _] = notices("CRIT", 6)
+    assert :ok = send_to(critical_a)
+    [temporary, unattempted] = notices("OK", 7)
+    assert temporary.kind == "flapping_recovery"
+    suppressed(unattempted)
+    assert [] == notices("OK", 3700)
+    assert [%{destination: "webhook:a", kind: "flapping_ended"}] = notices("OK", 3701)
+  end
+
   test "a suppressed recovery ends the original recipient's cycle after a destination change" do
     first = start_flapping()
     deliver(first)

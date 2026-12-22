@@ -589,6 +589,121 @@ defmodule Mondek.OutputSustainTest do
     )
   end
 
+  @tag :tmp_dir
+  test "deferred starts survive a reload and overlap with a newly selected firing only once", %{
+    tmp_dir: dir
+  } do
+    Mondek.NotificationFanout.configure(dir)
+    assignment = defer_start()
+    state = Repo.one!(ResultStream).flap_delivery
+    assert map_size(state["deferred_targets"]) == 2
+    Mondek.NotificationFanout.select(~w(b c))
+    notices = qualified_notices(assignment, 10) |> Enum.sort_by(& &1.destination)
+    assert [a, b, c] = notices
+    assert Enum.map(notices, & &1.destination) == ~w(webhook:a webhook:b webhook:c)
+    assert a.payload["flapping"]["event"] == "started"
+    assert b.payload["flapping"]["event"] == "started"
+    assert c.payload["flapping"]["event"] == "active"
+    linked = Mondek.NotificationEvent.details(state["deferred_event_id"])
+    assert MapSet.new(linked, & &1["occurrence_id"]) == MapSet.new([a.id, b.id])
+
+    [[qualified]] =
+      Repo.query!(
+        "SELECT id::text FROM notification_events WHERE kind='individual' AND replay_key=$1",
+        [b.payload["observation_id"]]
+      ).rows
+
+    links = Mondek.NotificationEvent.details(qualified)
+    assert MapSet.new(links, & &1["occurrence_id"]) == MapSet.new([b.id, c.id])
+    assert a.kind == "flapping_started"
+    assert b.kind == c.kind and c.kind == "firing"
+    refute Repo.one!(ResultStream).flap_delivery["deferred_targets"]
+  end
+
+  @tag :tmp_dir
+  test "retention protects a waiting boundary and a pause ends it without a false hold", %{
+    tmp_dir: dir
+  } do
+    Mondek.NotificationFanout.configure(dir)
+    assignment = defer_start()
+    stream = Repo.one!(ResultStream)
+    event = stream.flap_delivery["deferred_event_id"]
+    assert Enum.all?(Mondek.NotificationEvent.details(event), &(&1["outcome"] == "deferred"))
+    future = DateTime.add(@base, 90, :day)
+    assert Mondek.NotificationEvent.prune!(future, 100) == 0
+    adapter = Application.fetch_env!(:mondek, :notification_adapter)
+    on_exit(fn -> Application.put_env(:mondek, :notification_adapter, adapter) end)
+    Application.put_env(:mondek, :notification_adapter, :off)
+    assert disposition(send_result(assignment, 11, 10, "CRIT")) == "current"
+    links = Mondek.NotificationEvent.details(event)
+    assert length(links) == 4
+
+    assert Enum.all?(
+             links,
+             &(&1["outcome"] == "skipped" and &1["original_outcome"] == "deferred")
+           )
+
+    assert Mondek.NotificationEvent.prune!(future, 100) == 1
+    assert Mondek.NotificationEvent.details(event) == []
+  end
+
+  @tag :tmp_dir
+  test "a deferred end stays linked to the attempted receiver after two route changes", %{
+    tmp_dir: dir
+  } do
+    Mondek.NotificationFanout.configure(dir)
+    assignment = defer_start()
+    assert disposition(send_result(assignment, 11, 10, "CRIT")) == "current"
+
+    a =
+      Repo.one!(
+        from o in Occurrence,
+          where: o.destination == "webhook:a" and o.inserted_at == ^tick(10_000_000)
+      )
+
+    assert {:ok, {_, _}} = Mondek.NotificationWorker.begin_attempt(a.id, tick(10_000_000))
+    Mondek.NotificationFanout.select(["b"])
+
+    for {second, health} <- [{11, "OK"}, {3700, "CRIT"}, {3701, "CRIT"}] do
+      assert disposition(send_result(assignment, second + 1, second, health)) == "current"
+    end
+
+    state = Repo.one!(ResultStream).flap_delivery
+    assert state["deferred"] == "ended"
+    assert map_size(state["deferred_targets"]) == 2
+    Mondek.NotificationFanout.select(~w(b c))
+
+    [original, both, current] =
+      qualified_notices(assignment, 3702) |> Enum.sort_by(& &1.destination)
+
+    assert original.kind == "flapping_ended"
+    assert both.payload["flapping"]["event"] == "ended"
+    assert current.kind == "update"
+    refute current.payload["flapping"]
+    links = Mondek.NotificationEvent.details(state["deferred_event_id"])
+    assert MapSet.new(links, & &1["occurrence_id"]) == MapSet.new([original.id, both.id])
+  end
+
+  @tag :tmp_dir
+  test "legacy deferred state authorizes only the original boundary", %{tmp_dir: dir} do
+    Mondek.NotificationFanout.configure(dir)
+    Mondek.NotificationFanout.select(["a"])
+    assignment = defer_start()
+    stream = Repo.one!(ResultStream)
+    [target] = Map.values(stream.flap_delivery["deferred_targets"])
+
+    legacy =
+      stream.flap_delivery
+      |> Map.drop(~w(deferred_targets deferred_event_id))
+      |> Map.put("deferred_target", target)
+
+    Monitoring.change(stream, %{flap_delivery: legacy})
+    Mondek.NotificationFanout.select(~w(a b))
+    [a, b] = qualified_notices(assignment, 10) |> Enum.sort_by(& &1.destination)
+    assert a.payload["flapping"]["event"] == "started"
+    assert b.payload["flapping"]["event"] == "active"
+  end
+
   test "a removed start webhook cannot take a newly qualified firing away from the active callback" do
     previous = Application.get_env(:mondek, :webhook)
 
