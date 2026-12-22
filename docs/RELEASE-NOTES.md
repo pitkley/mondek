@@ -1,17 +1,19 @@
-# Mondek 0.0.16
+# Mondek 0.0.17
 
-Controller and SDK versions are both `0.0.16`, with Git tag `v0.0.16` and controller image tag `0.0.16`. Run matching controller and SDK versions.
+Controller and SDK versions are both `0.0.17`, with Git tag `v0.0.17` and controller image tag `0.0.17`. Run matching controller and SDK versions. No check definition changes are required.
 
-## Flapping incident continuity
+## Notification delivery across destination changes
 
-Individual incidents now keep their ID and [acknowledgement](ACKNOWLEDGEMENTS.md#temporary-recovery-during-flapping) across temporary recoveries during flapping. Overview and Incidents distinguish a healthy reading from the last failure. Existing closed incidents stay closed. API clients should handle the new [temporary recovery event](HTTP-API.md) and renewed failures on the same ID. Flapping continuity requires no schema or SDK changes.
+Changing a destination no longer lets another receiver’s acceptance silence an alert. [Flapping notifications](RUNNERS-AND-NOTIFICATIONS.md) keep pending starts, suppression counts and new impacts separate for each destination. If a failure qualifies after a destination change, the active receiver gets the failure even when the previous receiver owns the deferred boundary.
 
-## Monitoring-loss acknowledgements
+Shared incidents can use another eligible contributor’s evidence before the first attempt. Retries keep the original message and budget. An accepted Critical batch also records the Warning it covered, preventing a duplicate alert.
 
-New [monitoring-loss acknowledgements](MONITORING-LOSS.md#acknowledgement-and-maintenance) cover all current interruptions by default. **Change scope** offers individual selection or whole-incident coverage. Existing acknowledgements retain their previous scope through the [startup migration](UPGRADING.md#0016-incident-acknowledgements).
+## Monitoring loss
 
-New interruptions can alert independently. If you acknowledge only some affected results, the incident remains in **Unacknowledged**. The [HTTP API](HTTP-API.md#acknowledge-monitoring-loss) exposes the reviewed scope and each interruption’s coverage.
+[Monitoring notices](MONITORING-LOSS.md) track each interruption through restoration. A delayed first message reflects the results still missing when delivery starts. After an acknowledgement splits the opening notice, new interruptions alert separately. Each destination receives a closing notice for the interruptions included in its attempted messages, even when the same result lost monitoring more than once.
 
 ## Upgrading
 
-Back up PostgreSQL and each runner’s state before upgrading. No changes to check definitions are required.
+Back up PostgreSQL and runner state. Stop older controllers and workers before starting one upgraded controller. Allow time and disk space for [notification backfill](UPGRADING.md#notification-obligations-and-message-versions) and [monitoring membership](UPGRADING.md#monitoring-interruption-membership). Keep previous destination settings available while outstanding work drains. Restore the backup to downgrade.
+
+Export any detailed flapping history you need before upgrading. [Retention](RETENTION.md#flapping) compacts older unattempted suppression records on long-running incidents and keeps their counts.
