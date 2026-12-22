@@ -322,7 +322,10 @@ class PlacementAcceptance(ParityAcceptance):
             assert closed["closure_reason"] == "source_removed"
             assert closed["closing_observation_id"] is None
             assert self.overview()["coverage"]["expected_count"] == 2
-            assert all(self.fresh(target) for target in TARGETS[:2])
+            self.eventually(
+                "both retained nodes have fresh healthy measurements",
+                lambda: all(self.fresh(target) for target in TARGETS[:2]),
+            )
         finally:
             self.mode(ready=True)
             self.deploy_source(SHARED, original)
@@ -374,7 +377,10 @@ class PlacementAcceptance(ParityAcceptance):
             )
             assert retained["id"] == staging["id"]
             assert retained["assignment_id"] == staging["assignment_id"]
-            assert all(self.fresh(target) for target in TARGETS[:2])
+            self.eventually(
+                "both retained nodes have fresh healthy measurements",
+                lambda: all(self.fresh(target) for target in TARGETS[:2]),
+            )
 
             broken = restricted.replace(
                 "class SharedHTTP(Datasource):",
