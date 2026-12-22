@@ -19,43 +19,132 @@ defmodule Mondek.FlapDelivery do
 
   def suppression(_, _), do: nil
 
-  def plan(_, _, nil, nil, _), do: nil
+  def defer(stream, event) do
+    target = Mondek.NotificationDelivery.active_target()
 
-  def plan(stream, incident, kind, event, legacy_recovery?) do
-    if stream.flapping["active"] || event do
-      case Mondek.FlappingPolicy.mode() do
-        "observe" when legacy_recovery? ->
-          episode(stream, incident, kind, event, "observe")
+    state =
+      Map.merge(stream.flap_delivery, %{
+        "deferred" => Atom.to_string(event),
+        "deferred_target" => %{"destination" => target.destination, "payload" => target.payload},
+        "deferred_episode" => stream.flapping["episode_id"]
+      })
 
-        "observe" when event == :ended and not is_nil(incident) and incident.status == "open" ->
-          # Changing modes must not strand an already suppressed outage.
-          if stream.flap_delivery["suppressed_incident"] == incident.id and
-               stream.flap_delivery["suppressed_revision"] in [nil, incident.attention_revision],
-             do: episode(stream, incident, kind, event, "observe"),
-             else: ordinary(incident, kind)
+    Monitoring.change(stream, %{flap_delivery: state})
+  end
 
-        "observe" ->
-          ordinary(incident, kind)
+  def take_deferred(stream, event) do
+    state = stream.flap_delivery
 
-        mode ->
-          episode(stream, incident, kind, event, mode)
+    if state["deferred"] do
+      stream =
+        Monitoring.change(stream, %{
+          flap_delivery: Map.drop(state, ~w(deferred deferred_target deferred_episode))
+        })
+
+      case {event, state["deferred_target"],
+            state["deferred_episode"] == stream.flapping["episode_id"]} do
+        {nil, %{"destination" => address, "payload" => payload}, true} ->
+          boundary = if state["deferred"] == "started", do: :started, else: :ended
+          {stream, boundary, %{destination: address, payload: payload}}
+
+        {nil, nil, _} ->
+          # Legacy deferred ends can still settle known attempts. Only a
+          # freshly qualified failure can independently authorize new work.
+          if state["deferred"] == "ended" and state["episode_id"] == stream.flapping["episode_id"],
+            do: {stream, :ended, :legacy},
+            else: {stream, nil, nil}
+
+        _ ->
+          # A new boundary supersedes the old one. Never assign an
+          # unattributable legacy start to a newly configured receiver.
+          {stream, event, nil}
       end
     else
-      ordinary(incident, kind)
+      {stream, event, nil}
     end
   end
 
-  defp ordinary(_, kind) when kind in [nil, :unattempted], do: nil
-  defp ordinary(incident, kind), do: {incident, kind, nil}
+  def plan(_, _, nil, nil, _, _, _), do: []
 
-  defp episode(stream, incident, kind, event, mode) do
-    state = stream.flap_delivery
+  def plan(stream, incident, kind, event, originals, deferred, legacy?) do
+    active = Mondek.NotificationDelivery.active_target()
+    targets = if originals == [], do: [active], else: originals
+    mode = Mondek.FlappingPolicy.mode()
+
+    cond do
+      !stream.flapping["active"] and is_nil(event) ->
+        ordinary(incident, kind, targets)
+
+      mode == "observe" and not legacy? ->
+        if event == :ended and match?(%Incident{status: "open"}, incident) do
+          state = episode_state(stream)
+          owed = NotificationOwnership.recoveries(incident.id, :stability)
+
+          outstanding =
+            Enum.filter(owed, fn target ->
+              entry = recipient(state, NotificationOwnership.key(target))
+
+              entry["suppressed_incident"] == incident.id and
+                entry["suppressed_revision"] in [nil, incident.attention_revision]
+            end)
+
+          if outstanding == [],
+            do: ordinary(incident, kind, targets),
+            else: episode(stream, incident, kind, event, mode, outstanding)
+        else
+          ordinary(incident, kind, targets)
+        end
+
+      true ->
+        targets =
+          case event do
+            :ended ->
+              attempts =
+                NotificationOwnership.episode_attempts(stream.id, stream.flapping["episode_id"])
+
+              failure =
+                cond do
+                  not match?(%Incident{status: "open"}, incident) -> []
+                  deferred == :legacy -> if kind in ["firing", "update"], do: [active], else: []
+                  true -> [deferred || active]
+                end
+
+              originals ++ attempts ++ failure
+
+            :started when not is_nil(deferred) ->
+              [deferred | originals]
+
+            _ ->
+              targets
+          end
+
+        episode(
+          stream,
+          incident,
+          kind,
+          event,
+          mode,
+          Enum.uniq_by(targets, &NotificationOwnership.key/1)
+        )
+    end
+  end
+
+  defp ordinary(_, kind, _) when kind in [nil, :unattempted], do: []
+
+  defp ordinary(incident, kind, targets),
+    do: for(target <- targets, do: {incident, kind, nil, target})
+
+  defp episode_state(stream) do
     id = stream.flapping["episode_id"]
 
-    state =
-      if state["episode_id"] == id, do: state, else: %{"episode_id" => id, "suppressed" => 0}
+    if stream.flap_delivery["episode_id"] == id,
+      do: normalize(stream.flap_delivery),
+      else: %{"episode_id" => id}
+  end
 
-    # A stable OK sample can arrive long after the last incident closed.
+  defp episode(stream, incident, kind, event, mode, targets) do
+    state = episode_state(stream)
+
     owner =
       incident || (state["incident_id"] && Repo.get(Incident, state["incident_id"])) ||
         if event == :started and stream.current["health"] == "OK" and
@@ -71,34 +160,47 @@ defmodule Mondek.FlapDelivery do
         end
 
     if owner do
-      decide(stream, owner, kind, event, mode, state)
+      {plans, state} =
+        Enum.map_reduce(targets, state, fn target, state ->
+          key = NotificationOwnership.key(target)
+          {notice, entry} = decide(stream, owner, kind, event, mode, recipient(state, key), key)
+          plan = if notice, do: {owner, elem(notice, 0), elem(notice, 1), target}
+          {plan, put_recipient(state, key, entry)}
+        end)
+
+      Monitoring.change(stream, %{flap_delivery: Map.put(state, "incident_id", owner.id)})
+      Enum.reject(plans, &is_nil/1)
+    else
+      []
     end
   end
 
-  defp decide(stream, owner, kind, event, mode, state) do
+  defp decide(stream, owner, kind, event, mode, state, key) do
     healthy = owner.status == "closed" or Incident.provisional_recovery?(owner)
     health = if healthy, do: "OK", else: owner.health
     # A recovery or update can supersede an unattempted start in the
     # very same upload. Carry the boundary onto the replacement notification.
     event = if state["pending_start"] && is_nil(event), do: :started, else: event
-    pending = if event == :started, do: owner.id
 
     state =
-      Map.merge(state, %{
-        "incident_id" => owner.id,
-        "pending_start" => pending,
-        "pending_revision" => if(pending, do: owner.attention_revision)
-      })
+      if event == :started do
+        Map.merge(state, %{
+          "pending_start" => owner.id,
+          "pending_revision" => owner.attention_revision
+        })
+      else
+        Map.drop(state, ["pending_start", "pending_revision"])
+      end
 
     state =
       if event == :started and (healthy or kind == "update"),
-        do: preceding(state, owner, stream.flapping["history"] || []),
+        do: preceding(state, owner, stream.flapping["history"] || [], key),
         else: state
 
     suppress =
       mode == "suppress_repeats" and is_nil(event) and
         (healthy or
-           Mondek.NotificationEligibility.repeat?(coverage(state), owner.health, owner.impacts))
+           Mondek.NotificationEligibility.repeat?(state, owner.health, owner.impacts))
 
     # A suppressed firing had no attempt. Record its matching suppression too,
     # but never invent a normal recovery for an unattempted alert.
@@ -114,7 +216,7 @@ defmodule Mondek.FlapDelivery do
           kind
       end
 
-    state = if suppress && kind, do: Map.update!(state, "suppressed", &(&1 + 1)), else: state
+    state = if suppress && kind, do: Map.update(state, "suppressed", 1, &(&1 + 1)), else: state
 
     state =
       if suppress and not healthy,
@@ -125,25 +227,25 @@ defmodule Mondek.FlapDelivery do
           }),
         else: state
 
-    Monitoring.change(stream, %{flap_delivery: state})
-
     if kind do
       flap = %{
         "event" => if(event, do: Atom.to_string(event), else: "active"),
-        "episode_id" => state["episode_id"],
+        "episode_id" => stream.flapping["episode_id"],
         "since" => stream.flapping["since"],
         "mode" => mode,
         "health" => health,
         "suppressed" => suppress,
-        "suppressed_count" => state["suppressed"],
+        "suppressed_count" => state["suppressed"] || 0,
         "failure_episodes" => stream.flapping["failure_episodes"]
       }
 
-      {owner, kind, flap}
+      {{kind, flap}, state}
+    else
+      {nil, state}
     end
   end
 
-  defp preceding(state, owner, history) do
+  defp preceding(state, owner, history, key) do
     # Stable failure can leave one incident spanning several episodes.
     # A previous episode's accepted peak cannot cover a fresh escalation.
     last_end = Enum.find(history, &(&1["event"] == "ended"))
@@ -151,7 +253,7 @@ defmodule Mondek.FlapDelivery do
 
     payload =
       Repo.one(
-        from o in NotificationOwnership.for_recipient(Occurrence, NotificationOwnership.current()),
+        from o in NotificationOwnership.for_recipient(Occurrence, key),
           where:
             o.incident_id == ^owner.id and o.inserted_at >= ^since and
               o.kind in ["firing", "update", "flapping_ended"] and
@@ -165,24 +267,63 @@ defmodule Mondek.FlapDelivery do
           select: o.payload
       )
 
-    if payload, do: cover(state, payload, NotificationOwnership.current()), else: state
+    if payload, do: cover(state, payload), else: state
   end
 
-  def coverage(state) do
-    Map.get(state["recipients"] || %{}, NotificationOwnership.current(), %{})
+  def coverage(state, key \\ NotificationOwnership.current()),
+    do: recipient(normalize(state), key)
+
+  defp recipient(state, key), do: Map.get(state["recipients"] || %{}, key, %{})
+
+  defp put_recipient(state, key, entry),
+    do: Map.put(state, "recipients", Map.put(state["recipients"] || %{}, key, entry))
+
+  # Older controllers kept one pending boundary and suppression count.
+  # Recover ownership only from a matching frozen occurrence, never from
+  # today's endpoint. Keep historical severity/impact receipts untouched.
+  defp normalize(%{"suppressed" => _, "incident_id" => id, "episode_id" => episode} = state)
+       when is_binary(id) and is_binary(episode) do
+    fields = ~w(pending_start pending_revision suppressed suppressed_incident suppressed_revision)
+
+    destinations =
+      Repo.all(
+        from o in Occurrence,
+          where:
+            o.incident_id == ^id and
+              fragment("? #>> '{flapping,episode_id}' = ?", o.payload, ^episode),
+          distinct: true,
+          limit: 2,
+          select: fragment("mondek_recipient(?,?)", o.destination, o.payload)
+      )
+
+    clean = Map.drop(state, fields)
+
+    case destinations do
+      [key] ->
+        put_recipient(clean, key, Map.merge(recipient(state, key), Map.take(state, fields)))
+
+      _ ->
+        clean
+    end
   end
 
-  defp cover(state, payload, key) do
-    recipients = state["recipients"] || %{}
-    previous = Map.get(recipients, key, %{})
+  defp normalize(state), do: state
+
+  defp cover(previous, payload) do
     highest = Enum.max_by([previous["highest"], payload["health"]], &Monitoring.severity/1)
 
-    receipt = %{
-      "highest" => highest,
-      "impacts" => Enum.map(payload["impacts"] || [], & &1["key"])
-    }
+    previous = Map.put(previous, "highest", highest)
 
-    Map.put(state, "recipients", Map.put(recipients, key, receipt))
+    if previous["impact_incident"] == payload["incident_id"] and
+         (previous["impact_revision"] || 0) > payload["attention_revision"] do
+      previous
+    else
+      Map.merge(previous, %{
+        "impact_incident" => payload["incident_id"],
+        "impact_revision" => payload["attention_revision"],
+        "impacts" => Enum.map(payload["impacts"] || [], & &1["key"])
+      })
+    end
   end
 
   def accepted!(%{payload: %{"flapping" => %{"health" => health} = flap} = payload} = occurrence)
@@ -190,18 +331,18 @@ defmodule Mondek.FlapDelivery do
     stream = Repo.get!(ResultStream, payload["stream_id"])
 
     if stream.flap_delivery["episode_id"] == flap["episode_id"] do
-      state =
-        if health == "OK",
-          do: stream.flap_delivery,
-          else: cover(stream.flap_delivery, payload, NotificationOwnership.key(occurrence))
+      state = normalize(stream.flap_delivery)
+      key = NotificationOwnership.key(occurrence)
+      entry = recipient(state, key)
+      entry = if health == "OK", do: entry, else: cover(entry, payload)
 
-      state =
-        if state["pending_start"] == payload["incident_id"] and
-             state["pending_revision"] in [nil, payload["attention_revision"]],
-           do: Map.drop(state, ["pending_start", "pending_revision"]),
-           else: state
+      entry =
+        if flap["event"] == "started" and entry["pending_start"] == payload["incident_id"] and
+             entry["pending_revision"] in [nil, payload["attention_revision"]],
+           do: Map.drop(entry, ["pending_start", "pending_revision"]),
+           else: entry
 
-      Monitoring.change(stream, %{flap_delivery: state})
+      Monitoring.change(stream, %{flap_delivery: put_recipient(state, key, entry)})
     end
   end
 

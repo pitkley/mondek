@@ -7,7 +7,7 @@ defmodule Mondek.NotificationOwnership do
   terminal receipts. Call under the native owner's lock when planning work.
   """
   import Ecto.Query
-  alias Mondek.{Occurrence, Repo}
+  alias Mondek.{Incident, Occurrence, Repo}
 
   def key(%{destination: address, payload: payload}) do
     hash = get_in(payload, ["webhook_delivery", "destination_hash"]) || ""
@@ -15,33 +15,18 @@ defmodule Mondek.NotificationOwnership do
   end
 
   def current do
-    adapter = Application.get_env(:mondek, :notification_adapter, :webhook)
-    webhook = Application.get_env(:mondek, :webhook)
+    if Mondek.NotificationDelivery.enabled?(),
+      do: key(Mondek.NotificationDelivery.active_target())
+  end
 
-    cond do
-      adapter == :off ->
-        nil
-
-      adapter == :smtp ->
-        key(%{
-          destination: "mailto:" <> Application.fetch_env!(:mondek, :smtp)[:to],
-          payload: %{}
-        })
-
-      webhook ->
-        hash =
-          Mondek.WebhookNotification.fingerprint(
-            Map.fetch!(webhook.destinations, webhook.active).url
-          )
-
-        key(%{
-          destination: "webhook:" <> webhook.active,
-          payload: %{"webhook_delivery" => %{"destination_hash" => hash}}
-        })
-
-      true ->
-        key(%{destination: Application.fetch_env!(:mondek, :webhook_url), payload: %{}})
-    end
+  def episode_attempts(stream_id, episode) do
+    from(o in Occurrence,
+      join: i in Incident,
+      on: o.incident_id == i.id,
+      where: i.stream_id == ^stream_id,
+      where: fragment("? #>> '{flapping,episode_id}' = ?", o.payload, ^episode)
+    )
+    |> recipients()
   end
 
   def for_recipient(query, key) do

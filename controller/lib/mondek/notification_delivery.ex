@@ -54,42 +54,57 @@ defmodule Mondek.NotificationDelivery do
           "Flapping #{flap["event"]}. Current health #{flap["health"]}. #{failures} in the last hour. #{suppressed} suppressed since #{flap["since"]}. #{summary}"
       end
 
+    target = original || active_target()
+
     cond do
-      original && original.payload["webhook_delivery"] ->
+      target.payload["webhook_delivery"] ->
         Mondek.WebhookNotification.snapshot_for(
           payload,
           label,
           summary,
           measured_health,
-          original.payload["webhook_delivery"]
+          target.payload["webhook_delivery"]
         )
 
-      original && original.payload["email"] ->
+      target.payload["email"] ->
         email(
           payload,
           label,
           summary,
           measured_health,
-          original.destination,
-          original.payload["email"]
+          target.destination,
+          target.payload["email"]
         )
 
-      original ->
-        {payload, original.destination}
+      true ->
+        {payload, target.destination}
+    end
+  end
 
+  # Freeze only the same non-secret routing metadata used by occurrences.
+  # A deferred stability event cannot render a body until health qualifies.
+  def active_target do
+    cond do
       Application.get_env(:mondek, :notification_adapter, :webhook) == :smtp ->
         options = Application.fetch_env!(:mondek, :smtp)
 
-        email(payload, label, summary, measured_health, "mailto:" <> options[:to], %{
+        address = %{
           "from" => options[:from],
           "public_url" => Application.get_env(:mondek, :public_url) || MondekWeb.Endpoint.url()
-        })
+        }
+
+        %{destination: "mailto:" <> options[:to], payload: %{"email" => address}}
 
       Application.get_env(:mondek, :webhook) ->
-        Mondek.WebhookNotification.snapshot(payload, label, summary, measured_health)
+        address = Mondek.WebhookNotification.active_address()
+
+        %{
+          destination: "webhook:" <> address["destination_id"],
+          payload: %{"webhook_delivery" => address}
+        }
 
       true ->
-        {payload, Application.fetch_env!(:mondek, :webhook_url)}
+        %{destination: Application.fetch_env!(:mondek, :webhook_url), payload: %{}}
     end
   end
 

@@ -14,6 +14,8 @@ If the process stops, restart the same upgraded build. Rows still lacking an obl
 
 Existing occurrences become version one under the default recipient with their frozen endpoint identities. The migration sends nothing and preserves jobs, credits, attempts, batch membership and message IDs. Uncredited legacy notices stay native-only. A monitoring notice retains its existing revision and snapshot, including any truncation. No new gap identities are inferred. A temporary flapping recovery remains distinct from closure.
 
+The controller reads older flapping state on demand. A pending start and suppression count carry over only when the incident and episode identify a single recorded destination. Ambiguous counts may restart at zero. Existing per-destination receipts and attempts remain authoritative. A deferred start with no recorded destination is discarded. A deferred end can still settle recorded attempts, and a newly qualified failure can still trigger delivery.
+
 ## Shared Critical batch receipts
 
 Stop older controller instances and workers before upgrading. The packaged controller automatically installs a forward-only migration that validates [exact batch receipts](EXACT-BATCH-DELIVERY.md) when a shared Critical covers a Warning. Older workers record batch acceptance too late for that validation. To roll back, restore the pre-upgrade backup with the previous controller.

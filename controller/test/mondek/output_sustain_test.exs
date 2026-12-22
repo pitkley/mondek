@@ -578,13 +578,19 @@ defmodule Mondek.OutputSustainTest do
              from o in Occurrence, where: fragment("?->'flapping'->>'event' = 'ended'", o.payload)
            )
 
+    original = Application.fetch_env!(:mondek, :webhook_url)
+    on_exit(fn -> Application.put_env(:mondek, :webhook_url, original) end)
+    Application.put_env(:mondek, :webhook_url, original <> "/replacement")
     assert disposition(send_result(assignment, 3703, 3702, "CRIT")) == "current"
 
-    assert %{"flapping" => %{"event" => "ended", "health" => "CRIT"}} =
-             Repo.one!(
-               from o in Occurrence,
-                 where: o.inserted_at == ^tick(3702_000_000) and not is_nil(o.incident_id)
-             ).payload
+    notice =
+      Repo.one!(
+        from o in Occurrence,
+          where: o.inserted_at == ^tick(3702_000_000) and not is_nil(o.incident_id)
+      )
+
+    assert notice.destination == original
+    assert %{"flapping" => %{"event" => "ended", "health" => "CRIT"}} = notice.payload
   end
 
   test "result fly-over and full page show the same qualified and raw state" do
