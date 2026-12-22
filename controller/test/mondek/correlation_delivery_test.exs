@@ -135,8 +135,23 @@ defmodule Mondek.CorrelationDeliveryTest do
     assert {:ok, {:blocked, 30}} = CorrelationDelivery.begin_attempt(batch.id, at())
     Application.put_env(:mondek, :notification_adapter, :off)
 
-    assert {:ok, :done} =
-             CorrelationDelivery.begin_attempt(batch.id, Repo.reload!(batch).transport_expires_at)
+    deadline = Repo.reload!(batch).transport_expires_at
+    Application.put_env(:mondek, :smtp, from: "from@example.invalid", to: "to@example.invalid")
+
+    assert {:ok, :delivery_disabled} =
+             CorrelationDelivery.begin_attempt(batch.id, DateTime.add(at(), 1))
+
+    refute Repo.reload!(batch).transport_expires_at
+    assert {:ok, :delivery_disabled} = CorrelationDelivery.begin_attempt(batch.id, deadline)
+    assert Repo.reload!(batch).terminal_attempts == 0
+
+    Application.delete_env(:mondek, :smtp)
+    Application.put_env(:mondek, :notification_adapter, :webhook)
+    assert {:ok, {:blocked, 30}} = CorrelationDelivery.begin_attempt(batch.id, deadline)
+    next_deadline = Repo.reload!(batch).transport_expires_at
+    assert DateTime.after?(next_deadline, deadline)
+    Application.put_env(:mondek, :notification_adapter, :off)
+    assert {:ok, :done} = CorrelationDelivery.begin_attempt(batch.id, next_deadline)
 
     assert Repo.reload!(batch).terminal_status == "expired"
     assert Repo.reload!(batch).terminal_attempts == 0

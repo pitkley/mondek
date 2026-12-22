@@ -499,6 +499,13 @@ defmodule Mondek.CorrelationDelivery do
           :done
 
         b.terminal_status in ["waiting", "pending"] ->
+          # Restoration ends the transport hold even if dispatch is paused.
+          # An already elapsed deadline was handled above.
+          b =
+            if b.transport_expires_at && Mondek.NotificationDelivery.available?(b),
+              do: CaseControls.change_row(b, %{transport_expires_at: nil}),
+              else: b
+
           if Mondek.NotificationDelivery.enabled?(),
             do: terminal!(b, refs, at),
             else: :delivery_disabled

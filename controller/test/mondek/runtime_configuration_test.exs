@@ -461,6 +461,17 @@ defmodule Mondek.RuntimeConfigurationTest do
     assert config[:notification_adapter] == :webhook
     assert config[:smtp][:host] == "relay"
     assert config[:webhook].active == "ops"
+
+    System.put_env("MONDEK_NOTIFICATION_ADAPTER", "off")
+    paused = configuration()
+    assert paused[:notification_adapter] == :off
+    assert paused[:webhook] == config[:webhook]
+    assert paused[:smtp] == config[:smtp]
+    System.put_env("MONDEK_WEBHOOK_CONFIG_FILE", "/nonexistent/unused-webhook-secret")
+    assert configuration()[:smtp] == config[:smtp]
+    refute configuration()[:webhook]
+
+    System.put_env("MONDEK_NOTIFICATION_ADAPTER", "webhook")
     System.delete_env("MONDEK_WEBHOOK_CONFIG_FILE")
 
     assert_raise RuntimeError,
