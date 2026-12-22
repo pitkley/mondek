@@ -260,13 +260,17 @@ defmodule Mondek.WebhookNotification do
 
   def active_address() do
     config = Application.fetch_env!(:mondek, :webhook)
-    destination = Map.fetch!(config.destinations, config.active)
+    address(config, config.active)
+  end
+
+  def address(config, id) do
+    destination = Map.fetch!(config.destinations, id)
     public_url = Application.get_env(:mondek, :public_url) || MondekWeb.Endpoint.url()
 
     %{
       "template" => destination.template,
       "public_url" => public_url,
-      "destination_id" => config.active,
+      "destination_id" => id,
       "destination_hash" => fingerprint(destination.url)
     }
   end
@@ -303,7 +307,13 @@ defmodule Mondek.WebhookNotification do
 
   defp destination(occurrence) do
     envelope = occurrence.payload["webhook_delivery"]
-    config = Application.get_env(:mondek, :webhook)
+
+    config =
+      case Application.get_env(:mondek, :notification_destinations) do
+        %{webhook: webhook} -> webhook
+        _ -> Application.get_env(:mondek, :webhook)
+      end
+
     destination = config && config.destinations[envelope["destination_id"]]
 
     if destination && fingerprint(destination.url) == envelope["destination_hash"],

@@ -47,7 +47,7 @@ defmodule Mondek.NotificationQueues do
   @workers ["Mondek.NotificationWorker", "Mondek.CorrelationDeliveryWorker"]
   @waiting ~w(available scheduled retryable)
 
-  # A configuration lists at most 16 IDs including one active destination.
+  # A configuration lists at most 16 IDs including the first active destination.
   # Allocate atoms only at compile time. Rebuild the assignment on startup
   # before admitting delivery, then check it again on every execution.
   @drains for n <- 1..15, do: :"notification_drain_#{n}"
@@ -59,7 +59,15 @@ defmodule Mondek.NotificationQueues do
         # A retired destination can be owed a closure even when no delivery
         # is queued at boot. Keep its producer ready for that later work.
         drains = for {_, queue} <- slots(config), do: {queue, 2}
-        Keyword.put(opts, :queues, Keyword.delete(queues, :notification_legacy) ++ drains)
+        queues = Keyword.delete(queues, :notification_legacy)
+
+        queues =
+          case config do
+            %{active_ids: [_, _ | _]} -> Keyword.put(queues, :notifications, 2)
+            _ -> queues
+          end
+
+        Keyword.put(opts, :queues, queues ++ drains)
 
       _ ->
         opts

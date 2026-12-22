@@ -83,18 +83,40 @@ defmodule Mondek.NotificationDelivery do
 
   # Freeze only the same non-secret routing metadata used by occurrences.
   # A deferred stability event cannot render a body until health qualifies.
-  def active_target do
+  def active_targets do
+    case Application.get_env(:mondek, :notification_destinations) do
+      %{active_ids: ids} = file -> Enum.map(ids, &target(file, &1))
+      _ -> [legacy_target()]
+    end
+  end
+
+  def active_target, do: hd(active_targets())
+
+  defp target(file, id) do
+    case Map.fetch!(file.destinations, id) do
+      %{type: :smtp, to: mailbox} ->
+        email_target(Map.fetch!(file.smtp, mailbox))
+
+      %{type: :webhook} ->
+        address = Mondek.WebhookNotification.address(file.webhook, id)
+        %{destination: "webhook:" <> id, payload: %{"webhook_delivery" => address}}
+    end
+  end
+
+  defp email_target(options) do
+    address = %{
+      "from" => options[:from],
+      "public_url" => Application.get_env(:mondek, :public_url) || MondekWeb.Endpoint.url()
+    }
+
+    destination = "mailto:" <> options[:to]
+    %{destination: destination, payload: %{"email" => bind_email(destination, address)}}
+  end
+
+  defp legacy_target do
     cond do
       Application.get_env(:mondek, :notification_adapter, :webhook) == :smtp ->
-        options = Application.fetch_env!(:mondek, :smtp)
-
-        address = %{
-          "from" => options[:from],
-          "public_url" => Application.get_env(:mondek, :public_url) || MondekWeb.Endpoint.url()
-        }
-
-        destination = "mailto:" <> options[:to]
-        %{destination: destination, payload: %{"email" => bind_email(destination, address)}}
+        email_target(Application.fetch_env!(:mondek, :smtp))
 
       Application.get_env(:mondek, :webhook) ->
         address = Mondek.WebhookNotification.active_address()

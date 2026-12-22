@@ -45,19 +45,30 @@ defmodule Mondek.NotificationDestinations do
       end
   end
 
-  def load!(path, group_id \\ nil) do
+  def load!(path, group_id \\ nil), do: load!(path, group_id, :production)
+
+  # Runtime configuration never opts into multi-destination qualification.
+  @doc false
+  def load!(path, group_id, mode) do
     raw =
       path
       |> WebhookNotification.read_private_file!(group_id)
       |> Jason.decode!(objects: :ordered_objects)
       |> unique_fields!()
 
-    %{"revision" => revision, "active" => [active], "destinations" => entries} = raw
+    %{"revision" => revision, "active" => selected, "destinations" => entries} = raw
+    true = is_list(selected) and length(selected) in 1..16
+    true = mode == :qualification or length(selected) == 1
+    [active | _] = ids = Enum.sort(selected)
+    true = ids == Enum.uniq(ids)
     true = map_size(raw) == 3 and revision in 1..9_223_372_036_854_775_807
     true = is_list(entries) and length(entries) in 1..16
     parsed = Enum.map(entries, &destination!(&1, path))
     destinations = Map.new(parsed, fn {id, definition, _} -> {id, definition} end)
-    true = map_size(destinations) == length(entries) and Map.has_key?(destinations, active)
+
+    true =
+      map_size(destinations) == length(entries) and
+        Enum.all?(ids, &Map.has_key?(destinations, &1))
 
     mail = for {_, %{type: :smtp, to: to}, options} <- parsed, do: {to, options}
     hooks = for {id, %{type: :webhook}, options} <- parsed, into: %{}, do: {id, options}
@@ -71,6 +82,7 @@ defmodule Mondek.NotificationDestinations do
     %{
       revision: revision,
       active: active,
+      active_ids: ids,
       destinations: destinations,
       smtp: Map.new(mail),
       webhook: webhook
