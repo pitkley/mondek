@@ -122,6 +122,48 @@ defmodule Mondek.ConditionsTest do
     refute Monitoring.acknowledgement_active?(Repo.get!(ConditionIncident, group.id), tick(3))
   end
 
+  test "an accepted shared impact cannot cover a held destination or redirect its replacement" do
+    address = Application.fetch_env!(:mondek, :webhook_url)
+    on_exit(fn -> Application.put_env(:mondek, :webhook_url, address) end)
+    first = member("First")
+    peer = member("Peer")
+    impacts = [impact("blocked-writes")]
+    group = record(first, "CRIT", 1, impacts)
+    accepted = occurrence(group, "impact", "blocked-writes")
+    accept(accepted, tick(2))
+    maintain(first, 600)
+
+    second_address = address <> "/second"
+    Application.put_env(:mondek, :webhook_url, second_address)
+    record(peer, "CRIT", 3)
+
+    held =
+      Repo.get_by!(Occurrence,
+        condition_fact_id: accepted.condition_fact_id,
+        destination: second_address
+      )
+
+    refute held.obligation_id == accepted.obligation_id
+    assert {:ok, {:gated, 596}} = NotificationWorker.begin_attempt(held.id, tick(4))
+    assert Repo.get!(CorrelationCredit, held.id).spent == 0
+
+    Application.put_env(:mondek, :webhook_url, address)
+    record(peer, "CRIT", 5, impacts)
+    assert {:ok, {replacement, _}} = NotificationWorker.begin_attempt(held.id, tick(6))
+    assert replacement.destination == second_address
+    assert replacement.obligation_id == held.obligation_id
+    assert replacement.condition_fact_id == accepted.condition_fact_id
+    assert replacement.payload["contribution_id"] != held.payload["contribution_id"]
+    assert Repo.reload!(held).status == "superseded"
+    assert Repo.get!(CorrelationCredit, replacement.id).spent == 1
+    assert Repo.reload!(accepted).status == "delivered"
+
+    assert Repo.get_by!(Occurrence,
+             condition_fact_id: accepted.condition_fact_id,
+             destination: address
+           ).id == accepted.id
+  end
+
   test "individual acknowledgement also captures material-impact keys and cannot cover a new one" do
     linux = member("Linux")
     group = record(linux, "CRIT", 1)
