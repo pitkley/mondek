@@ -34,7 +34,15 @@ defmodule Mondek.NotificationBehavior do
         get_in(List.first(inspection["incidents"]) || %{}, ["condition_incident_id"])
 
     shared = not is_nil(group || stream.condition)
-    notices = notices(inspection, group, at)
+    # Resolve once so the latest shared message and accepted receipt
+    # describe the same frozen destination across configuration changes.
+    query =
+      case Mondek.NotificationOwnership.current() do
+        nil -> Occurrence
+        key -> Mondek.NotificationOwnership.for_recipient(Occurrence, key)
+      end
+
+    notices = notices(inspection, group, at, query)
     latest = List.first(notices)
     # A previous incident's delivery history cannot explain a new open
     # incident that never created delivery work (e.g. delivery was off).
@@ -78,7 +86,7 @@ defmodule Mondek.NotificationBehavior do
         group || (open && open.id) ||
           (latest && (latest["condition_incident_id"] || latest["incident_id"])),
       latest: recorded(latest, if(current == latest, do: batch, else: batch_status(latest))),
-      accepted: accepted_failure(stream.id, group),
+      accepted: accepted_failure(stream.id, group, query),
       flap: flap
     }
 
@@ -94,7 +102,7 @@ defmodule Mondek.NotificationBehavior do
 
   # Use inspected delivery decisions. Reports in one upload share a receipt
   # time, so compare source sequence before the per-incident revision.
-  defp notices(inspection, nil, _) do
+  defp notices(inspection, nil, _, _) do
     seq = Map.new(inspection["evidence"], &{&1["id"], &1["sequence"]})
 
     missing =
@@ -122,9 +130,9 @@ defmodule Mondek.NotificationBehavior do
     )
   end
 
-  defp notices(_, group, at) do
+  defp notices(_, group, at, query) do
     Repo.all(
-      from o in Occurrence,
+      from o in query,
         where: o.condition_incident_id == ^group,
         order_by: [desc: o.inserted_at, desc: o.attention_revision, desc: o.id],
         limit: 1
@@ -156,7 +164,7 @@ defmodule Mondek.NotificationBehavior do
     )
   end
 
-  defp accepted_failure(stream_id, group) do
+  defp accepted_failure(stream_id, group, query) do
     scope =
       if group,
         do: dynamic([o], o.condition_incident_id == ^group),
@@ -167,13 +175,6 @@ defmodule Mondek.NotificationBehavior do
               from i in Incident, where: i.stream_id == ^stream_id, select: i.id
             )
           )
-
-    recipient = Mondek.NotificationOwnership.current()
-
-    query =
-      if recipient,
-        do: Mondek.NotificationOwnership.for_recipient(Occurrence, recipient),
-        else: Occurrence
 
     Repo.one(
       from o in query,
@@ -359,7 +360,9 @@ defmodule Mondek.NotificationBehavior do
     do: {"Delivery is off", "New notifications are disabled for this installation."}
 
   defp summary(%{shared: true, latest: nil}),
-    do: {"Shared notification policy", "No shared notification is recorded for this result."}
+    do:
+      {"Shared notification policy",
+       "No shared notification is recorded for the current destination."}
 
   defp summary(%{shared: true}),
     do:

@@ -317,6 +317,49 @@ defmodule Mondek.ConditionDeliveryTest do
            ) == MapSet.new([critical.id, warning.id])
   end
 
+  test "a second destination owns its shared fact, attempt and closure independently" do
+    server = receiver(204)
+    [first, peer] = install(check_specs())
+    send_sample(first, "CRIT", 1, at())
+    original = occurrence("CRIT")
+    assert :ok = NotificationWorker.perform(job(original))
+    stream = Repo.get_by!(Mondek.ResultStream, assignment_id: first.id)
+
+    inspect_recipient = fn ->
+      [row] =
+        Mondek.NotificationBehavior.for_result(
+          Monitoring.stream_inspection(stream.id, at()),
+          at()
+        ).recipients
+
+      row
+    end
+
+    assert inspect_recipient.().accepted.id == original.id
+    destination = original.destination <> "/other"
+    Application.put_env(:mondek, :webhook_url, destination)
+    refute inspect_recipient.().latest
+    refute inspect_recipient.().accepted
+
+    send_sample(peer, "CRIT", 1, DateTime.add(at(), 1))
+    other = Repo.get_by!(Occurrence, destination: destination)
+    assert other.condition_fact_id == original.condition_fact_id
+    refute other.obligation_id == original.obligation_id
+    Agent.update(server, &%{&1 | status: 503})
+    assert {:error, _} = NotificationWorker.perform(job(other))
+    assert inspect_recipient.().latest.id == other.id
+    refute inspect_recipient.().accepted
+
+    Application.put_env(:mondek, :webhook_url, original.destination)
+    assert inspect_recipient.().latest.id == original.id
+    assert inspect_recipient.().accepted.id == original.id
+    send_sample(first, "OK", 2, DateTime.add(at(), 2))
+    assert Repo.aggregate(Occurrence, :count) == 2
+    send_sample(peer, "OK", 2, DateTime.add(at(), 3))
+    closures = Repo.all(from o in Occurrence, where: o.kind == "resolved", select: o.destination)
+    assert Enum.sort(closures) == Enum.sort([original.destination, destination])
+  end
+
   test "accepted critical cannot cover another recipient's warning or redirect closure" do
     receiver(204)
     {[warning, critical], group} = fire_pair()
