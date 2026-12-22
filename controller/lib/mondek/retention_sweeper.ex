@@ -67,6 +67,7 @@ defmodule Mondek.RetentionSweeper do
       condition_incidents: history_step(fn -> prune_conditions!(cutoff, limit) end),
       controls: history_step(fn -> prune_controls!(cutoff, limit) end),
       monitoring_incidents: history_step(fn -> MonitoringLoss.prune!(cutoff, limit) end),
+      notification_events: history_step(fn -> Mondek.NotificationEvent.prune!(cutoff, limit) end),
       observations: prune_observations(receipt_cutoff, cutoff, limit, policy.max_observations),
       maintenance_windows: history_step(fn -> prune_windows!(cutoff, limit) end),
       maintenance_series: history_step(fn -> prune_series!(cutoff, limit) end),
@@ -449,6 +450,8 @@ defmodule Mondek.RetentionSweeper do
     SELECT closing_observation_id::text FROM condition_incidents
     UNION ALL
     SELECT opening_observation_id::text FROM condition_facts
+    UNION ALL
+    SELECT replay_key FROM notification_events WHERE kind IN ('individual','condition')
     UNION ALL
     SELECT observation_id::text FROM occurrence_evidence
     UNION ALL
