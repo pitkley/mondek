@@ -451,6 +451,114 @@ defmodule Mondek.MonitoringLossTest do
            ) == 2
   end
 
+  for later_destination <- [false, true] do
+    @later_destination later_destination
+    test "new losses cannot join a split opening, later destination=#{later_destination}" do
+      connect()
+      backlog = "10000000-0000-4000-8000-000000000003"
+      readiness = "10000000-0000-4000-8000-000000000002"
+      sample("OK", 1, 1)
+      sample_other(readiness, "readiness", "OK", 1, 1)
+
+      if @later_destination do
+        sample_other(backlog, "backlog", "UNKNOWN", 1, 1)
+        tick(6)
+        switch_destination(Repo.one!(Occurrence).destination)
+      end
+
+      sample("UNKNOWN", 2, 7)
+      sample_other(readiness, "readiness", "UNKNOWN", 2, 7)
+      tick(12)
+      sample_other(backlog, "backlog", "OK", 2, 13)
+      opening = Repo.get_by!(Occurrence, status: "pending")
+      assert opening.attention_revision == if(@later_destination, do: 2, else: 1)
+      loss = episode()
+      [held, _] = loss.active_gap_ids
+
+      opts = %{
+        "mode" => "until_incident_ends",
+        "scope" => "selected",
+        "gap_ids" => [held],
+        "revision" => 0,
+        "attention_revision" => loss.attention_revision
+      }
+
+      assert {:ok, _} = MonitoringLoss.acknowledge(loss.id, opts, "One result", time(14))
+      assert Repo.reload!(opening).status == "superseded"
+      pending = Repo.all(from o in Occurrence, where: o.status == "pending")
+      assert length(pending) == 2
+
+      [free] =
+        Enum.filter(
+          pending,
+          &(MonitoringLoss.delivery_eligibility(&1, episode(), time(14)) == :eligible)
+        )
+
+      assert {:ok, {_, _}} = NotificationWorker.begin_attempt(free.id, time(14))
+      Monitoring.change(free, %{status: "delivered", delivered_at: time(14)})
+
+      whole = %{
+        "mode" => "until_incident_ends",
+        "scope" => "episode",
+        "revision" => 1,
+        "attention_revision" => episode().attention_revision
+      }
+
+      assert {:ok, _} = MonitoringLoss.acknowledge(loss.id, whole, "Entire runner", time(15))
+
+      assert {:ok, _} =
+               reviewed_monitoring_acknowledgement_fixture(loss.id, 0, "Resume alerts", time(16))
+
+      sample_other(backlog, "backlog", "UNKNOWN", 3, 17)
+      tick(22)
+      fresh = Repo.get_by!(Occurrence, kind: "firing", inserted_at: time(22))
+      assert fresh.destination == opening.destination
+      assert [%{"assignment_id" => ^backlog}] = fresh.payload["member_snapshot"]
+      assert :eligible = MonitoringLoss.delivery_eligibility(fresh, episode(), time(22))
+    end
+  end
+
+  test "a long-running loss retains attempted recovery evidence without retaining coalesced churn" do
+    connect()
+    readiness = "10000000-0000-4000-8000-000000000002"
+
+    assert {:ok, _} =
+             withdraw_source_fixture("10000000-0000-4000-8000-000000000003", "Unused", at())
+
+    sample_other(readiness, "readiness", "UNKNOWN", 1, 1)
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    opening = Repo.one!(Occurrence)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(opening.id, time(6))
+    Monitoring.change(opening, %{status: "delivered", delivered_at: time(6)})
+    sample("OK", 2, 7)
+
+    for n <- 1..40 do
+      t = 20 * n
+      sample("UNKNOWN", 2 * n + 1, t)
+      tick(t + 6)
+      assert episode().member_count == 2
+      sample("OK", 2 * n + 2, t + 10)
+    end
+
+    cutoff = 60 * 86_400
+    Application.put_env(:mondek, :monitoring_contact_seconds, cutoff + 60)
+    assert {:ok, _} = Mondek.Sweeper.sweep(time(cutoff))
+    assert episode().id == opening.monitoring_incident_id
+    assert Repo.aggregate(Occurrence, :count) == 1
+    assert Repo.aggregate(MonitoringInterruption, :count) == 2
+    assert Repo.aggregate(MonitoringNoticeMember, :count) == 2
+    # Current measurements plus the opening and its first recovery at most.
+    assert Repo.aggregate(Observation, :count) <= 4
+
+    sample_other(readiness, "readiness", "OK", 2, cutoff + 1)
+    terminal = Repo.get_by!(Occurrence, kind: "resolved")
+    assert terminal.payload["member_snapshot"] == opening.payload["member_snapshot"]
+
+    assert Enum.sort(Enum.map(terminal.payload["closing_evidence"], & &1["source_at"])) ==
+             [Monitoring.iso(time(7)), Monitoring.iso(time(cutoff + 1))]
+  end
+
   test "an unchanged destination coalesces new gaps but closes only attempted members" do
     connect()
     sample("UNKNOWN", 1, 1)

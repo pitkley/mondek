@@ -98,20 +98,44 @@ defmodule Mondek.MonitoringMembership do
   end
 
   def coalesce(incident, target) do
-    # Never extend a legacy snapshot or another endpoint.
-    Repo.one(
+    # Only the original opening can absorb new losses. A split permanently
+    # retires it, even if a later acknowledgement covers the entire episode.
+    first =
       from o in NotificationOwnership.for_recipient(Occurrence, NotificationOwnership.key(target)),
+        where: o.monitoring_incident_id == ^incident.id and o.kind == "firing",
+        order_by: [asc: o.attention_revision, desc: o.message_version],
+        limit: 1,
+        select: %{id: o.id, status: o.status}
+
+    Repo.one(
+      from o in subquery(first),
         where:
-          o.monitoring_incident_id == ^incident.id and o.kind == "firing" and
-            o.status != "superseded",
+          o.status != "superseded" and
+            fragment(
+              "EXISTS (SELECT FROM monitoring_notice_members m WHERE m.occurrence_id=?)",
+              o.id
+            ),
+        select: o.id
+    )
+  end
+
+  # A coalesced link can gate a live opening, but it never established
+  # terminal ownership. Drop ended interruptions with no remaining claim.
+  def discard_ended!(incident, ids) do
+    Repo.delete_all(
+      from i in MonitoringInterruption,
+        where: i.incident_id == ^incident.id and i.gap_id in ^ids,
         where:
           fragment(
-            "EXISTS (SELECT FROM monitoring_notice_members m WHERE m.occurrence_id=?)",
-            o.id
-          ),
-        order_by: o.attention_revision,
-        limit: 1,
-        select: o.id
+            """
+            NOT EXISTS (
+              SELECT FROM monitoring_notice_members m JOIN occurrences o ON o.id=m.occurrence_id
+              WHERE m.gap_id=? AND m.position IS NOT NULL AND
+                (o.status <> 'superseded' OR EXISTS (SELECT FROM attempts WHERE occurrence_id=o.id))
+            )
+            """,
+            i.gap_id
+          )
     )
   end
 
