@@ -61,6 +61,9 @@ defmodule Mondek.NotificationActivation do
             [revision, content, mailboxes]
           ).rows
 
+        # Delivered only on commit. The listener verifies authority in the
+        # database again so delayed or duplicate hints are harmless.
+        Repo.query!("SELECT pg_notify('public.oban_mondek_activation', '{}')")
         {generation, revision}
       end,
       timeout: :infinity

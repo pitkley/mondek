@@ -26,6 +26,7 @@ defmodule Mondek.Application do
           Supervisor.child_spec({Oban, Application.fetch_env!(:mondek, Oban)},
             start: {__MODULE__, :start_oban, []}
           ),
+          Mondek.NotificationQueues,
           MondekWeb.Endpoint
         ] ++
         if(Application.get_env(:mondek, :sweep_enabled, true),
@@ -43,6 +44,9 @@ defmodule Mondek.Application do
   def start_oban do
     Application.fetch_env!(:mondek, Oban)
     |> Mondek.NotificationQueues.oban_options()
+    # Oban scopes local pause signals by node name, which otherwise defaults
+    # to the same hostname for two overlapping controller processes.
+    |> Keyword.put(:node, "mondek-" <> Ecto.UUID.generate())
     |> Oban.start_link()
   end
 
