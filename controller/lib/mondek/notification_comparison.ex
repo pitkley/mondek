@@ -131,16 +131,21 @@ defmodule Mondek.NotificationComparison do
 
   defp compare(event, lease) do
     case Repo.query!(
-           "SELECT kind,owner_id::text,policy_revision,evidence FROM notification_decision_work WHERE event_id=$1 AND lease=$2",
+           "SELECT kind,owner_id::text,policy_revision,evidence,policy_choices IS NULL FROM notification_decision_work WHERE event_id=$1 AND lease=$2",
            [event, lease]
          ).rows do
       [] ->
         :obsolete
 
-      [[kind, owner, revision, evidence]] ->
+      [[kind, owner, revision, evidence, first?]] ->
         pinned = NotificationPolicy.snapshot!(revision)
         checked = NotificationPolicy.active_revision!()
         project = NotificationProject.compile!(pinned.manifest)
+
+        # Compute the original choice without consulting live evidence,
+        # before taking the loss, native owner or recipient locks.
+        choices = if first?, do: frozen_choices(kind, project, evidence)
+        links = fact_links(event)
 
         current_snapshot =
           if revision == checked, do: pinned, else: NotificationPolicy.snapshot!(checked)
@@ -164,7 +169,6 @@ defmodule Mondek.NotificationComparison do
             :obsolete
 
           [[generation, prior]] ->
-            links = fact_links(event)
             recipients = Map.keys(project.recipients)
             NotificationRestrictions.guard!(recipients)
 
@@ -189,6 +193,8 @@ defmodule Mondek.NotificationComparison do
                 available(pinned, current_snapshot)
               )
 
+            actions = explain(actions, evidence, gates, done)
+
             signature =
               :crypto.hash(
                 :sha256,
@@ -203,7 +209,7 @@ defmodule Mondek.NotificationComparison do
                 Enum.min([DateTime.add(at, 300) | deadlines], DateTime)
               end
 
-            if signature == prior do
+            if signature == prior and not first? do
               Repo.query!(
                 "UPDATE notification_decision_work SET lease=NULL,job_id=NULL,due_at=$2,evaluated_at=$3 WHERE event_id=$1",
                 [event, due, at]
@@ -212,6 +218,7 @@ defmodule Mondek.NotificationComparison do
               persist(
                 event,
                 links,
+                choices,
                 generation + 1,
                 checked,
                 evidence,
@@ -225,6 +232,63 @@ defmodule Mondek.NotificationComparison do
             end
         end
     end
+  end
+
+  defp native_reason(%{"outcome" => "deferred"}), do: "deferred_flap_boundary"
+
+  defp native_reason(%{"purpose" => reason})
+       when reason in ~w(closure resolved recovery flapping_recovery flapping_started flapping_ended mixed_boundary),
+       do: reason
+
+  defp native_reason(_), do: nil
+
+  defp frozen_choices(kind, project, evidence) do
+    if reason = native_reason(evidence) do
+      %{status: "not_compared", reason: reason, actions: []}
+    else
+      facts =
+        Enum.map(evidence["facts"], fn fact ->
+          Map.update!(fact, "supporters", fn supporters ->
+            Enum.map(supporters, &Map.put(&1, "eligible", true))
+          end)
+        end)
+
+      available = MapSet.new(Map.keys(project.endpoints))
+      choices = evaluate(kind, project, project, facts, available)
+      %{status: "compared", actions: compress(choices)}
+    end
+  end
+
+  defp explain(actions, evidence, gates, done) do
+    by_support = Map.new(gates, fn gate -> {{gate[:fact], gate[:supporter]}, gate.reason} end)
+    native = native_reason(evidence)
+
+    Enum.map(actions, fn action ->
+      reason = Enum.find_value(action.gate_supporter_ids, &by_support[{action.fact_id, &1}])
+
+      cond do
+        native ->
+          %{
+            action
+            | status: "not_compared",
+              reason: native,
+              destinations: [],
+              intended_destinations: []
+          }
+
+        reason == "suppressed" ->
+          %{action | status: "blocked", reason: reason}
+
+        done or reason == "restored" ->
+          %{action | status: "ended", reason: reason || "native_evidence_ended"}
+
+        action.status == "held" && reason ->
+          %{action | reason: reason}
+
+        true ->
+          action
+      end
+    end)
   end
 
   # Interruptions from one outage have the same scope. Resolve each distinct
@@ -299,6 +363,7 @@ defmodule Mondek.NotificationComparison do
   defp persist(
          event,
          links,
+         choices,
          generation,
          checked,
          evidence,
@@ -350,8 +415,12 @@ defmodule Mondek.NotificationComparison do
         }
       end
 
+    # Intentions are historical comparison evidence, never authority to send.
+    # Store the selected endpoint even if closure won the first worker race.
+    original = if choices, do: choices.actions, else: []
+
     intentions =
-      for action <- actions, id <- action.destinations, uniq: true do
+      for action <- original ++ actions, id <- action.destinations, uniq: true do
         %{recipient: action.recipient, endpoint: Map.fetch!(pinned.endpoints, id)}
       end
 
@@ -386,8 +455,8 @@ defmodule Mondek.NotificationComparison do
     end
 
     Repo.query!(
-      "UPDATE notification_decision_work SET generation=$2,lease=NULL,job_id=NULL,due_at=$3,evaluated_at=$4,signature=$5 WHERE event_id=$1",
-      [event, generation, due, at, signature]
+      "UPDATE notification_decision_work SET generation=$2,lease=NULL,job_id=NULL,due_at=$3,evaluated_at=$4,signature=$5, policy_choices=coalesce(policy_choices,$6) WHERE event_id=$1",
+      [event, generation, due, at, signature, choices]
     )
   end
 
@@ -397,7 +466,7 @@ defmodule Mondek.NotificationComparison do
       Repo.query!(
         """
         SELECT w.policy_revision,d.checked_revision,d.generation,nullif(d.recipient,''),d.actions,d.gates,
-               w.due_at,w.evaluated_at
+               w.due_at,w.evaluated_at, CASE WHEN row_number() OVER (ORDER BY d.recipient)=1 THEN w.policy_choices END
         FROM notification_decision_work w JOIN notification_decisions d USING(event_id)
         WHERE event_id=$1 AND d.active ORDER BY d.recipient
         """,
@@ -405,7 +474,7 @@ defmodule Mondek.NotificationComparison do
       ).rows
 
     proposed =
-      for [selected, checked, generation, recipient, actions, gates, due, at] <- rows do
+      for [selected, checked, generation, recipient, actions, gates, due, at, _] <- rows do
         %{
           selected_revision: selected,
           checked_revision: checked,
@@ -424,6 +493,36 @@ defmodule Mondek.NotificationComparison do
         &Map.take(&1, ~w(native_id destination_id original_outcome reason occurrence_id status))
       )
 
-    %{legacy: legacy, comparison: proposed}
+    # Only the operator report reads the original choice. Recipient decision
+    # rows contain exclusively the currently authorized projection.
+    original =
+      case rows do
+        [first | _] ->
+          if record = List.last(first), do: Map.update!(record, "actions", &expand/1)
+
+        [] ->
+          nil
+      end
+
+    # A missing pair is significant even if another recipient still has
+    # access to this fact. Only operators can see revoked recipient IDs.
+    current =
+      for row <- proposed,
+          action <- row.actions,
+          into: MapSet.new(),
+          do: {row.recipient, action["fact_id"]}
+
+    blocked =
+      for action <- (original && original["actions"]) || [],
+          {action["recipient"], action["fact_id"]} not in current do
+        %{
+          "recipient" => action["recipient"],
+          "fact_id" => action["fact_id"],
+          "status" => "blocked",
+          "reason" => "no_current_grant"
+        }
+      end
+
+    %{legacy: legacy, comparison: proposed, policy_choices: original, blocked: blocked}
   end
 end

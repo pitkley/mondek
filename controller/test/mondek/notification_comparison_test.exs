@@ -294,6 +294,187 @@ defmodule Mondek.NotificationComparisonTest do
              ).rows
   end
 
+  defp original_page(id) do
+    report = NotificationComparison.report(id)
+
+    assert %{
+             "status" => "compared",
+             "actions" => [
+               %{
+                 "recipient" => "ops",
+                 "preference" => %{"urgency" => "immediate", "origin" => "installation_default"},
+                 "rule_id" => "urgent",
+                 "intended_destinations" => ["c"]
+               }
+             ]
+           } = report.policy_choices
+
+    assert [[1]] =
+             Repo.query!("SELECT count(*) FROM notification_intentions WHERE event_id=$1", [
+               Ecto.UUID.dump!(id)
+             ]).rows
+
+    report
+  end
+
+  test "a page remains visible after closure and a later policy edit" do
+    install(project())
+    ingest(measurement("CRIT"))
+    id = only_event()
+    assert run() == 1
+    initial = original_page(id)
+    assert [%{actions: [%{"status" => "direct", "destinations" => ["c"]}]}] = initial.comparison
+    install(put_in(project(), ["routes", Access.at(0), "destinations"], ["b"]))
+    ingest(measurement("OK", 2))
+    assert run() == 1
+    closed = original_page(id)
+    assert closed.policy_choices == initial.policy_choices
+    assert [%{actions: [%{"status" => "ended", "destinations" => []}]}] = closed.comparison
+  end
+
+  test "recovery before first evaluation still records the original page" do
+    install(project())
+    ingest(measurement("CRIT"))
+    id = only_event()
+    ingest(measurement("OK", 2))
+    assert run() == 1
+
+    assert [%{actions: [%{"status" => "ended", "reason" => "native_evidence_ended"}]}] =
+             original_page(id).comparison
+
+    assert Repo.aggregate(Attempt, :count) == 0
+  end
+
+  test "acknowledgement before evaluation holds the original page and revocation hides recipient evidence" do
+    install(project())
+    ingest(measurement("CRIT"))
+    id = only_event()
+    i = Repo.one!(Incident)
+
+    assert {:ok, _} =
+             Monitoring.acknowledge(
+               i.id,
+               %{
+                 "mode" => "until_incident_ends",
+                 "revision" => i.acknowledgement_revision,
+                 "attention_revision" => i.attention_revision
+               },
+               "hold",
+               at()
+             )
+
+    assert run() == 1
+    initial = original_page(id)
+
+    assert [
+             %{
+               actions: [
+                 %{"status" => "held", "destinations" => [], "reason" => "acknowledgement"}
+               ]
+             }
+           ] = initial.comparison
+
+    assert {:ok, "pending"} =
+             NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "operator")
+
+    assert run() == 1
+    revoked = original_page(id)
+    assert revoked.policy_choices == initial.policy_choices
+
+    assert [%{recipient: nil, actions: [], gates: [%{"reason" => "no_current_grant"}]}] =
+             revoked.comparison
+  end
+
+  test "a second recipient retaining access cannot hide a revocation" do
+    m = project()
+    [ops] = m["recipients"]
+    [health, runner] = m["mappings"]
+
+    second = %{
+      "id" => "second",
+      "destinations" => ["b"],
+      "fallback" => "b",
+      "interrupting" => ["b"]
+    }
+
+    install(%{
+      m
+      | "recipients" => [%{ops | "destinations" => ~w(a c), "interrupting" => ["c"]}, second],
+        "routes" =>
+          m["routes"] ++
+            [
+              %{
+                hd(m["routes"])
+                | "id" => "second-page",
+                  "recipient" => "second",
+                  "destinations" => ["b"]
+              }
+            ],
+        "mappings" => [health, runner, %{health | "id" => "other", "recipient" => "second"}]
+    })
+
+    ingest(measurement("CRIT"))
+    id = only_event()
+    assert run() == 1
+    original = NotificationComparison.report(id)
+    assert original.blocked == []
+
+    assert {:ok, "pending"} =
+             NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "operator")
+
+    assert run() == 1
+    report = NotificationComparison.report(id)
+    assert original.policy_choices == report.policy_choices
+
+    assert [
+             %{
+               "recipient" => "ops",
+               "status" => "blocked",
+               "reason" => "no_current_grant",
+               "fact_id" => fact
+             }
+           ] = report.blocked
+
+    assert [%{recipient: "second", actions: [%{"fact_id" => ^fact, "destinations" => ["b"]}]}] =
+             report.comparison
+  end
+
+  test "a temporary flap recovery remains a native boundary" do
+    install(project())
+    :ok = Mondek.FlappingPolicy.save("observe", 0)
+
+    for {h, t} <- Enum.with_index(~w(WARN OK WARN OK WARN OK)) do
+      now = DateTime.add(at(), t)
+      time = Monitoring.iso(now)
+
+      r =
+        measurement(h, t + 1, %{"evaluated_at" => time, "started_at" => time})
+        |> put_in(["results", Access.at(0), "source_at"], time)
+
+      assert disposition(ingest(r, now)) == "current"
+
+      if t == 4 do
+        for o <- Repo.all(from o in Occurrence, where: o.inserted_at == ^now) do
+          Mondek.NotificationWorker.begin_attempt(o.id, now)
+        end
+      end
+    end
+
+    assert run() > 0
+
+    [[id]] =
+      Repo.query!(
+        "SELECT event_id::text FROM notification_decision_work WHERE evidence->>'purpose'='flapping_recovery'"
+      ).rows
+
+    assert %{
+             policy_choices: %{"status" => "not_compared", "reason" => "flapping_recovery"},
+             comparison: [
+               %{actions: [%{"status" => "not_compared", "reason" => "flapping_recovery"}]}
+             ]
+           } = NotificationComparison.report(id)
+  end
+
   test "no project creates no comparison work" do
     ingest(measurement("CRIT"))
     assert Repo.aggregate(Occurrence, :count) == 2
