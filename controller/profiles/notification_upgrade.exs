@@ -4,7 +4,7 @@
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_upgrade.exs
 defmodule NotificationUpgrade do
   import ExUnit.Assertions
-  alias Mondek.{Release, Repo}
+  alias Mondek.{Monitoring, Release, Repo}
 
   def verify do
     :test = Mix.env()
@@ -44,6 +44,7 @@ defmodule NotificationUpgrade do
       {:ok, _, _} =
         Ecto.Migrator.with_repo(Repo, fn _ ->
           assert history() == saved
+          verify_monitoring_members()
 
           for {id, identity} <- expected do
             assert [identity] ==
@@ -195,7 +196,8 @@ defmodule NotificationUpgrade do
         ])
       end
 
-    facts ++
+    seed_monitoring_members() ++
+      facts ++
       boundaries ++
       [
         message(shared, "resolved", 2, %{}, ["condition", condition, "closure", "closure", nil]),
@@ -203,6 +205,77 @@ defmodule NotificationUpgrade do
         message(gap, "firing", 2, %{}, ["monitoring", loss, "2", "failure", nil]),
         message(gap, "resolved", 3, %{}, ["monitoring", loss, "3", "closure", nil])
       ]
+  end
+
+  defp seed_monitoring_members do
+    since = ~U[2026-12-14 08:00:00.123456Z]
+    timestamp = Monitoring.iso(since)
+    gap = Ecto.UUID.bingenerate()
+    incident = Ecto.UUID.bingenerate()
+    details = %{"key" => "live", "coverage_id" => "live"}
+    member = Map.merge(details, %{"since_at" => timestamp, "ready_at" => timestamp})
+
+    Repo.insert_all("monitoring_gaps", [
+      %{
+        key: "live",
+        identity: gap,
+        scope_key: "coverage:fixture",
+        details: details,
+        notice_revision: 2,
+        since_at: DateTime.to_naive(since),
+        ready_at: DateTime.to_naive(since)
+      }
+    ])
+
+    Repo.insert_all("monitoring_incidents", [
+      %{
+        id: incident,
+        scope_key: "coverage:fixture",
+        scope_kind: "coverage",
+        source_id: "fixture",
+        label: "Coverage",
+        opened_at: DateTime.to_naive(since),
+        active_gap_ids: [gap],
+        attention_revision: 2,
+        member_snapshot: [member],
+        member_count: 1
+      }
+    ])
+
+    # The still-live gap also appears in an older, truncated firing. Its
+    # presence cannot establish the complete membership of that notice.
+    older =
+      for i <- 1..99 do
+        %{member | "key" => "old-#{i}", "coverage_id" => "old-#{i}"}
+      end
+
+    for {revision, snapshot, count} <- [{1, [member | older], 101}, {2, [member], 1}] do
+      message(
+        %{monitoring_incident_id: incident},
+        "firing",
+        revision,
+        %{"member_snapshot" => snapshot, "member_count" => count},
+        ["monitoring", incident, to_string(revision), "failure", nil]
+      )
+    end
+  end
+
+  defp verify_monitoring_members do
+    [[gap, incident, member, occurrence]] =
+      Repo.query!("""
+      SELECT g.identity, i.id, i.member_snapshot[1], o.id
+      FROM monitoring_incidents i JOIN monitoring_gaps g ON g.identity = ANY(i.active_gap_ids)
+      JOIN occurrences o ON o.monitoring_incident_id=i.id
+      WHERE i.status='open' AND o.attention_revision=2
+      """).rows
+
+    assert [[gap, incident, member, nil]] ==
+             Repo.query!(
+               "SELECT gap_id, incident_id, member, evidence FROM monitoring_interruptions"
+             ).rows
+
+    assert [[occurrence, gap, 1]] ==
+             Repo.query!("SELECT occurrence_id, gap_id, position FROM monitoring_notice_members").rows
   end
 
   defp message(owner, kind, revision, payload, expected) do
@@ -215,7 +288,7 @@ defmodule NotificationUpgrade do
         attention_revision: revision,
         payload: payload,
         destination: "mailto:test@example.invalid",
-        status: "superseded",
+        status: if(Map.has_key?(payload, "member_snapshot"), do: "pending", else: "superseded"),
         inserted_at: NaiveDateTime.utc_now()
       })
 
