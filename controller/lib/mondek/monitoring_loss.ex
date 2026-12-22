@@ -10,6 +10,7 @@ defmodule Mondek.MonitoringLoss do
     Monitoring,
     MonitoringGap,
     MonitoringMembership,
+    NotificationEvent,
     NotificationObligation,
     MonitoringIncident,
     Assignment,
@@ -435,7 +436,7 @@ defmodule Mondek.MonitoringLoss do
         MonitoringMembership.admit!(incident, query, ids)
 
         if Mondek.NotificationDelivery.enabled?(),
-          do: occurrence!(incident, "firing", at, nil, ids, true)
+          do: plan_notices!(incident, ids, at, true)
 
       count > 0 ->
         changed = episode.active_gap_ids != ids
@@ -522,23 +523,52 @@ defmodule Mondek.MonitoringLoss do
     )
 
     if Mondek.NotificationDelivery.enabled?() do
-      target = Mondek.NotificationDelivery.active_target()
-
-      # The saved scope remains useful for audit after a hold ends.
-      group? =
-        incident.acknowledgement_scope == "episode" or
-          not Monitoring.acknowledgement_active?(incident, at)
-
-      opening =
-        if group?,
-          do: MonitoringMembership.coalesce(incident, target, at)
-
-      if opening do
-        MonitoringMembership.link!(opening, ids, :coalesced)
-      else
-        batch!(incident, ids, at, target, group?)
-      end
+      plan_notices!(incident, ids, at, false)
     end
+  end
+
+  defp plan_notices!(incident, ids, at, opening?) do
+    # The saved scope remains useful for audit after a hold ends.
+    group? =
+      incident.acknowledgement_scope == "episode" or
+        not Monitoring.acknowledgement_active?(incident, at)
+
+    plans =
+      for target <- Mondek.NotificationDelivery.active_targets() do
+        existing =
+          if group? and not opening?,
+            do: MonitoringMembership.coalesce(incident, target, at)
+
+        {target, existing}
+      end
+
+    # Read a bounded snapshot only once, and only for a new message.
+    snapshot =
+      cond do
+        opening? ->
+          incident
+
+        Enum.any?(plans, fn {_, existing} -> is_nil(existing) end) ->
+          batch_snapshot(incident, ids, at)
+
+        true ->
+          nil
+      end
+
+    outcomes =
+      Enum.flat_map(plans, fn {target, existing} ->
+        if existing do
+          MonitoringMembership.link!(existing, ids, :coalesced)
+          for id <- ids, do: {target, :covered, "coalesced", id, existing}
+        else
+          notice = occurrence!(snapshot, "firing", at, target, ids, group?)
+          for id <- ids, do: {target, :created, "interruption", id, notice}
+        end
+      end)
+
+    # Each new interruption is admitted exactly once. Use one stable member
+    # of this admission as its key, independent of later split revisions.
+    NotificationEvent.record!("monitoring", incident.id, "loss:" <> Enum.min(ids), at, outcomes)
   end
 
   # Only an unattempted notice can be replaced when a selection divides
@@ -559,7 +589,7 @@ defmodule Mondek.MonitoringLoss do
                 o.status == "pending",
             where: is_nil(o.transport_expires_at) or o.transport_expires_at > ^at,
             where: fragment("NOT EXISTS (SELECT 1 FROM attempts WHERE occurrence_id=?)", o.id),
-            order_by: o.attention_revision
+            order_by: [o.attention_revision, o.id]
         )
 
       groups = MonitoringMembership.groups(active_gaps(incident, at), pending)
@@ -575,8 +605,15 @@ defmodule Mondek.MonitoringLoss do
             updated =
               Monitoring.change(owner, %{attention_revision: owner.attention_revision + 2})
 
-            batch!(%{owner | attention_revision: owner.attention_revision + 1}, held, at, notice)
-            batch!(updated, free, at, notice)
+            for {revision, members} <- [
+                  {owner.attention_revision + 1, held},
+                  {updated.attention_revision, free}
+                ] do
+              snapshot = batch_snapshot(%{owner | attention_revision: revision}, members, at)
+              child = occurrence!(snapshot, "firing", at, notice, members, false)
+              NotificationEvent.split!(notice, child, members)
+            end
+
             updated
 
           _ ->
@@ -588,18 +625,10 @@ defmodule Mondek.MonitoringLoss do
     end
   end
 
-  defp batch!(incident, ids, at, target, opening? \\ false) do
+  defp batch_snapshot(incident, ids, at) do
     query = active_gaps(incident, at)
     snapshot = Repo.all(from g in query, where: g.identity in ^ids, limit: @snapshot_limit)
-
-    occurrence!(
-      %{incident | member_snapshot: Enum.map(snapshot, &member/1), member_count: length(ids)},
-      "firing",
-      at,
-      target,
-      ids,
-      opening?
-    )
+    %{incident | member_snapshot: Enum.map(snapshot, &member/1), member_count: length(ids)}
   end
 
   defp refresh_deferrals!(query, at) do
@@ -658,10 +687,20 @@ defmodule Mondek.MonitoringLoss do
     if Mondek.NotificationDelivery.enabled?() do
       originals = Mondek.NotificationOwnership.attempted(:monitoring_incident_id, incident.id)
 
-      for original <- originals do
-        {snapshot, ids} = terminal_members(incident, original)
-        occurrence!(snapshot, "resolved", at, original, ids, false)
-      end
+      outcomes =
+        Enum.flat_map(originals, fn original ->
+          {snapshot, ids} = terminal_members(incident, original)
+          notice = occurrence!(snapshot, "resolved", at, original, ids, false)
+
+          # Legacy attempts cannot prove exact interruption membership.
+          if ids == [] do
+            [{original, :created, "legacy_closure", incident.id, notice}]
+          else
+            for id <- ids, do: {original, :created, "closure", id, notice}
+          end
+        end)
+
+      NotificationEvent.record!("monitoring", incident.id, "closed", at, outcomes)
     end
   end
 
@@ -753,7 +792,7 @@ defmodule Mondek.MonitoringLoss do
     }
 
     successor = insert_message!(snapshot, "firing", at, previous, ids, previous)
-    NotificationObligation.transfer!(previous, successor)
+    NotificationObligation.transfer!(previous, successor, ids)
     discard_stale_members!(previous, incident, ids)
     successor
   end
@@ -762,6 +801,7 @@ defmodule Mondek.MonitoringLoss do
     notice = insert_message!(incident, kind, at, original, ids, nil)
     if opening?, do: MonitoringMembership.open!(notice)
     Monitoring.enqueue_notification!(notice)
+    notice
   end
 
   defp insert_message!(incident, kind, at, original, ids, previous) do
