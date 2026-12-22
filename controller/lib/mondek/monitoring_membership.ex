@@ -112,28 +112,29 @@ defmodule Mondek.MonitoringMembership do
     first =
       from o in NotificationOwnership.for_recipient(Occurrence, NotificationOwnership.key(target)),
         where: o.monitoring_incident_id == ^incident.id and o.kind == "firing",
-        order_by: [asc: o.attention_revision, desc: o.message_version],
-        limit: 1,
-        select: %{id: o.id, status: o.status}
-
-    Repo.one(
-      from o in subquery(first),
+        # Skip unlinked legacy messages but retain the retired opening as
+        # a split marker after its last interruption has been discarded.
         where:
-          o.status != "superseded" and
+          o.status == "superseded" or
             fragment(
               "EXISTS (SELECT FROM monitoring_notice_members m WHERE m.occurrence_id=?)",
               o.id
             ),
-        select: o.id
-    )
+        order_by: [asc: o.attention_revision, desc: o.message_version],
+        limit: 1,
+        select: %{id: o.id, status: o.status}
+
+    Repo.one(from o in subquery(first), where: o.status != "superseded", select: o.id)
   end
 
   # A coalesced link can gate a live opening, but it never established
   # terminal ownership. Drop ended interruptions with no remaining claim.
   def discard_ended!(incident, ids) do
+    scope = from i in MonitoringInterruption, where: i.incident_id == ^incident.id
+    ended = if ids == :all, do: scope, else: from(i in scope, where: i.gap_id in ^ids)
+
     Repo.delete_all(
-      from i in MonitoringInterruption,
-        where: i.incident_id == ^incident.id and i.gap_id in ^ids,
+      from i in ended,
         where:
           fragment(
             """
@@ -150,27 +151,41 @@ defmodule Mondek.MonitoringMembership do
 
   def retire_empty!(incident, ids) do
     # Exhausted work has no remaining worker to retire it.
-    Repo.update_all(
-      from(o in Occurrence,
-        where:
-          o.monitoring_incident_id == ^incident.id and o.kind == "firing" and
-            o.status in ["pending", "retrying", "delivering", "exhausted"],
-        where:
-          fragment(
-            """
-            NOT EXISTS (SELECT FROM monitoring_notice_members m WHERE m.occurrence_id=? AND m.gap_id=ANY(?))
-            AND (EXISTS (SELECT FROM monitoring_notice_members m WHERE m.occurrence_id=?)
-              OR NOT EXISTS (SELECT FROM monitoring_gaps g WHERE g.identity=ANY(?) AND g.notice_revision=?))
-            """,
-            o.id,
-            type(^ids, {:array, Ecto.UUID}),
-            o.id,
-            type(^ids, {:array, Ecto.UUID}),
-            o.attention_revision
-          )
-      ),
-      set: [status: "superseded"]
-    )
+    {_, retired} =
+      Repo.update_all(
+        from(o in Occurrence,
+          select: o.id,
+          where:
+            o.monitoring_incident_id == ^incident.id and o.kind == "firing" and
+              o.status in ["pending", "retrying", "delivering", "exhausted"],
+          where:
+            fragment(
+              """
+              NOT EXISTS (SELECT FROM monitoring_notice_members m WHERE m.occurrence_id=? AND m.gap_id=ANY(?))
+              AND (EXISTS (SELECT FROM monitoring_notice_members m WHERE m.occurrence_id=?)
+                OR NOT EXISTS (SELECT FROM monitoring_gaps g WHERE g.identity=ANY(?) AND g.notice_revision=?))
+              """,
+              o.id,
+              type(^ids, {:array, Ecto.UUID}),
+              o.id,
+              type(^ids, {:array, Ecto.UUID}),
+              o.attention_revision
+            )
+        ),
+        set: [status: "superseded"]
+      )
+
+    # Earlier recoveries were retained while the last member was still live.
+    if retired != [] do
+      ended =
+        Repo.all(
+          from m in MonitoringNoticeMember,
+            where: m.occurrence_id in ^retired and not is_nil(m.position),
+            select: m.gap_id
+        )
+
+      discard_ended!(incident, ended)
+    end
   end
 
   def record_restoration!(gap, evidence) do

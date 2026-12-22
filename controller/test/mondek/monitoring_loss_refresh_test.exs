@@ -163,6 +163,38 @@ defmodule Mondek.MonitoringLossRefreshTest do
     assert Repo.aggregate(Occurrence, :count) == 1
   end
 
+  test "a legacy opening does not prevent subsequent exact work from coalescing" do
+    original = opening("OK")
+    Repo.delete_all(MonitoringNoticeMember)
+    sample(@readiness, "UNKNOWN", 2, 7)
+    assert {:ok, _} = MonitoringLoss.reconcile(time(13))
+    next = Repo.one!(from o in Occurrence, where: o.id != ^original.id)
+    sample(@backlog, "UNKNOWN", 2, 14)
+    assert {:ok, _} = MonitoringLoss.reconcile(time(20))
+    assert Repo.aggregate(Occurrence, :count) == 2
+
+    assert Repo.aggregate(
+             from(m in MonitoringNoticeMember, where: m.occurrence_id == ^next.id),
+             :count
+           ) == 2
+  end
+
+  test "retiring the last pending member releases earlier recoveries too" do
+    original = opening("OK")
+    on_exit(fn -> Application.put_env(:mondek, :webhook_url, original.destination) end)
+    Application.put_env(:mondek, :webhook_url, original.destination <> "/other")
+    sample(@readiness, "UNKNOWN", 2, 7)
+    sample(@backlog, "UNKNOWN", 2, 7)
+    assert {:ok, _} = MonitoringLoss.reconcile(time(13))
+    other = Repo.one!(from o in Occurrence, where: o.id != ^original.id)
+    sample(@readiness, "OK", 3, 14)
+    assert Repo.aggregate(Mondek.MonitoringInterruption, :count) == 3
+    sample(@backlog, "OK", 3, 15)
+    assert Repo.reload!(other).status == "superseded"
+    assert Repo.aggregate(Mondek.MonitoringInterruption, :count) == 1
+    assert Repo.one!(MonitoringNoticeMember).occurrence_id == original.id
+  end
+
   test "an unlinked legacy snapshot cannot be replaced from the remaining live gaps" do
     original = opening("UNKNOWN")
     Repo.delete_all(MonitoringNoticeMember)
