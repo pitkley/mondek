@@ -4,6 +4,12 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
   @moduledoc false
   alias MondekWeb.API.Schemas, as: S
 
+  defp block_selector do
+    keys = ~w(runner_id source_id check_key output_key)a
+    output = S.record(Map.new(keys, &{&1, S.string()}), keys)
+    %OpenApiSpex.Schema{oneOf: [output, S.string()]}
+  end
+
   def request do
     names = S.array(S.string())
 
@@ -30,7 +36,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
           loss_overrides: S.array(S.object()),
           recipients: S.array(recipient),
           operator: operator,
-          intentional_blocks: names,
+          intentional_blocks: S.array(block_selector()),
           mappings: S.array(S.record(mapping, [:id, :recipient, :match])),
           routes: S.array(S.record(route, ~w(id recipient priority match destinations)a))
         },
@@ -87,6 +93,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
     row =
       S.record(%{
         scope: S.string(),
+        block_selector: block_selector(),
         selector: S.object(),
         status: S.string(),
         open: S.nullable(S.object()),
@@ -126,7 +133,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
         blocked: S.integer(),
         missed_immediate: S.integer(),
         excluded: S.integer(),
-        unknown_blocks: names,
+        unknown_blocks: S.array(block_selector()),
         conflicts: S.array(names),
         rows: S.array(row),
         rules: S.array(rule)

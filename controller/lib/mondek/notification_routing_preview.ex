@@ -6,6 +6,7 @@ defmodule Mondek.NotificationRoutingPreview do
   outside the recipient projections. Never copy a stream, payload, incident
   title or shared condition summary into an action.
   """
+  alias Mondek.NotificationProject
   alias Mondek.NotificationUrgency, as: Urgency
 
   @dynamic ~w(impact_key severity urgency)
@@ -51,7 +52,7 @@ defmodule Mondek.NotificationRoutingPreview do
       end)
 
     conflicts = possible_ties(project.routes)
-    ids = MapSet.new(scopes, & &1.id)
+    ids = MapSet.new(scopes, &NotificationProject.block_selector/1)
 
     %{
       page: page,
@@ -76,7 +77,8 @@ defmodule Mondek.NotificationRoutingPreview do
     mappings = Enum.filter(project.mappings, &matches?(fact, &1["match"]))
     routes = Enum.filter(project.routes, &matches?(fact, Map.drop(&1["match"], @dynamic)))
     recipients = mappings |> Enum.map(& &1["recipient"]) |> Enum.uniq() |> Enum.sort()
-    excluded = MapSet.member?(project.blocks, scope.id)
+    block = NotificationProject.block_selector(scope)
+    excluded = MapSet.member?(project.blocks, block)
     {choices, marks, warnings} = preferences(project, fact, recipients, scope.impacts)
     marks = Enum.reduce(mappings, marks, &MapSet.put(&2, {&1["id"], :winner}))
 
@@ -136,6 +138,7 @@ defmodule Mondek.NotificationRoutingPreview do
 
     row = %{
       scope: scope.id,
+      block_selector: block,
       selector: fact,
       warnings: warnings,
       status: status,
