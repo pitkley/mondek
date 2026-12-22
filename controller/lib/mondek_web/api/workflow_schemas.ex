@@ -364,7 +364,6 @@ defmodule MondekWeb.API.WorkflowSchemas do
           %{
             stream_id: S.uuid(),
             coverage_id: S.string(),
-            since_at: S.time(),
             label: S.string(),
             source_at: S.time(),
             generation: S.integer(),
