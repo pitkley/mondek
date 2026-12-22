@@ -118,14 +118,30 @@ defmodule Mondek.FlapDelivery do
               targets
           end
 
-        episode(
-          stream,
-          incident,
-          kind,
-          event,
-          mode,
-          Enum.uniq_by(targets, &NotificationOwnership.key/1)
-        )
+        # Sustain freezes the boundary. A new failure follows the active endpoint.
+        # Combine them only when the active endpoint already owns the boundary.
+        targets = Enum.uniq_by(targets, &NotificationOwnership.key/1)
+
+        active_key = NotificationOwnership.key(active)
+
+        separate_failure? =
+          is_map(deferred) and kind in ["firing", "update"] and
+            not Enum.any?(
+              targets,
+              &(NotificationOwnership.key(&1) == active_key)
+            )
+
+        cond do
+          separate_failure? and event == :started ->
+            episode(stream, incident, kind, event, mode, targets, [active])
+
+          separate_failure? ->
+            episode(stream, incident, kind, event, mode, targets) ++
+              ordinary(incident, kind, [active])
+
+          true ->
+            episode(stream, incident, kind, event, mode, targets)
+        end
     end
   end
 
@@ -142,7 +158,7 @@ defmodule Mondek.FlapDelivery do
       else: %{"episode_id" => id}
   end
 
-  defp episode(stream, incident, kind, event, mode, targets) do
+  defp episode(stream, incident, kind, event, mode, targets, failures \\ []) do
     state = episode_state(stream)
 
     owner =
@@ -160,10 +176,15 @@ defmodule Mondek.FlapDelivery do
         end
 
     if owner do
+      deliveries = Enum.map(targets, &{&1, event}) ++ Enum.map(failures, &{&1, nil})
+
       {plans, state} =
-        Enum.map_reduce(targets, state, fn target, state ->
+        Enum.map_reduce(deliveries, state, fn {target, boundary}, state ->
           key = NotificationOwnership.key(target)
-          {notice, entry} = decide(stream, owner, kind, event, mode, recipient(state, key), key)
+
+          {notice, entry} =
+            decide(stream, owner, kind, boundary, mode, recipient(state, key), key)
+
           plan = if notice, do: {owner, elem(notice, 0), elem(notice, 1), target}
           {plan, put_recipient(state, key, entry)}
         end)
