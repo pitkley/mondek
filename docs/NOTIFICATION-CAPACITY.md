@@ -4,7 +4,7 @@
 
 Use independent Oban queues. Keep four slots for the single active destination, two for deliverable historical work, one for paused or unavailable deliveries and one dedicated to case reconciliation. The last two queues perform no receiver I/O. Separating them lets expired case acknowledgements end while blocked deliveries wait for rechecks. Both native and case batch sends use the receiver's capacity. Oban owns execution, retry and rescue. The scheduler signals the queues of the actual jobs it releases.
 
-File mode starts a bounded producer for each listed inactive entry, even with no waiting jobs, because a later closure may be owed. Slots are assigned by sorted inactive IDs at each startup. Handover reassigns jobs by frozen identity before the new controller admits delivery. For future fan-out, use two slots per active destination when several are active. Retain four for a sole active destination and allow two per draining endpoint with outstanding work. Requalify those limits with real multi-destination transactions before enabling them. A saturated destination can still delay itself. Limits apply per controller.
+File mode starts a bounded producer for each listed inactive entry, even with no waiting jobs, because a later closure may be owed. Slots are assigned by sorted inactive IDs at each startup. Handover reassigns jobs by frozen identity before the new controller admits delivery. The qualification profile uses two slots per active destination when several are active. Retain four for a sole active destination and allow two per draining endpoint with outstanding work. In file mode, at most four delivery transactions can check out connections at once. The limit is smaller for pools below eight connections. This leaves room for ingestion while workers serialize on a case lock. A saturated destination can still delay itself. Limits apply per controller.
 
 ## Local measurements
 
@@ -54,6 +54,36 @@ The barrier releases all stalled calls together. At 32 or more calls every recei
 
 The admission profile queues 2,000 native jobs, waits for a verified hold, then enqueues reconciliation of an expired case acknowledgement. With a removed webhook the case job reached selection in 12.3 ms. With delivery off it took 7.5 ms. In both local runs the acknowledgement ended with 1,997 deliveries still queued. These are individual samples. A dedicated queue removes competition for slots, while database locks and other case jobs can still delay reconciliation.
 
-## Targets for the next qualification
+## Qualification targets
 
-With a running scheduler and free capacity at the healthy destination, aim for a first call within 250 ms of eligibility under the timed workload and within two seconds of enqueue for the cold backlog. Exclude held, retry-delayed and abandoned jobs from these targets. For the synchronized release workload require zero ingestion errors, per-run p95 ingestion below 50 ms and p95 checkout wait below 5 ms. Accept up to twice the four-slot drain time for a slow endpoint allocated two slots. One reporter and a database round trip after each simulated delivery did not saturate the pool. Treat the 34-slot limit as provisional. Repeat with concurrent reporters, actual fan-out and case locks. Check for measurable checkout contention against an idle baseline and increase offered load if necessary before drawing conclusions about pool capacity. Keep the four-slot single-destination behavior.
+With a running scheduler and free capacity at the healthy destination, aim for a first call within 250 ms of eligibility under the timed workload and within two seconds of enqueue for the cold backlog. Exclude held, retry-delayed and abandoned jobs from these targets. For the synchronized release workload require zero ingestion errors, per-run p95 ingestion below 50 ms and p95 checkout wait below 5 ms. Accept up to twice the four-slot drain time for a slow endpoint allocated two slots. The earlier synthetic comparison did not saturate the pool. Keep the four-slot single-destination behavior.
+
+## Fan-out with real case locks
+
+The [fan-out profile](../controller/profiles/notification_fanout.exs) uses a temporary PostgreSQL database with 12 connections, independent runner assignments, real ingestion, Oban workers and a loopback webhook. Two incidents in one case generate 32 jobs for 16 endpoints. The draining workload switches to one active endpoint before adding two more incidents, filling four active slots and two each for 15 retired destinations. All receiver calls wait at a barrier and resume together. The separate control and case queues each have one slot. The idle baseline runs the same reporters and producers without receiver work. The shared baseline puts five calls through a single four-slot receiver.
+
+An initial run allowed every delivery transaction to check out a connection before waiting for its case lock. With one reporter and 32 receiver calls in flight, p95 ingestion reached 84.4 ms and checkout 39.0 ms. With four reporters and 34 calls they reached 62.4 and 52.3 ms. Bounding admission and receipt transactions independently of HTTP concurrency removed that pool bottleneck at the target workload.
+
+Each reporter attempts one upload every 100 ms and waits for completion. Achieved rates count starts over the common observation interval. Short sample windows can produce rates slightly above nominal. Latencies below are whole-run p95 in milliseconds. Activation measures total query time for shared generation checks within an upload, including database round trips. It is not a measurement of lock wait alone. The JSON output includes individual timings and separate summaries before eligibility, while requests start and stall, and after simultaneous release.
+
+| Workload | Offered/s | Achieved/s | Ingestion | Checkout | Activation |
+|---|---:|---:|---:|---:|---:|
+| Idle | 10 | 9.9 | 36.31 | 0.11 | 1.52 |
+| Shared | 10 | 10.0 | 34.06 | 0.12 | 1.45 |
+| Isolated | 10 | 10.1 | 29.67 | 0.13 | 1.43 |
+| Active | 10 | 9.9 | 34.07 | 0.09 | 1.37 |
+| Draining | 10 | 10.0 | 30.26 | 0.13 | 1.31 |
+| Idle | 40 | 39.5 | 14.60 | 0.08 | 0.63 |
+| Shared | 40 | 39.1 | 17.56 | 0.07 | 0.70 |
+| Active | 40 | 39.4 | 23.32 | 0.09 | 0.84 |
+| Draining | 40 | 39.2 | 18.38 | 0.05 | 0.78 |
+| Idle | 120 | 118.6 | 12.49 | 0.03 | 0.59 |
+| Active | 120 | 118.8 | 10.78 | 0.04 | 0.46 |
+| Idle | 240 | 237.6 | 16.35 | 0.04 | 0.56 |
+| Draining | 240 | 237.0 | 56.00 | 15.05 | 0.75 |
+
+All 3,599 uploads in this run succeeded. At the original 10 uploads/s and the four-reporter 40 uploads/s comparison, both synchronized workloads met the whole-run ingestion and checkout targets. Short windows varied. At 10 uploads/s with 32 slots, ingestion p95 reached 68.1 ms during the barrier even though the full run measured 34.1 ms. The longest wait from making cold work runnable to reaching the receiver was 1.25 seconds on the shared queue and 329 ms across the synchronized workloads at these rates.
+
+The isolated test stalled both slots on one endpoint, verified both HTTP 503 responses on another remained retryable and then released a second job on a healthy endpoint. It reached the loopback server in 25.7 ms while the first endpoint was still stalled. This measures a warm job from eligibility through HTTP arrival. The separate admission profile exercises scheduler deadlines.
+
+At 24 reporters the 34-slot run exceeded both targets. Checkout p95 before, during and after release was 39.27, 4.83 and 5.64 ms respectively. Contention already existed before release and varies across runs, so these numbers do not establish a general saturation threshold. Keep the 34 network slots with bounded database transactions for the measured normal workload. Recheck under representative sustained traffic before relying on higher rates. This profile covers local native webhook delivery with case ownership, not production network latency or maximum throughput.

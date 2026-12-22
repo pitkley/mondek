@@ -40,6 +40,22 @@ defmodule NotificationIngestion do
 
   # Ecto emits the transaction checkout in the calling process. Exclude all
   # queue workers, and never report missing instrumentation as zero wait.
+  def checkout(
+        _,
+        times,
+        %{query: "SELECT generation,file_revision FROM notification_activation FOR SHARE"},
+        pid
+      )
+      when pid == self() do
+    Process.put(
+      :activation_ns,
+      Process.get(:activation_ns, 0) +
+        System.convert_time_unit(times.query_time, :native, :nanosecond)
+    )
+
+    checkout(nil, times, %{}, pid)
+  end
+
   def checkout(_, %{queue_time: wait}, _, pid) when pid == self() do
     Process.put(__MODULE__, Process.get(__MODULE__, 0) + wait)
   end
@@ -83,12 +99,14 @@ defmodule NotificationIngestion do
     }
 
     envelope = Map.put(runner, "reports", [report])
+    Process.delete(:activation_ns)
     Process.delete(__MODULE__)
     {us, error} = :timer.tc(fn -> ingest(envelope) end)
     wait = Process.delete(__MODULE__)
 
     %{
       started_at: now,
+      activation_ms: (Process.delete(:activation_ns) || 0) / 1_000_000,
       latency_ms: us / 1000,
       checkout_ms: if(wait, do: System.convert_time_unit(wait, :native, :nanosecond) / 1_000_000),
       error: error || if(is_nil(wait), do: "missing_checkout")
