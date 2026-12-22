@@ -89,6 +89,7 @@ defmodule Mondek.NotificationProject do
   defp recipient!(row) do
     fields!(row, ~w(id fallback destinations interrupting))
     id = Urgency.id!(row["id"])
+    if id == "default", do: fail!("Recipient default is reserved for installation delivery")
     destinations = list!(row["destinations"], 1..16, "destinations")
     Enum.each(destinations, &Urgency.id!/1)
     distinct!(destinations, "destination")
