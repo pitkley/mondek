@@ -12016,6 +12016,585 @@
         ]
       }
     },
+    "/api/v1/notification-project/preview": {
+      "post": {
+        "callbacks": {},
+        "deprecated": false,
+        "description": "Read-only operator review against current inventory and file destinations. Pass review_token across pages. No activation or delivery.",
+        "operationId": "previewNotificationProject",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "manifest": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "defaults": {
+                        "additionalProperties": true,
+                        "type": "object"
+                      },
+                      "intentional_blocks": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "loss_overrides": {
+                        "items": {
+                          "additionalProperties": true,
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "mappings": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "match": {
+                              "additionalProperties": true,
+                              "type": "object"
+                            },
+                            "recipient": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "recipient",
+                            "match"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "operator": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "destination": {
+                            "type": "string"
+                          },
+                          "recipient": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "recipient",
+                          "destination"
+                        ],
+                        "type": "object"
+                      },
+                      "overrides": {
+                        "items": {
+                          "additionalProperties": true,
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "recipients": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "destinations": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "fallback": {
+                              "type": "string"
+                            },
+                            "id": {
+                              "type": "string"
+                            },
+                            "interrupting": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "destinations",
+                            "fallback"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "routes": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "destinations": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "id": {
+                              "type": "string"
+                            },
+                            "match": {
+                              "additionalProperties": true,
+                              "type": "object"
+                            },
+                            "priority": {
+                              "type": "integer"
+                            },
+                            "protected": {
+                              "type": "boolean"
+                            },
+                            "recipient": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "recipient",
+                            "priority",
+                            "match",
+                            "destinations"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "version": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "recipients",
+                      "operator",
+                      "mappings",
+                      "routes"
+                    ],
+                    "type": "object"
+                  },
+                  "page": {
+                    "type": "integer"
+                  },
+                  "review_token": {
+                    "type": "string"
+                  },
+                  "work_page": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "manifest"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "Operation input. Reviewed and runner semantics are enforced by the domain context.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "blocked": {
+                      "type": "integer"
+                    },
+                    "changed_destinations": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "conflict_count": {
+                      "type": "integer"
+                    },
+                    "conflicts": {
+                      "items": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "type": "array"
+                    },
+                    "delivery_enabled": {
+                      "type": "boolean"
+                    },
+                    "excluded": {
+                      "type": "integer"
+                    },
+                    "excluded_evidence": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "existing_work": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "file_active": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "file_mode": {
+                      "type": "boolean"
+                    },
+                    "missed_immediate": {
+                      "type": "integer"
+                    },
+                    "missing_destinations": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "mounted_active": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "mounted_revision": {
+                      "nullable": true,
+                      "type": "integer"
+                    },
+                    "mounted_status": {
+                      "type": "string"
+                    },
+                    "operator_notice": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "page": {
+                      "type": "integer"
+                    },
+                    "page_size": {
+                      "type": "integer"
+                    },
+                    "proposed_selection": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "review_token": {
+                      "type": "string"
+                    },
+                    "revision": {
+                      "type": "integer"
+                    },
+                    "rows": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "actions": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "conflicts": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "destinations": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "evidence_scope": {
+                                  "nullable": true,
+                                  "type": "string"
+                                },
+                                "exact_case_eligible": {
+                                  "type": "boolean"
+                                },
+                                "held_destinations": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "hypothetical_impact": {
+                                  "type": "boolean"
+                                },
+                                "impact_key": {
+                                  "nullable": true,
+                                  "type": "string"
+                                },
+                                "preference": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "origin": {
+                                      "type": "string"
+                                    },
+                                    "priority": {
+                                      "type": "integer"
+                                    },
+                                    "rule_id": {
+                                      "type": "string"
+                                    },
+                                    "urgency": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "type": "object"
+                                },
+                                "protected": {
+                                  "type": "boolean"
+                                },
+                                "reason": {
+                                  "nullable": true,
+                                  "type": "string"
+                                },
+                                "recipient": {
+                                  "type": "string"
+                                },
+                                "recovery_if_attempted": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "rule_id": {
+                                  "nullable": true,
+                                  "type": "string"
+                                },
+                                "severity": {
+                                  "nullable": true,
+                                  "type": "string"
+                                },
+                                "status": {
+                                  "type": "string"
+                                }
+                              },
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "excluded_recipients": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "mapping_ids": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "missed_immediate": {
+                            "type": "integer"
+                          },
+                          "open": {
+                            "additionalProperties": true,
+                            "nullable": true,
+                            "type": "object"
+                          },
+                          "reason": {
+                            "nullable": true,
+                            "type": "string"
+                          },
+                          "scope": {
+                            "type": "string"
+                          },
+                          "selector": {
+                            "additionalProperties": true,
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "warnings": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "rules": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "recipient": {
+                            "nullable": true,
+                            "type": "string"
+                          },
+                          "selector": {
+                            "additionalProperties": true,
+                            "type": "object"
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "type": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "running_revision": {
+                      "nullable": true,
+                      "type": "integer"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "transitions": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "trust": {
+                      "type": "string"
+                    },
+                    "unknown_blocks": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "valid": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "valid",
+                    "revision",
+                    "review_token",
+                    "rows",
+                    "rules"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Notification project preview",
+        "tags": [
+          "Notifications"
+        ]
+      }
+    },
     "/api/v1/configuration/rules/preview": {
       "post": {
         "callbacks": {},

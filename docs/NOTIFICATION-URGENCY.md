@@ -2,6 +2,8 @@
 
 **Preview only · not active.** Try a proposed policy against sample observations without starting the controller, reading its database or loading private destinations. The preview sends nothing. It cannot change a check, acknowledgement, queue, delivery obligation or existing [destination selection](NOTIFICATION-DESTINATIONS.md).
 
+For a review using actual publishers and named receivers, see the [notification project preview](NOTIFICATION-PROJECT.md).
+
 ## Run the examples
 
 From the repository root in the [development environment](../DEVELOPMENT.md), run the following commands. Compile first if redirecting the JSON report to a file so that build messages stay out of the report.

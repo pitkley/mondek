@@ -1,0 +1,137 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule MondekWeb.API.NotificationProjectSchemas do
+  @moduledoc false
+  alias MondekWeb.API.Schemas, as: S
+
+  def request do
+    names = S.array(S.string())
+
+    recipient =
+      S.record(
+        %{id: S.string(), destinations: names, fallback: S.string(), interrupting: names},
+        ~w(id destinations fallback)a
+      )
+
+    operator =
+      S.record(%{recipient: S.string(), destination: S.string()}, [:recipient, :destination])
+
+    mapping = %{id: S.string(), recipient: S.string(), match: S.object()}
+
+    route =
+      Map.merge(mapping, %{priority: S.integer(), destinations: names, protected: S.boolean()})
+
+    manifest =
+      S.record(
+        %{
+          version: S.integer(),
+          defaults: S.object(),
+          overrides: S.array(S.object()),
+          loss_overrides: S.array(S.object()),
+          recipients: S.array(recipient),
+          operator: operator,
+          intentional_blocks: names,
+          mappings: S.array(S.record(mapping, [:id, :recipient, :match])),
+          routes: S.array(S.record(route, ~w(id recipient priority match destinations)a))
+        },
+        ~w(version recipients operator mappings routes)a
+      )
+
+    S.record(
+      %{manifest: manifest, page: S.integer(), work_page: S.integer(), review_token: S.string()},
+      [:manifest]
+    )
+  end
+
+  def response do
+    names = S.array(S.string())
+    string = S.nullable(S.string())
+    revision = S.nullable(S.integer())
+
+    rule =
+      S.record(%{
+        id: S.string(),
+        type: S.string(),
+        selector: S.object(),
+        recipient: string,
+        status: S.string()
+      })
+
+    preference =
+      S.record(%{
+        urgency: S.string(),
+        origin: S.string(),
+        rule_id: S.string(),
+        priority: S.integer()
+      })
+
+    action =
+      S.record(%{
+        recipient: S.string(),
+        severity: string,
+        impact_key: string,
+        evidence_scope: string,
+        hypothetical_impact: S.boolean(),
+        preference: preference,
+        status: S.string(),
+        reason: string,
+        conflicts: names,
+        destinations: names,
+        rule_id: string,
+        protected: S.boolean(),
+        held_destinations: names,
+        recovery_if_attempted: names,
+        exact_case_eligible: S.boolean()
+      })
+
+    row =
+      S.record(%{
+        scope: S.string(),
+        selector: S.object(),
+        status: S.string(),
+        open: S.nullable(S.object()),
+        reason: string,
+        mapping_ids: names,
+        warnings: names,
+        excluded_recipients: names,
+        missed_immediate: S.integer(),
+        actions: S.array(action)
+      })
+
+    S.record(
+      %{
+        status: S.string(),
+        valid: S.boolean(),
+        revision: S.integer(),
+        review_token: S.string(),
+        trust: S.string(),
+        delivery_enabled: S.boolean(),
+        file_mode: S.boolean(),
+        running_revision: revision,
+        file_active: names,
+        proposed_selection: names,
+        missing_destinations: names,
+        mounted_revision: revision,
+        mounted_active: names,
+        excluded_evidence: names,
+        conflict_count: S.integer(),
+        mounted_status: S.string(),
+        changed_destinations: names,
+        operator_notice: S.object(),
+        transitions: S.object(),
+        existing_work: S.object(),
+        page: S.integer(),
+        page_size: S.integer(),
+        total: S.integer(),
+        blocked: S.integer(),
+        missed_immediate: S.integer(),
+        excluded: S.integer(),
+        unknown_blocks: names,
+        conflicts: S.array(names),
+        rows: S.array(row),
+        rules: S.array(rule)
+      },
+      ~w(status valid revision review_token rows rules)a
+    )
+  end
+end

@@ -1,0 +1,155 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationProjectPreview do
+  @moduledoc """
+  Stateless operator review. File I/O and rule evaluation run outside database
+  transactions. No activation, scheduling, synthetic probes or transport I/O.
+  """
+  alias Mondek.{
+    NotificationActivation,
+    NotificationDelivery,
+    NotificationDestinations,
+    NotificationProject,
+    NotificationReviewInventory,
+    NotificationRoutingPreview
+  }
+
+  @salt "notification-project-preview-v1"
+
+  def review(%{"manifest" => manifest} = request) do
+    project = NotificationProject.compile!(manifest)
+    page = page!(request, "page")
+    work_page = page!(request, "work_page")
+    file = Application.get_env(:mondek, :notification_destinations)
+    mounted = mounted_file()
+
+    with {:ok, inventory} <- NotificationReviewInventory.read(work_page) do
+      build(project, manifest, inventory, file, mounted, page, request["review_token"])
+    end
+  rescue
+    error in ArgumentError -> {:error, {:invalid, Exception.message(error)}}
+  end
+
+  defp page!(request, field) do
+    page = Map.get(request, field, 1)
+    unless page in 1..1_000_000, do: raise(ArgumentError, "Invalid page")
+    page
+  end
+
+  defp mounted_file do
+    if System.get_env("MONDEK_NOTIFICATION_CONFIG_FILE") not in [nil, ""] do
+      file = NotificationDestinations.runtime!(System.get_env())
+
+      case NotificationActivation.preview(file) do
+        {:ok, _} -> file
+        _ -> :invalid
+      end
+    end
+  rescue
+    ArgumentError -> :invalid
+  end
+
+  defp identity(file) when is_map(file) do
+    %{
+      revision: file.revision,
+      active: file.active_ids,
+      endpoints: NotificationActivation.endpoint_identities(file)
+    }
+  end
+
+  defp identity(_), do: %{revision: nil, active: [], endpoints: %{}}
+
+  defp build(project, manifest, inventory, file, mounted, page, token) do
+    current = identity(file)
+    candidate = identity(mounted)
+    enabled = NotificationDelivery.enabled?()
+    # The first project revision stays zero until reviewed activation exists.
+    # Work inspection is a separate live page and cannot authorize a replay.
+    state =
+      {0, manifest, inventory.scopes, inventory.generation, current, candidate,
+       mounted == :invalid, enabled}
+
+    digest = :crypto.hash(:sha256, :erlang.term_to_binary(state, [:deterministic]))
+
+    if valid?(token, digest) do
+      available = MapSet.new(Map.keys(current.endpoints))
+      review = NotificationRoutingPreview.evaluate(project, inventory.scopes, available, page)
+      missing = (Map.keys(project.endpoints) -- Map.keys(current.endpoints)) |> Enum.sort()
+
+      changed =
+        if mounted do
+          Enum.filter(project.selected, fn id ->
+            candidate.endpoints[id] == nil or candidate.endpoints[id] != current.endpoints[id]
+          end)
+        else
+          []
+        end
+
+      operator = project.operator["destination"]
+
+      issues =
+        review.blocked + length(Enum.uniq(missing ++ changed)) + review.conflict_count +
+          length(review.unknown_blocks)
+
+      valid =
+        issues == 0 and is_map(file) and
+          mounted != :invalid
+
+      report =
+        Map.merge(review, %{
+          status: "Preview only · not active",
+          valid: valid,
+          revision: 0,
+          review_token: token || Phoenix.Token.sign(MondekWeb.Endpoint, @salt, digest),
+          trust:
+            "Installation and source IDs are reported by trusted clients. An impersonating client can bypass this boundary.",
+          delivery_enabled: enabled,
+          file_mode: is_map(file),
+          running_revision: current.revision,
+          file_active: current.active,
+          proposed_selection: project.selected,
+          missing_destinations: missing,
+          mounted_revision: candidate.revision,
+          mounted_active: candidate.active,
+          mounted_status: mounted_status(mounted, changed),
+          changed_destinations: changed,
+          operator_notice: %{
+            recipient: project.operator["recipient"],
+            destination: operator,
+            available: operator not in missing,
+            mounted_available:
+              mounted != nil and operator not in changed and operator not in missing,
+            issue_count: issues,
+            sent: false
+          },
+          excluded_evidence: ~w(other_scopes case_labels shared_counts private_payloads),
+          transitions: %{
+            held: "Recheck eligibility after controls end. No release in preview.",
+            restored:
+              "Follow attempted receivers only, subject to current disclosure. Never redirect.",
+            timing: "Direct when eligible. Protected and Immediate actions bypass exact cases."
+          },
+          existing_work: inventory.work
+        })
+
+      {:ok, report}
+    else
+      {:error,
+       {:conflict,
+        "The project, inventory or receiver state changed or the review expired. Preview again."}}
+    end
+  end
+
+  defp valid?(nil, _), do: true
+
+  defp valid?(token, digest) when is_binary(token) do
+    Phoenix.Token.verify(MondekWeb.Endpoint, @salt, token, max_age: 900) == {:ok, digest}
+  end
+
+  defp valid?(_, _), do: false
+
+  defp mounted_status(nil, _), do: "not_configured"
+  defp mounted_status(:invalid, _), do: "invalid"
+  defp mounted_status(_, []), do: "compatible"
+  defp mounted_status(_, _), do: "changed"
+end

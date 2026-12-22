@@ -9,6 +9,12 @@ defmodule MondekWeb.API.V1.NotificationsController do
   def open_api_operation(:retry_notification),
     do: MondekWeb.API.Contract.operation(:retry_notification)
 
+  def open_api_operation(:notification_project_preview),
+    do: MondekWeb.API.Contract.operation(:notification_project_preview)
+
+  def notification_project_preview(conn, params),
+    do: respond(conn, Mondek.NotificationProjectPreview.review(params))
+
   def notifications(conn, params),
     do:
       reply(

@@ -65,6 +65,7 @@ defmodule MondekWeb.API.Contract do
     do:
       Map.get(
         %{
+          notification_project_preview: "previewNotificationProject",
           checks: "listResults",
           check: "getResult",
           evidence: "listResultEvidence",
@@ -92,6 +93,10 @@ defmodule MondekWeb.API.Contract do
 
   defp summary(action),
     do: action |> Atom.to_string() |> String.replace("_", " ") |> String.capitalize()
+
+  defp description(:notification_project_preview),
+    do:
+      "Read-only operator review against current inventory and file destinations. Pass review_token across pages. No activation or delivery."
 
   defp description(:observations),
     do:
@@ -351,6 +356,9 @@ defmodule MondekWeb.API.Contract do
 
       :observations ->
         S.ref("ObservationEnvelope")
+
+      :notification_project_preview ->
+        MondekWeb.API.NotificationProjectSchemas.request()
 
       :maintenance_project_plan ->
         S.record(%{manifest: S.ref("MaintenanceProjectManifest"), base_revision: S.string()}, [
