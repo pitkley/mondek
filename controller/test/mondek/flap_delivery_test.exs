@@ -23,6 +23,11 @@ defmodule Mondek.FlapDeliveryTest do
   end
 
   defp sample(health, second, impacts \\ []) do
+    now = upload(health, second, impacts)
+    Repo.one(from o in Occurrence, where: o.inserted_at == ^now and not is_nil(o.incident_id))
+  end
+
+  defp upload(health, second, impacts) do
     now = DateTime.add(at(), second, :second)
     time = Monitoring.iso(now)
 
@@ -32,7 +37,7 @@ defmodule Mondek.FlapDeliveryTest do
 
     r = if impacts == [], do: r, else: put_in(r, ["results", Access.at(0), "impacts"], impacts)
     assert disposition(ingest(r, now)) == "current"
-    Repo.one(from o in Occurrence, where: o.inserted_at == ^now and not is_nil(o.incident_id))
+    now
   end
 
   defp deliver(o) do
@@ -102,10 +107,104 @@ defmodule Mondek.FlapDeliveryTest do
       assert disposition(ingest(r, DateTime.add(at(), t))) == "current"
     end
 
-    destinations =
+    ends = Repo.all(from o in Occurrence, where: o.kind == "flapping_ended")
+    assert length(ends) == 2
+
+    assert Map.new(ends, &{&1.destination, &1.payload["flapping"]["suppressed_count"]}) ==
+             %{first.destination => 3, second_url => 2}
+  end
+
+  test "legacy pending state follows its only known endpoint and never the replacement" do
+    first = start_flapping()
+    stream = Repo.get!(ResultStream, first.payload["stream_id"])
+
+    legacy =
+      Map.merge(Map.drop(stream.flap_delivery, ["recipients"]), %{
+        "pending_start" => first.incident_id,
+        "pending_revision" => first.attention_revision,
+        "suppressed" => 2
+      })
+
+    Monitoring.change(stream, %{flap_delivery: legacy})
+    assert Mondek.FlapDelivery.coverage(legacy)["suppressed"] == 2
+    Application.put_env(:mondek, :webhook_url, first.destination <> "/other")
+    assert Mondek.FlapDelivery.coverage(legacy) == %{}
+    assert sample("CRIT", 5).payload["flapping"]["event"] == "active"
+    Application.put_env(:mondek, :webhook_url, first.destination)
+    assert sample("WARN", 6).payload["flapping"]["event"] == "started"
+    assert Mondek.FlapDelivery.coverage(legacy) == %{}
+  end
+
+  test "a pending start and its late acceptance stay with the original recipient" do
+    first = start_flapping()
+    Application.put_env(:mondek, :webhook_url, first.destination <> "/other")
+    second = sample("CRIT", 5)
+    assert second.payload["flapping"]["event"] == "active"
+    Mondek.FlapDelivery.accepted!(first)
+
+    assert Mondek.FlapDelivery.coverage(
+             Repo.get!(ResultStream, first.payload["stream_id"]).flap_delivery
+           ) == %{}
+
+    deliver(second)
+    suppressed(sample("OK", 6))
+    suppressed(sample("CRIT", 7))
+  end
+
+  test "each recipient must accept new impact and late receipts cannot erase it" do
+    first = start_flapping()
+    deliver(first)
+    impacts = [%{"key" => "writes", "label" => "Writes blocked"}]
+    second = first.destination <> "/second"
+    Application.put_env(:mondek, :webhook_url, second)
+    deliver(sample("WARN", 5, impacts))
+    now = upload("OK", 6, [])
+
+    recoveries =
+      Repo.all(from o in Occurrence, where: o.inserted_at == ^now and not is_nil(o.incident_id))
+
+    assert length(recoveries) == 2
+    Enum.each(recoveries, &suppressed/1)
+    Application.put_env(:mondek, :webhook_url, first.destination)
+    deliver(sample("WARN", 7, impacts))
+    Mondek.FlapDelivery.accepted!(first)
+    suppressed(sample("OK", 8))
+    suppressed(sample("WARN", 9, impacts))
+    Application.put_env(:mondek, :webhook_url, first.destination <> "/third")
+    for t <- 3700..3710, do: upload("WARN", t, impacts)
+    ends = Repo.all(from o in Occurrence, where: o.kind == "flapping_ended")
+    assert length(ends) == 3
+
+    assert Map.new(ends, &{&1.destination, &1.payload["flapping"]["suppressed_count"]}) ==
+             %{first.destination => 3, second => 1, (first.destination <> "/third") => 0}
+  end
+
+  test "a healthy start on an older incident retains ownership through pruning" do
+    start_flapping()
+    healthy = sample("OK", 5)
+    deliver(healthy)
+    incident = Repo.get!(Incident, healthy.incident_id)
+
+    Monitoring.change(incident, %{
+      status: "closed",
+      closure_reason: "measured_recovery",
+      closed_at: DateTime.add(at(), 5),
+      closing_observation_id: incident.latest_observation_id
+    })
+
+    Application.put_env(:mondek, :webhook_url, healthy.destination <> "/second")
+    second = sample("WARN", 6)
+    deliver(second)
+    Repo.delete_all(Oban.Job)
+    future = 40 * 86_400
+    assert {:ok, _} = Mondek.RetentionSweeper.sweep(DateTime.add(at(), future))
+    assert Repo.get(Incident, healthy.incident_id)
+    for t <- future..(future + 2), do: upload("WARN", t, [])
+
+    ends =
       Repo.all(from o in Occurrence, where: o.kind == "flapping_ended", select: o.destination)
 
-    assert Enum.sort(destinations) == Enum.sort([first.destination, second_url])
+    assert Enum.sort(ends) == Enum.sort([healthy.destination, second.destination])
   end
 
   test "a recovery keeps the attempted destination across a configuration edit" do
@@ -612,11 +711,16 @@ defmodule Mondek.FlapDeliveryTest do
     next = sample("WARN", 6)
     Mondek.FlapDelivery.accepted!(old)
 
-    assert Repo.get_by!(ResultStream, result_key: "capacity").flap_delivery["pending_revision"] ==
+    assert Mondek.FlapDelivery.coverage(
+             Repo.get_by!(ResultStream, result_key: "capacity").flap_delivery
+           )["pending_revision"] ==
              next.attention_revision
 
     deliver(next)
-    refute Repo.get_by!(ResultStream, result_key: "capacity").flap_delivery["pending_start"]
+
+    refute Mondek.FlapDelivery.coverage(
+             Repo.get_by!(ResultStream, result_key: "capacity").flap_delivery
+           )["pending_start"]
   end
 
   test "observe delivers a recovery still pending when stability returns" do

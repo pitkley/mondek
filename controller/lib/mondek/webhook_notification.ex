@@ -253,17 +253,17 @@ defmodule Mondek.WebhookNotification do
 
   defp bounded(value, limit), do: String.slice(value || "", 0, limit)
 
-  def snapshot(payload, label, summary, measured_health) do
+  def active_address() do
     config = Application.fetch_env!(:mondek, :webhook)
     destination = Map.fetch!(config.destinations, config.active)
     public_url = Application.get_env(:mondek, :public_url) || MondekWeb.Endpoint.url()
 
-    snapshot_for(payload, label, summary, measured_health, %{
+    %{
       "template" => destination.template,
       "public_url" => public_url,
       "destination_id" => config.active,
       "destination_hash" => fingerprint(destination.url)
-    })
+    }
   end
 
   def snapshot_for(payload, label, summary, measured_health, address) do

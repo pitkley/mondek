@@ -1014,24 +1014,12 @@ defmodule Mondek.Monitoring do
   # A raw stability boundary cannot claim a severity while sustain is pending.
   defp transition(_, nil, _, _, stream, _, event) do
     if Mondek.NotificationDelivery.enabled?() and Mondek.FlappingPolicy.mode() != "observe" do
-      change(stream, %{
-        flap_delivery: Map.put(stream.flap_delivery, "deferred", Atom.to_string(event))
-      })
+      Mondek.FlapDelivery.defer(stream, event)
     end
   end
 
   defp transition(a, health, o, at, stream, definition, event) do
-    {deferred, state} = Map.pop(stream.flap_delivery, "deferred")
-    stream = if deferred, do: change(stream, %{flap_delivery: state}), else: stream
-
-    event =
-      event ||
-        case deferred do
-          "started" -> :started
-          "ended" -> :ended
-          nil -> nil
-        end
-
+    {stream, event, deferred} = Mondek.FlapDelivery.take_deferred(stream, event)
     {incident, kind} = reduce_incident(a, health, o, at, stream, definition)
 
     if Mondek.NotificationDelivery.enabled?() do
@@ -1044,13 +1032,17 @@ defmodule Mondek.Monitoring do
 
       originals = Enum.uniq_by(originals ++ legacy, &Mondek.NotificationOwnership.key/1)
 
-      case Mondek.FlapDelivery.plan(stream, incident, kind, event, legacy != []) do
-        nil ->
-          :ok
-
-        {owner, notice, flap} ->
-          targets = if originals == [], do: [nil], else: originals
-          for original <- targets, do: occurrence(owner, notice, o, at, flap, original)
+      for {owner, notice, flap, target} <-
+            Mondek.FlapDelivery.plan(
+              stream,
+              incident,
+              kind,
+              event,
+              originals,
+              deferred,
+              legacy != []
+            ) do
+        occurrence(owner, notice, o, at, flap, target)
       end
     end
   end
