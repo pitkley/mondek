@@ -356,7 +356,7 @@ test('500 delegated checks can be reviewed and saved together without concealing
   }
   await page.goto(`/results/${failed[0].id}/full`);
   await expect(page.getByRole('link', {name:'View incident',exact:true})).toHaveCount(0);
-  const selectedResponse = await request.get(`/api/v1/results/${failed[0].id}`);
+  const selectedResponse = await request.get(`/api/v1/results/${failed[0].id}/inspection`);
   expect(selectedResponse.ok()).toBeTruthy();
   const selected = (await selectedResponse.json().then(unpackAPI)).stream;
   expect(selected.current.confirmed_generation).toBe(restoredVersions.find((saved) => saved.id === selected.assignment_id).target_generation);
