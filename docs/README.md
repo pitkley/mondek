@@ -34,6 +34,7 @@ Start with [operations and bounds](OPERATIONS.md), [check inventory](CHECK-INVEN
 | Investigate gaps or lost monitoring | [Missing measurements](MEASUREMENT-INVESTIGATION.md), [coverage](COVERAGE.md) and [monitoring-loss notifications](MONITORING-LOSS.md) |
 | Configure named email and webhook receivers | [Private destination file](NOTIFICATION-DESTINATIONS.md) |
 | Inspect runners and delivery attempts | [Runners and notifications](RUNNERS-AND-NOTIFICATIONS.md) and [email setup](EMAIL-NOTIFICATIONS.md) and [webhooks/Teams](WEBHOOK-NOTIFICATIONS.md) |
+| Review recipient access and routing against inventory | [Notification project preview](NOTIFICATION-PROJECT.md) |
 | Try notification urgency rules offline | [Preview urgency with example facts and recipients](NOTIFICATION-URGENCY.md) |
 | Acknowledge incidents or plan notification windows | [Acknowledgements](ACKNOWLEDGEMENTS.md), [maintenance](MAINTENANCE.md) and [repeating maintenance](RECURRING-MAINTENANCE.md) |
 | Retire or replace an observer | [Observer lifecycle](OBSERVER-LIFECYCLE.md) |

@@ -549,6 +549,9 @@ defmodule MondekWeb.API.Schemas do
         :inventory ->
           ref("InventoryReceipt")
 
+        :notification_project_preview ->
+          MondekWeb.API.NotificationProjectSchemas.response()
+
         :schema_migration_preview ->
           MondekWeb.API.SchemaMigrationSchemas.response()
 

@@ -86,6 +86,20 @@ defmodule Mondek.NotificationActivation do
     end)
   end
 
+  @doc false
+  def endpoint_identities(file) do
+    Map.new(file.destinations, fn
+      {id, %{type: :webhook, url: url}} ->
+        {id, %{"webhook" => Mondek.WebhookNotification.fingerprint(url)}}
+
+      {id, %{type: :smtp, to: mailbox}} ->
+        {id,
+         %{
+           "smtp" => NotificationOwnership.key(%{destination: "mailto:" <> mailbox, payload: %{}})
+         }}
+    end)
+  end
+
   defp validate(nil, nil, _, _), do: {:ok, {nil, %{}, %{}}}
 
   defp validate(nil, previous, _, _),
@@ -96,18 +110,7 @@ defmodule Mondek.NotificationActivation do
   defp validate(:invalid, _, _, _), do: {:error, "Invalid notification file"}
 
   defp validate(file, previous, routing, owners) do
-    endpoints =
-      Map.new(file.destinations, fn
-        {id, %{type: :webhook, url: url}} ->
-          {id, %{"webhook" => Mondek.WebhookNotification.fingerprint(url)}}
-
-        {id, %{type: :smtp, to: mailbox}} ->
-          {id,
-           %{
-             "smtp" =>
-               NotificationOwnership.key(%{destination: "mailto:" <> mailbox, payload: %{}})
-           }}
-      end)
+    endpoints = endpoint_identities(file)
 
     # Preserve the canonical representation of existing single selections.
     selection =

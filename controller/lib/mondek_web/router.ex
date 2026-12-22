@@ -188,6 +188,11 @@ defmodule MondekWeb.Router do
     post "/configuration/bulk/status", API.V1.ConfigurationController, :bulk_status
     get "/runners", API.V1.RunnersController, :runners
     get "/runners/:id", API.V1.RunnersController, :runner
+
+    post "/notification-project/preview",
+         API.V1.NotificationsController,
+         :notification_project_preview, log: false
+
     get "/notifications", API.V1.NotificationsController, :notifications
     get "/notifications/:id", API.V1.NotificationsController, :notification
     get "/assignments/:id", API.V1.AssignmentsController, :assignment
