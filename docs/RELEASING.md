@@ -12,7 +12,7 @@ devenv shell -- python scripts/release.py build-sdk \
   --tag v0.0.17 --output .local/release/0.0.17
 ```
 
-The output directory must be new. The command builds wheel/sdist, rebuilds a wheel from that sdist, compares all wheel file contents, checks distribution metadata and records SHA256SUMS/sdk-build.json. The rebuilt wheel is verification evidence; the original qualified wheel/sdist are the distribution pair. This does not replace typing, notices, installed-project or controller qualification.
+The output directory must be new. The command builds wheel/sdist, rewrites the uv source archive using UTF-8 POSIX pax headers for PyPI, rebuilds a wheel from that sdist, compares all wheel file contents, checks distribution metadata and records SHA256SUMS/sdk-build.json. The rebuilt wheel is verification evidence; the original qualified wheel/sdist are the distribution pair. This does not replace typing, notices, installed-project or controller qualification.
 
 Build and test a controller image locally using the normal Dockerfile. Qualify the exact prepared SDK wheel with that image:
 

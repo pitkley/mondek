@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
 import subprocess
+import tarfile
 import tomllib
 import zipfile
 import urllib.request
@@ -52,6 +55,25 @@ def wheel_contents(path: Path) -> dict[str, bytes]:
         return {name: archive.read(name) for name in archive.namelist()}
 
 
+def normalize_sdist(path: Path) -> None:
+    """Write the uv-built SDK as a reproducible UTF-8 POSIX pax archive."""
+    buffer = io.BytesIO()
+    with (
+        tarfile.open(path, "r:gz") as source,
+        gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0) as compressed,
+        tarfile.open(
+            fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT, encoding="utf-8"
+        ) as target,
+    ):
+        for member in source:
+            if member.type not in (tarfile.DIRTYPE, tarfile.REGTYPE, tarfile.AREGTYPE):
+                raise ValueError(f"Unexpected SDK archive entry: {member.name}")
+            target.addfile(
+                member, source.extractfile(member) if member.isfile() else None
+            )
+    path.write_bytes(buffer.getvalue())
+
+
 def build_sdk(output: Path, contract: dict[str, str]) -> None:
     # A new directory avoids accidentally promoting leftovers from another build.
     output.mkdir(parents=True, exist_ok=False)
@@ -61,6 +83,7 @@ def build_sdk(output: Path, contract: dict[str, str]) -> None:
     )
     wheel = next(output.glob("*.whl"))
     sdist = next(output.glob("*.tar.gz"))
+    normalize_sdist(sdist)
     rebuilt = output / "rebuilt"
     subprocess.run(
         ["uv", "build", str(sdist), "--wheel", "--out-dir", str(rebuilt)], check=True
