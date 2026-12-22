@@ -1,7 +1,7 @@
 # Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.WebhookNotification do
-  @moduledoc "One active webhook destination, with immutable non-secret delivery snapshots."
+  @moduledoc "Webhook destinations with immutable non-secret delivery snapshots."
   alias Mondek.NotificationTemplate
   @max_body 262_144
   @max_config 65_536

@@ -1,6 +1,6 @@
 # Named notification destinations
 
-Use a private JSON file when switching between named SMTP and webhook receivers. Exactly one destination receives new notifications. Other listed destinations can finish their own work, including a closure owed long after the previous attempt. Adding an inactive receiver does not send anything to it.
+Use a private JSON file to send the same notifications to one or more named SMTP and webhook receivers. All active destinations serve one audience. Choose receivers whose users can see the same incident evidence. Other listed destinations can finish their own work, including a closure owed long after the previous attempt. Adding an inactive receiver does not send anything to it.
 
 Existing [SMTP](EMAIL-NOTIFICATIONS.md) and [webhook](WEBHOOK-NOTIFICATIONS.md) installations can keep their current settings. The file is optional until first activation. Plan the switch before adopting it because subsequent enabled restarts require a valid file.
 
@@ -39,17 +39,32 @@ For example, after replacing the example addresses, this file selects email and 
 }
 ```
 
-Use 1–16 distinct entries, including inactive ones. Each needs an ID of 1–64 ASCII letters, digits, hyphens or underscores and a nonblank label of at most 128 characters. Use a single ID in `active`. Duplicate JSON keys, unknown fields, duplicate mailboxes and equivalent webhook addresses are rejected. Keep URLs, headers and credentials private.
+Use 1–16 distinct entries, including inactive ones. Each needs an ID of 1–64 ASCII letters, digits, hyphens or underscores and a nonblank label of at most 128 characters. List one or more distinct configured IDs in `active`. Order has no effect. Duplicate JSON keys, unknown fields, duplicate mailboxes and equivalent webhook addresses are rejected. Keep URLs, headers and credentials private.
 
 - SMTP requires `host`, `from` and `to`. Supply one bare address for each mailbox. The defaults are port 25 and `plain`. Use `starttls` or `tls` for authenticated delivery and supply both `username` and `password`. See [email notifications](EMAIL-NOTIFICATIONS.md).
 - Webhooks require an HTTPS URL, with HTTP allowed for loopback testing. Optional fields are `headers`, `template` and `cacertfile`. File paths resolve relative to the JSON file. See [webhook notifications](WEBHOOK-NOTIFICATIONS.md) for header restrictions and templates.
 - Both transports accept `timeout_ms` from 1,000 through 30,000, defaulting to 10,000.
 
+## Test and enable a second receiver
+
+1. Keep the existing receiver active and add the new one as inactive. Increase the revision and restart. In **Notifications → Destination tests**, inspect the running revision and the active and inactive IDs. **Validate file** checks the mounted file against activation rules without changing routing or contacting receivers. Validation cannot verify connectivity. To check a proposed edit on a file-configured controller, mount the edited file and validate before restarting.
+2. Select **Send test** beside the new ID and confirm. This makes one real request using the running settings for that destination, even if the file has since changed. Expect a **Mondek test** email or a synthetic webhook with no incident evidence. Webhook templates must preserve the test marker in a JSON value. A test can trigger downstream automation. Check the receiver before retrying an uncertain result.
+3. Review **Recent tests**. Operators share the same history. Mondek shows the latest ten admissions and retains up to 1,000 with actor, destination ID, time and outcome. An interrupted send can remain unconfirmed. Tests have no automatic retries and consume no incident attempts. While paused you can validate but cannot send. Allow ten seconds between tests across the installation and one minute per destination.
+4. To send new alerts to both receivers, set `"active": ["oncall-mail", "operations"]` and increase the revision again. Validate and restart. Each receiver has its own queue, attempt budget and delivery history. Adding a receiver does not replay old alerts. Removing an ID from the active list leaves it available for outstanding work if it remains in the file.
+
+## Diagnose partial delivery
+
+Open a notification from the list, incident or result. **Delivery across destinations** shows the intended receivers for that event. A retry, split or replacement does not add another receiver. A destination counts as delivered once all required pieces have been accepted. Prior coverage is shown separately. For example, **1 of 3 delivered · 1 covered · 1 retrying** means only one receiver has accepted new delivery and one still needs work. Earlier records with unknown intent omit the ratio.
+
+Expand a receiver to see the action, remaining attempts, timing and recent attempts. A paused installation needs delivery resumed. A blocked receiver needs its original settings restored before the deadline. An expired message will not resume. A failed or interrupted attempt may still have reached the receiver, so a later recovery can go there even if the original message expired. Acknowledging an incident does not confirm delivery.
+
+The [HTTP API](API-ROUTES.md) includes `delivery_events` on notification rows. `GET /api/v1/notifications/{id}` expands each event into destinations with up to eight recent messages per destination and five attempts per message. Check `more_messages` and `more_attempts` for truncated history. The event totals use all required messages.
+
 ## Revisions and ownership
 
 Start with a positive integer revision. Increase it when changing IDs, receiver addresses, transport type or active selection. To select the webhook in the example, set `active` to `["operations"]` and increase `revision` to 2. Existing messages keep their original destination. A lower revision or changed routing under the same revision fails enabled startup. To roll back, restore the previous content with a higher revision, such as 3.
 
-Keep the same revision for a label edit, header or credential rotation, relay change with the same mailbox, timeout change or reordering. The database tracks the file revision, selected ID, endpoint fingerprints and retained mailbox ownership. The private file remains the source of connection settings.
+Keep the same revision for a label edit, header or credential rotation, relay change with the same mailbox, timeout change or reordering. The database tracks the file revision, selected IDs, endpoint fingerprints and retained mailbox ownership. The private file remains the source of connection settings.
 
 - Preserve existing webhook IDs and exact URLs during adoption. The ID and URL fingerprint jointly identify the destination. Changing a token in the URL changes identity. To drain an old endpoint, keep its original entry inactive and give the replacement a different ID.
 - Include each exact historical email recipient you still intend to reach. File mode never sends unlisted mail through another relay. Old mail binds by mailbox. New mail also records the permanent ID. Keep that ID while the mailbox has retained ownership, including after removal and re-addition. An assignment conflict names the original ID.

@@ -16,7 +16,9 @@ Migration `20261222170000` creates one activation record. Existing installations
 
 ## Notification event history
 
-Migration `20261222190000` adds delivery events, their destination and fact outcomes, and links to occurrence versions. It creates empty tables. Earlier notifications retain their IDs, message content, retries, case reservations and recovery obligations. Historical recipient intent is unknown. Listing another endpoint never creates a historical alert or transfers an old recovery. Production configuration continues to require one active destination.
+Migration `20261222190000` adds delivery events, their destination and fact outcomes, and links to occurrence versions. It creates empty tables. Earlier notifications retain their IDs, message content, retries, case reservations and recovery obligations. Historical recipient intent is unknown. Listing another endpoint never creates a historical alert or transfers an old recovery. Legacy settings and files selecting one receiver continue to work.
+
+Migration `20261222210000` creates the bounded operator test audit table. It sends nothing. To enable multiple active destinations, follow the [validation and test procedure](NOTIFICATION-DESTINATIONS.md#test-and-enable-a-second-receiver). Before reverting to a single-destination build, account for outstanding work on all receivers and restore a compatible file and database together.
 
 Before upgrading, back up PostgreSQL and the private routing file together. Restore both when reverting to a build that cannot maintain event links. Restoring a database cannot undo receiver calls. Reconcile any ambiguous sends before resuming workers.
 

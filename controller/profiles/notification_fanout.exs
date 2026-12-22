@@ -106,7 +106,7 @@ defmodule NotificationFanoutProfile do
     )
 
     File.chmod!(path, 0o600)
-    config = NotificationDestinations.load!(path, nil, :qualification)
+    config = NotificationDestinations.load!(path)
     Application.put_env(:mondek, :notification_destinations, config)
     Application.put_env(:mondek, :webhook, config.webhook)
     if Process.whereis(Repo), do: :ignore = NotificationActivation.start_link([])
