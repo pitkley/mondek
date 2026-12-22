@@ -14,6 +14,48 @@ defmodule Mondek.NotificationUrgencyPreviewTest do
   defp sample, do: @scenario |> File.read!() |> Jason.decode!()
   defp project, do: @policy |> File.read!() |> Jason.decode!()
 
+  test "loss rules and facts require textual installation UUIDs" do
+    for invalid <- ["east", "1234567890123456", String.duplicate("x", 36)] do
+      policy = put_in(project(), ["loss_overrides", Access.at(0), "runner_id"], invalid)
+
+      scenario = %{
+        sample()
+        | "facts" => [%{"id" => "gap", "runner_id" => invalid, "recipients" => ["database"]}]
+      }
+
+      assert_raise ArgumentError, ~r/installation UUID/, fn ->
+        Simulation.preview!(policy, sample())
+      end
+
+      assert_raise ArgumentError, ~r/installation UUID/, fn ->
+        Simulation.preview!(project(), scenario)
+      end
+    end
+  end
+
+  test "Immediate WARN warns on escalation unless CRIT is also Immediate" do
+    fact = %{hd(sample()["facts"]) | "severity" => "CRIT", "recipients" => ["on-call"]}
+    scenario = %{sample() | "facts" => [fact]}
+
+    for {crit, path} <- [
+          {"routine", "routine"},
+          {"unspecified", "fallback"},
+          {"immediate", "immediate"}
+        ] do
+      policy = %{"version" => 1, "defaults" => %{"warn" => "immediate", "crit" => crit}}
+
+      assert [%{"warnings" => warnings, "routes" => [%{path: ^path}]}] =
+               Simulation.preview!(policy, scenario).facts
+
+      if crit == "immediate" do
+        assert warnings == []
+      else
+        assert [warning] = warnings
+        assert warning =~ "stop retrying"
+      end
+    end
+  end
+
   test "the runnable example explains every fact and recipient, with no change to dispatch" do
     result = capture_io(fn -> Preview.run([@policy, @scenario]) end) |> Jason.decode!()
     assert result["status"] == "Preview only · not active"

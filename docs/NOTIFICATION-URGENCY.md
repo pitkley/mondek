@@ -23,7 +23,7 @@ Look up each fact by `id`. Health facts show both resolved `fields`, the winning
 | --- | --- |
 | `backup-overdue` | CRIT inherits Routine from `daily-backups`. Both teams receive mail in the simulation. |
 | `restore-warning` | The same shared condition also has a WARN. The output override chooses Immediate. Database and On-call have separate paging paths. |
-| `restore-critical` | CRIT still uses the broader check override. A warning explains why a failed WARN page could stop retrying on escalation. |
+| `restore-critical` | CRIT still uses the broader check override. The preview warns whenever WARN is Immediate and CRIT is Routine or unspecified. A failed WARN page may stop retrying on escalation. |
 | `lost-last-backup` | The overdue CRIT gains a qualified impact. Only On-call has a matching paging example. Its urgency preference stays Routine and its path changes to `duty-page`. |
 | `east-missing` | The runner loss override selects an Immediate page without a health verdict. |
 | `audit` | Explicit unspecified selects only On-call’s own direct fallback. |
@@ -36,7 +36,7 @@ Use integer `version` 1. The optional `defaults` object accepts `warn`, `crit` a
 
 - In `overrides`, give each rule an `id`, a signed 32-bit integer `priority`, an exact `source_id`, an expanded `check_key` and at least one of `warn` or `crit`. Add `output_key` to narrow the match. The same key matches across runners. A base name never matches a derived environment by prefix.
 - Resolve WARN and CRIT separately. For each field start with unspecified, then apply the installation default, simulated source check, simulated source output and finally the highest numeric priority matching override that specifies that field. A broad controller override can win over an output. Specificity and rule order never break ties. Overlapping top priorities fail even for outputs absent from the sample.
-- In `loss_overrides`, give each rule an `id`, `priority`, `loss` and exactly one of `runner_id` or `coverage_source_id`. An optional `recipient` narrows the match. The same priority rules apply. Loss inherits only from `defaults.loss`.
+- In `loss_overrides`, give each rule an `id`, `priority`, `loss` and exactly one of `runner_id` or `coverage_source_id`. In both files, `runner_id` must be the runner installation UUID. A display label such as `east` is invalid. The example uses an invented UUID. An optional `recipient` narrows the match. The same priority rules apply. Loss inherits only from `defaults.loss`.
 - Use stable rule IDs unique across both arrays. Rule, example fact, condition, recipient and destination IDs accept 1–64 ASCII letters, digits, underscores or hyphens.
 
 ## Write a scenario

@@ -26,6 +26,6 @@
     }
   ],
   "loss_overrides": [
-    {"id": "east-offline", "priority": 10, "runner_id": "east", "loss": "immediate"}
+    {"id": "east-offline", "priority": 10, "runner_id": "41c9ee22-9179-4ba5-a6c8-d762673b5eda", "loss": "immediate"}
   ]
 }
