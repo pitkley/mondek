@@ -342,6 +342,39 @@ defmodule Mondek.NotificationComparison do
     |> Enum.sort_by(&{&1["fact_id"], &1["recipient"]})
   end
 
+  # Monitoring interruptions share one scope. Group only after disclosure
+  # filtering, preserving supporter, deadline and reason. A whole-row hold
+  # can reuse the immutable IDs already stored on that decision's actions.
+  defp compact_holds(gates, count) do
+    {specific, common} = Enum.split_with(gates, &Map.has_key?(&1, :fact))
+
+    grouped =
+      specific
+      |> Enum.group_by(&Map.delete(&1, :fact), & &1.fact)
+      |> Enum.map(fn
+        {gate, [id]} -> Map.put(gate, :fact, id)
+        {gate, ids} when length(ids) == count -> Map.put(gate, :all_facts, true)
+        {gate, ids} -> Map.put(gate, :fact_ids, ids)
+      end)
+
+    common ++ grouped
+  end
+
+  defp expand_holds(gates, actions) do
+    Enum.flat_map(gates, fn
+      %{"all_facts" => true} = gate ->
+        base = Map.delete(gate, "all_facts")
+        Enum.map(actions, &Map.put(base, "fact", &1["fact_id"]))
+
+      %{"fact_ids" => ids} = gate ->
+        base = Map.delete(gate, "fact_ids")
+        Enum.map(ids, &Map.put(base, "fact", &1))
+
+      gate ->
+        [gate]
+    end)
+  end
+
   defp available(_, nil), do: MapSet.new()
 
   defp available(pinned, current) do
@@ -421,7 +454,12 @@ defmodule Mondek.NotificationComparison do
               true ->
                 episodes ++ Enum.flat_map(proposed, &Map.get(links, &1.fact_id, []))
             end,
-          gates: if(recipient == "", do: missing ++ visible, else: visible)
+          gates:
+            cond do
+              recipient == "" -> missing ++ visible
+              links == :whole_event -> compact_holds(visible, length(proposed))
+              true -> visible
+            end
         }
       end
 
@@ -485,13 +523,15 @@ defmodule Mondek.NotificationComparison do
 
     proposed =
       for [selected, checked, generation, recipient, actions, gates, due, at, _] <- rows do
+        actions = expand(actions)
+
         %{
           selected_revision: selected,
           checked_revision: checked,
           generation: generation,
           recipient: recipient,
-          actions: expand(actions),
-          gates: gates,
+          actions: actions,
+          gates: expand_holds(gates, actions),
           next_due_at: due,
           evaluated_at: at
         }

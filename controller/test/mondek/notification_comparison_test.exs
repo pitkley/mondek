@@ -482,6 +482,49 @@ defmodule Mondek.NotificationComparisonTest do
     assert jobs() == []
   end
 
+  for scope <- ~w(selected episode) do
+    test "monitoring holds round-trip for #{scope} coverage without repeating the reason" do
+      install(project())
+      now = DateTime.add(at(), 172_800)
+      assert {:ok, _} = Mondek.MonitoringLoss.reconcile(DateTime.add(at(), 86400))
+      assert {:ok, _} = Mondek.MonitoringLoss.reconcile(now)
+      loss = Repo.one!(Mondek.MonitoringIncident)
+      [a, b, _] = loss.active_gap_ids
+
+      opts = %{
+        "scope" => unquote(scope),
+        "mode" => "until_incident_ends",
+        "revision" => loss.acknowledgement_revision,
+        "attention_revision" => loss.attention_revision
+      }
+
+      {opts, held} =
+        if opts["scope"] == "selected",
+          do: {Map.put(opts, "gap_ids", [a, b]), [a, b]},
+          else: {opts, loss.active_gap_ids}
+
+      assert {:ok, _} = Mondek.MonitoringLoss.acknowledge(loss.id, opts, "Hold", now)
+      assert run() == 1
+
+      assert [[1]] =
+               Repo.query!(
+                 "SELECT jsonb_array_length(gates) FROM notification_decisions WHERE active"
+               ).rows
+
+      assert [%{actions: actions, gates: gates}] =
+               NotificationComparison.report(only_event()).comparison
+
+      assert Enum.sort(held) ==
+               Enum.sort(
+                 for %{"reason" => "acknowledgement", "fact" => id, "until" => nil} <- gates,
+                     do: id
+               )
+
+      assert Enum.sort(held) ==
+               Enum.sort(for %{"status" => "held", "fact_id" => id} <- actions, do: id)
+    end
+  end
+
   test "monitoring loss uses distinct native interruption identities" do
     install(project())
     assert {:ok, _} = Mondek.MonitoringLoss.reconcile(DateTime.add(at(), 86400))
