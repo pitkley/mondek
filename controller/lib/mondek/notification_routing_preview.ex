@@ -287,8 +287,7 @@ defmodule Mondek.NotificationRoutingPreview do
       rule_id: rule && rule["id"],
       protected: protected,
       exact_case_eligible:
-        is_nil(reason) and not protected and base.preference.urgency == "routine" and
-          not is_nil(base.severity),
+        is_nil(reason) and not protected and not immediate and not is_nil(base.severity),
       held_destinations: [],
       recovery_if_attempted: if(reason, do: [], else: ids)
     })

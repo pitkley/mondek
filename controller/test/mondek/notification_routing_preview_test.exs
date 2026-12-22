@@ -88,7 +88,7 @@ defmodule Mondek.NotificationRoutingPreviewTest do
       assert action.destinations == if(action.recipient == "ops", do: ["mail"], else: ["other"])
       assert action.held_destinations == []
       assert action.recovery_if_attempted == action.destinations
-      refute action.exact_case_eligible
+      assert action.exact_case_eligible
       assert is_nil(action.rule_id)
     end
   end
@@ -259,7 +259,17 @@ defmodule Mondek.NotificationRoutingPreviewTest do
     assert List.last(report.rules).status == "no_authorized_match"
     mapping = %{@mapping | "match" => loss}
 
-    assert [%{actions: [%{preference: %{urgency: "unspecified"}, destinations: ["mail"]}]}] =
+    assert [
+             %{
+               actions: [
+                 %{
+                   preference: %{urgency: "unspecified"},
+                   destinations: ["mail"],
+                   exact_case_eligible: false
+                 }
+               ]
+             }
+           ] =
              review(%{"mappings" => [mapping]}, [scope]).rows
   end
 
