@@ -415,11 +415,7 @@ defmodule Mondek.Conditions do
       |> MapSet.new()
 
     Enum.each(facts, fn fact ->
-      # CRIT creates the WARN lifetime but only actual WARN evidence requests its own lower alert.
-      member =
-        if fact.kind == "severity" and fact.key == "WARN",
-          do: Enum.find(members, &(&1.health == "WARN")),
-          else: Enum.find(members, &supports?(&1, fact.kind, fact.key))
+      member = Enum.find(members, &notification_support?(&1, fact.kind, fact.key))
 
       if member && not MapSet.member?(requested, fact.id) && !covered?(fact, recipient) do
         covers = if fact.kind == "severity" and fact.key == "CRIT", do: warn.id, else: nil
@@ -617,7 +613,7 @@ defmodule Mondek.Conditions do
     case occurrence.payload["requested_fact"] do
       %{"kind" => kind, "key" => key} ->
         context.members
-        |> Enum.filter(fn {incident, _} -> supports?(incident, kind, key) end)
+        |> Enum.filter(fn {incident, _} -> notification_support?(incident, kind, key) end)
         |> Enum.flat_map(fn {incident, _} -> Map.get(context.maintenance, incident.id, []) end)
         |> Enum.uniq_by(& &1.id)
 
@@ -635,13 +631,18 @@ defmodule Mondek.Conditions do
       support =
         for {i, a} <- context.members,
             is_nil(a.retired_at),
-            supports?(i, fact.kind, fact.key),
+            notification_support?(i, fact.kind, fact.key),
             do: {i, member_gate(i, context.maintenance, at)}
 
       eligible = for {i, :eligible} <- support, do: i
       source = Enum.find(support, fn {i, _} -> i.id == original end)
 
       cond do
+        support == [] and fact.kind == "severity" and fact.key == "WARN" ->
+          # CRIT can keep this lifetime open after the last WARN recovers.
+          # Reconciliation wakes the job if actual WARN evidence returns.
+          {:gated, ["warning_evidence"], nil}
+
         support == [] ->
           :superseded
 
@@ -656,12 +657,9 @@ defmodule Mondek.Conditions do
            Enum.min(dates, DateTime, fn -> nil end)}
 
         NotificationObligation.attempted?(o.id) ->
-          # A surviving equivalent contributor can sustain an already sent
-          # fact after withdrawal. Active holds on its original evidence win.
-          case Enum.find(context.members, fn {i, _} -> i.id == original end) do
-            {i, _} -> member_gate(i, context.maintenance, at)
-            nil -> :eligible
-          end
+          # Eligibility belongs to the shared fact. An admitted message
+          # keeps its original evidence, even when a peer now sustains it.
+          :eligible
 
         mode == :dispatch ->
           {:replace, Enum.min_by(eligible, & &1.id)}
@@ -865,6 +863,11 @@ defmodule Mondek.Conditions do
       acknowledgement_revision: revision
     }
   end
+
+  # CRIT establishes the WARN threshold lifetime, but only WARN can
+  # request, replace or authorize a separate lower-severity message.
+  defp notification_support?(incident, "severity", key), do: incident.health == key
+  defp notification_support?(incident, kind, key), do: supports?(incident, kind, key)
 
   defp supports?(incident, "severity", key), do: severity(incident.health) >= severity(key)
   defp supports?(incident, "impact", key), do: Enum.any?(incident.impacts, &(&1["key"] == key))

@@ -399,30 +399,101 @@ defmodule Mondek.ConditionsTest do
     end
   end
 
-  test "an attempted Critical held on its original evidence cannot block a Warning" do
+  test "an eligible peer keeps a failed Critical retryable while its original server is held" do
     first = member("First")
     group = record(member("Warning"), "WARN", 1)
     record(first, "CRIT", 2)
     critical = occurrence(group, "severity", "CRIT")
     warning = occurrence(group, "severity", "WARN")
     assert {:ok, {_, attempt}} = NotificationWorker.begin_attempt(critical.id, tick(3))
-    Monitoring.change(attempt, %{status: "failed_or_ambiguous", finished_at: tick(4)})
+
+    Monitoring.change(attempt, %{
+      status: "failed_or_ambiguous",
+      http_status: 503,
+      finished_at: tick(4)
+    })
+
     Monitoring.change(Repo.reload!(critical), %{status: "retrying"})
-    record(member("Peer"), "CRIT", 5)
-    maintain(first, 60)
+    peer = member("Peer")
+    record(peer, "CRIT", 5)
+    maintain(first, 7200)
     group = Repo.reload!(group)
+    before = jobs()
+    assert :eligible = Conditions.delivery_eligibility(critical, group, tick(6))
 
-    assert {:gated, ["maintenance"], _} =
-             Conditions.delivery_eligibility(critical, group, tick(6))
+    assert {:gated, ["higher_severity_delivery"], _} =
+             Conditions.delivery_eligibility(warning, group, tick(6))
 
-    assert {:ok, {:gated, 54}} = NotificationWorker.begin_attempt(critical.id, tick(6))
-    assert :eligible = Conditions.delivery_eligibility(warning, group, tick(6))
-
-    retire(first, "source_removed", tick(7))
-    assert {:ok, {retry, _}} = NotificationWorker.begin_attempt(critical.id, tick(8))
+    assert {:ok, {retry, _}} = NotificationWorker.begin_attempt(critical.id, tick(60))
     assert retry.id == critical.id
     assert retry.payload == critical.payload
+    assert jobs() == before
     assert Repo.get!(CorrelationCredit, critical.id).spent == 2
+
+    record(peer, "OK", 61)
+    assert {:ok, {:gated, 7138}} = NotificationWorker.begin_attempt(critical.id, tick(62))
+    assert :eligible = Conditions.delivery_eligibility(warning, group, tick(62))
+    assert Repo.get!(CorrelationCredit, critical.id).spent == 2
+  end
+
+  test "an individual acknowledgement holds the retry only while no peer supports the fact" do
+    first = member("First")
+    group = record(first, "CRIT", 1)
+    [original] = contributions(group)
+    critical = occurrence(group, "severity", "CRIT")
+    assert {:ok, {_, attempt}} = NotificationWorker.begin_attempt(critical.id, tick(2))
+    Monitoring.change(attempt, %{status: "failed_or_ambiguous", finished_at: tick(3)})
+    Monitoring.change(Repo.reload!(critical), %{status: "retrying"})
+    peer = member("Peer")
+    record(peer, "CRIT", 4)
+
+    assert {:ok, _} =
+             reviewed_acknowledgement_fixture(
+               original.id,
+               %{"mode" => "until_incident_ends", "revision" => 0, "attention_revision" => 1},
+               "Investigating First",
+               tick(5)
+             )
+
+    assert :eligible = Conditions.delivery_eligibility(critical, group, tick(6))
+    record(peer, "OK", 7)
+    assert {:ok, {:gated, 86_400}} = NotificationWorker.begin_attempt(critical.id, tick(8))
+    record(peer, "CRIT", 9)
+    retire(first, "source_removed", tick(10))
+    assert {:ok, {retry, _}} = NotificationWorker.begin_attempt(critical.id, tick(11))
+    assert retry.id == critical.id
+    assert retry.payload == critical.payload
+  end
+
+  test "an exhausted Critical cannot supply replacement Warning evidence" do
+    first = member("Warning")
+    group = record(first, "WARN", 1)
+    record(member("Critical"), "CRIT", 2)
+    critical = occurrence(group, "severity", "CRIT")
+    warning = occurrence(group, "severity", "WARN")
+    Monitoring.change(critical, %{status: "exhausted"})
+    maintain(first, 600)
+    assert {:ok, {:gated, 595}} = NotificationWorker.begin_attempt(warning.id, tick(5))
+    assert Repo.get!(CorrelationCredit, warning.id).spent == 0
+    record(first, "OK", 6)
+
+    job =
+      Repo.one!(from j in Oban.Job, where: fragment("?->>'occurrence_id'", j.args) == ^warning.id)
+
+    assert {:ok, {:gated, 86_400}} = NotificationWorker.begin_attempt(warning.id, tick(7), job)
+    Monitoring.change(Repo.reload!(job), %{state: "scheduled", scheduled_at: tick(86_407)})
+    record(member("Another Warning"), "WARN", 8)
+    assert {:ok, {1, _}} = Mondek.Sweeper.wake_held_notifications(tick(8))
+    assert %{state: "available"} = resumed = Repo.reload!(job)
+
+    assert {:ok, {replacement, _}} =
+             NotificationWorker.begin_attempt(warning.id, tick(9), resumed)
+
+    assert replacement.obligation_id == warning.id
+    assert replacement.message_version == 2
+    assert Repo.get!(Incident, replacement.payload["contribution_id"]).health == "WARN"
+    assert Repo.reload!(critical).status == "exhausted"
+    assert Repo.get!(CorrelationCredit, critical.id).spent == 0
   end
 
   test "competing dispatches replace a stale message only once" do
@@ -469,8 +540,7 @@ defmodule Mondek.ConditionsTest do
     assert {:ok, _} =
              CorrelationDelivery.finish(batch.id, attempt.id, {:error, :timeout}, tick(6))
 
-    assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(crit.id, tick(7))
-    assert {:ok, {retry, _}} = NotificationWorker.begin_attempt(crit.id, tick(61))
+    assert {:ok, {retry, _}} = NotificationWorker.begin_attempt(crit.id, tick(7))
     assert retry.id == crit.id
     assert retry.payload == crit.payload
     assert Repo.get!(CorrelationCredit, crit.id).spent == 2
