@@ -81,10 +81,17 @@ defmodule Mondek.NotificationUrgency do
     if value = values[field], do: %{urgency: value, origin: origin}
   end
 
+  @doc "Validate a project or scenario ID with the named destination alphabet."
+  def id!(id) do
+    unless is_binary(id) and Regex.match?(~r/\A[a-zA-Z0-9_-]{1,64}\z/, id),
+      do: invalid!("Expected an ID of 1–64 letters, digits, underscores or hyphens")
+
+    id
+  end
+
   defp rule_id!(%{"id" => id, "priority" => priority})
        when is_binary(id) and is_integer(priority) and priority in -2_147_483_648..2_147_483_647 do
-    unless Regex.match?(~r/\A[a-zA-Z0-9_-]{1,64}\z/, id), do: invalid!("Invalid urgency rule ID")
-    id
+    id!(id)
   end
 
   defp rule_id!(_), do: invalid!("Each urgency rule needs an ID and integer priority")
@@ -102,7 +109,8 @@ defmodule Mondek.NotificationUrgency do
   defp loss_entry!(rule) do
     keys!(rule, ~w(id priority runner_id coverage_source_id recipient loss))
     unless rule["loss"] in @levels, do: invalid!("Invalid loss urgency")
-    {{loss_scope!(rule), "loss", optional!(rule, "recipient")}, rule}
+    recipient = if Map.has_key?(rule, "recipient"), do: id!(rule["recipient"])
+    {{loss_scope!(rule), "loss", recipient}, rule}
   end
 
   defp loss_scope!(rule) do
