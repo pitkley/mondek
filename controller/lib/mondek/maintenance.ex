@@ -580,17 +580,26 @@ defmodule Mondek.Maintenance do
   def active_for_rows(rows, at) do
     rows = Enum.map(rows, &Map.update(&1, "target", %{}, fn target -> target || %{} end))
 
-    assignment_ids =
-      rows |> Enum.map(& &1["assignment_id"]) |> Enum.reject(&is_nil/1) |> Enum.uniq()
+    active =
+      from w in MaintenanceWindow,
+        where: is_nil(w.cancelled_at) and w.starts_at <= ^at and w.ends_at > ^at,
+        order_by: [asc: w.ends_at, asc: w.id]
 
-    query = matching_windows(MaintenanceWindow, rows, assignment_ids)
+    # Large loss events can have thousands of selectors, each encoded twice
+    # by matching_windows. With only a few active windows the exact per-row
+    # predicate below suffices. Bound this shortcut even for selections.
+    candidates = if length(rows) > 128, do: Repo.all(from w in active, limit: 9)
 
     windows =
-      Repo.all(
-        from w in query,
-          where: is_nil(w.cancelled_at) and w.starts_at <= ^at and w.ends_at > ^at,
-          order_by: [asc: w.ends_at, asc: w.id]
-      )
+      if candidates && length(candidates) < 9 &&
+           Enum.sum(Enum.map(candidates, &length(selectors(&1)))) <= 8 do
+        candidates
+      else
+        assignment_ids =
+          rows |> Enum.map(& &1["assignment_id"]) |> Enum.reject(&is_nil/1) |> Enum.uniq()
+
+        Repo.all(matching_windows(active, rows, assignment_ids))
+      end
 
     Map.new(rows, fn row ->
       {Map.fetch!(row, "key"), Enum.filter(windows, &matches_row?(&1, row))}

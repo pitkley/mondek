@@ -153,6 +153,10 @@ defmodule Mondek.MaintenanceSelectionTest do
     ]
 
     windows = Maintenance.active_for_rows(rows, at())
+
+    assert Maintenance.active_for_rows(List.duplicate(rows, 24) |> List.flatten(), at()) ==
+             windows
+
     assert Enum.map(windows["declared"], & &1.id) == [target_window["id"]]
 
     assert Enum.sort(Enum.map(windows["admitted"], & &1.id)) ==
