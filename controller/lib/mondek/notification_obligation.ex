@@ -48,7 +48,8 @@ defmodule Mondek.NotificationObligation do
 
   # Rebind the existing job in place, including the executing job. A restart
   # or snooze must see the successor without resetting the Oban attempt count.
-  def transfer!(previous, successor) do
+  def transfer!(previous, successor, ids \\ nil) do
+    Mondek.NotificationEvent.split!(previous, successor, ids)
     # The successor inherits elapsed eligibility time. Its own admission
     # records fresh gates, while the superseded version no longer owns a wake.
     Repo.query!(
