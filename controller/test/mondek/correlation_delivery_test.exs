@@ -565,6 +565,34 @@ defmodule Mondek.CorrelationDeliveryTest do
     refute CaseControls.data(id, at()).active
   end
 
+  test "case-only work is isolated and startup reassigns native and batch jobs together" do
+    a = incident("A")
+    b = incident("B")
+    id = create_case([a, b])
+    control(id, "enable")
+    assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(occurrence(a).id, at())
+    batch = Repo.one!(CorrelationBatch)
+    job = CorrelationDelivery.enqueue!(%{"case_id" => id})
+    assert job.queue == "notification_control"
+    Repo.update_all(Oban.Job, set: [queue: "notifications"])
+    set_notification_adapter(:off)
+    :ok = Mondek.NotificationQueues.reassign()
+    assert Repo.reload!(job).queue == "notification_control"
+
+    assert Repo.exists?(
+             from j in Oban.Job,
+               where:
+                 j.queue == "notification_control" and
+                   fragment("?->>'batch_id'", j.args) == ^batch.id
+           )
+
+    assert Repo.exists?(
+             from j in Oban.Job,
+               where:
+                 j.queue == "notification_control" and j.worker == "Mondek.NotificationWorker"
+           )
+  end
+
   test "repair selects orphan after more than 25 already active batches" do
     a = incident("A")
     b = incident("B")

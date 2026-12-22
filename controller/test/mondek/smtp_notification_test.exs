@@ -112,6 +112,61 @@ defmodule Mondek.SMTPNotificationTest do
     end
   end
 
+  test "queued email keeps its recipient and retry budget across repeated queue handovers" do
+    sink = receiver()
+    notice = fire()
+    job = Repo.one!(Oban.Job)
+    assert job.queue == "notifications"
+
+    Application.put_env(
+      :mondek,
+      :smtp,
+      Keyword.put(config(sink.smtp_port), :to, "new@example.invalid")
+    )
+
+    Repo.update_all(Oban.Job, set: [state: "retryable", attempt: 1])
+    before = Repo.reload!(job)
+
+    for _ <- 1..2, do: assert(:ok == Mondek.NotificationQueues.reassign())
+    assert Repo.reload!(job) == %{before | queue: "notification_legacy"}
+
+    Application.put_env(:mondek, :notification_adapter, :off)
+    Mondek.NotificationQueues.reassign()
+    assert Repo.reload!(job).queue == "notification_control"
+    Application.put_env(:mondek, :notification_adapter, :smtp)
+    Mondek.NotificationQueues.reassign()
+    assert Repo.reload!(job) == %{before | queue: "notification_legacy"}
+    Repo.update_all(Oban.Job, set: [state: "available"])
+    assert %{success: 1} = Oban.drain_queue(queue: :notification_legacy)
+    [record] = request(sink, "/records")
+    assert record["to"] == "operator@example.invalid"
+    assert record["occurrence_id"] == notice.id
+    assert Repo.aggregate(Attempt, :count) == 1
+  end
+
+  test "rescued execution moves out of the wrong queue before admission" do
+    sink = receiver()
+    fire()
+    job = Repo.one!(Oban.Job)
+    Repo.update_all(Oban.Job, set: [state: "executing", attempted_at: at(), attempt: 1])
+    running = Repo.reload!(job)
+
+    Application.put_env(
+      :mondek,
+      :smtp,
+      Keyword.put(config(sink.smtp_port), :to, "new@example.invalid")
+    )
+
+    Mondek.NotificationQueues.reassign()
+    assert Repo.reload!(job) == running
+    assert {:snooze, 0} = Worker.perform(%{running | attempted_at: DateTime.add(at(), -1)})
+    assert Repo.reload!(job) == running
+    assert {:snooze, 0} = Worker.perform(running)
+    assert Repo.reload!(job).queue == "notification_legacy"
+    assert Repo.aggregate(Attempt, :count) == 0
+    assert request(sink, "/state")["connections"] == 0
+  end
+
   test "SMTP accepts one committed attempt and includes useful immutable incident context" do
     receiver = receiver()
     occurrence = fire()

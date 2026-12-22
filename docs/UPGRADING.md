@@ -6,6 +6,12 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Notification queue handover
+
+Stop the previous controller and its workers before starting the new build. Run one active controller. After migrations and before starting Oban, the controller reassigns waiting notification jobs in pages of 100. This can add startup time for a large backlog. It preserves job IDs, states, schedules, attempt counts and frozen delivery addresses. Restarting repeats the assignment safely. Oban still rescues interrupted executions. Workers recheck queue ownership before delivery.
+
+A rollback to a build without the new queues requires restoring the corresponding database backup. That build only consumes the original notification queue.
+
 ## Notification scheduling
 
 After 0.0.17, stop old workers before applying `20261215140000_schedule_notification_decisions`. Packaged startup adds an index and scheduling fields to occurrences. Allow time for the migration to read retained attempts and active jobs and update affected occurrences. The earliest recorded native attempt supplies historical eligibility where known. Existing held jobs retain their deadlines unless their gate revision changed, in which case they are due immediately. Check pending deliveries after startup. No jobs, credits or attempts are recreated.

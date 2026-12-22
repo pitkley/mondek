@@ -318,7 +318,7 @@ defmodule MondekWeb.NotificationsLiveTest do
 
   test "an exhausted occurrence with active delivery work has no retry action in either surface" do
     item = notice()
-    Monitoring.enqueue_notification!(item.id, item.destination)
+    Monitoring.enqueue_notification!(item)
 
     for suffix <- ["", "/full"] do
       {:ok, view, _} = live(build_conn(), "/notifications/#{item.id}#{suffix}")

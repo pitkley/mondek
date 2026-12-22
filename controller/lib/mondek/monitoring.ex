@@ -303,7 +303,7 @@ defmodule Mondek.Monitoring do
           # A new bounded attempt budget keeps the original occurrence identity,
           # payload and destination. Worker dispatch still applies current gates.
           occurrence = change(occurrence, %{status: "pending"})
-          enqueue_notification!(id, occurrence.destination)
+          enqueue_notification!(occurrence)
 
           if context.kind == :condition, do: Conditions.request_gate_wake!(context.incident.id)
 
@@ -1295,12 +1295,12 @@ defmodule Mondek.Monitoring do
         inserted_at: at
       })
 
-    unless suppression, do: enqueue_notification!(o.id, destination)
+    unless suppression, do: enqueue_notification!(o)
     o
   end
 
   @doc false
-  def enqueue_notification!(id, destination) do
+  def enqueue_notification!(%Occurrence{id: id, destination: destination} = notice) do
     Mondek.CorrelationDelivery.epoch!(
       id,
       Application.get_env(:mondek, :notification_max_attempts, 100)
@@ -1311,6 +1311,7 @@ defmodule Mondek.Monitoring do
       "delivery_channel" => Mondek.NotificationDelivery.channel(destination)
     }
     |> Mondek.NotificationWorker.new(
+      queue: Mondek.NotificationQueues.classify(notice),
       max_attempts: Application.get_env(:mondek, :notification_max_attempts, 100)
     )
     |> Oban.insert!()

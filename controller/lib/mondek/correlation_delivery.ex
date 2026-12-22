@@ -105,7 +105,12 @@ defmodule Mondek.CorrelationDelivery do
   }
 
   def enqueue!(args) do
-    args |> Mondek.CorrelationDeliveryWorker.new(max_attempts: 100) |> Oban.insert!()
+    args
+    |> Mondek.CorrelationDeliveryWorker.new(
+      max_attempts: 100,
+      queue: Mondek.NotificationQueues.queue(args)
+    )
+    |> Oban.insert!()
   end
 
   def epoch!(id, limit) do
@@ -797,12 +802,14 @@ end
 defmodule Mondek.CorrelationDeliveryWorker do
   use Oban.Worker, queue: :notifications, max_attempts: 100
 
-  def perform(%Oban.Job{args: %{"case_id" => id}}) do
+  def perform(job), do: Mondek.NotificationQueues.dispatch(job, fn -> execute(job) end)
+
+  defp execute(%Oban.Job{args: %{"case_id" => id}}) do
     Mondek.CorrelationDelivery.reconcile(id)
     :ok
   end
 
-  def perform(%Oban.Job{args: %{"batch_id" => id}}) do
+  defp execute(%Oban.Job{args: %{"batch_id" => id}}) do
     case Mondek.CorrelationDelivery.begin_attempt(id) do
       {:ok, {:send, b, a, payload}} ->
         result =

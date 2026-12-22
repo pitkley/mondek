@@ -449,7 +449,7 @@ defmodule Mondek.Conditions do
 
   defp create_occurrence!(group, fact, member, covers, at, original \\ nil) do
     occurrence = insert_message!(group, fact, member, covers, at, original)
-    Monitoring.enqueue_notification!(occurrence.id, occurrence.destination)
+    Monitoring.enqueue_notification!(occurrence)
     occurrence
   end
 

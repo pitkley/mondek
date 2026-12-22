@@ -96,16 +96,17 @@ defmodule Mondek.NotificationScheduler do
           ORDER BY o.next_due_at, o.id LIMIT 1000 FOR UPDATE OF o, j SKIP LOCKED
         ), released AS (
           UPDATE oban_jobs j SET scheduled_at = $1, state = 'available'
-          FROM due WHERE j.id = due.job_id RETURNING due.id
+          FROM due WHERE j.id = due.job_id RETURNING due.id, j.queue
         )
         UPDATE occurrences o SET held_job_id = NULL, next_due_at = NULL, hold_reasons = NULL
-        FROM released WHERE o.id = released.id
+        FROM released WHERE o.id = released.id RETURNING released.queue
         """,
         [at]
       )
 
-    if result.num_rows > 0,
-      do: Oban.Notifier.notify(Oban, :insert, %{"queue" => "notifications"})
+    for [queue] <- Enum.uniq(result.rows) do
+      Oban.Notifier.notify(Oban, :insert, %{"queue" => queue})
+    end
 
     {:ok, {result.num_rows, nil}}
   end
