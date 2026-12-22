@@ -53,7 +53,7 @@ The delivery queue freezes payloads and destinations for local callbacks, config
 
 ## Independent controller detection
 
-This controller cannot notify while it or its database is completely unavailable. An external observer must detect that case and deliver through an independent path. `/health` establishes HTTP availability only; it is not proof that observations, freshness sweeps or notifications are advancing. The operator has explicitly deferred this external observer; it is outside the active work queue. Do not interpret the new in-controller alerts as coverage of controller failure.
+This controller cannot notify while it or its database is completely unavailable. An external observer must detect that case and deliver through an independent path. `/health` reports readiness. It returns 503 when PostgreSQL cannot answer promptly or another controller has taken over. Use it to route traffic and alert on unavailability. Do not restart the controller on a failed readiness probe. A successful response does not establish that observations, freshness sweeps or notifications are advancing. The operator has explicitly deferred this external observer; it is outside the active work queue. Do not interpret the new in-controller alerts as coverage of controller failure.
 
 ## Deferred output evaluation
 
