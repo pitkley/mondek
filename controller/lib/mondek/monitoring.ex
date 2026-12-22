@@ -1705,6 +1705,18 @@ defmodule Mondek.Monitoring do
     }
   end
 
+  @doc false
+  def notification_snapshot_queries do
+    outstanding = Mondek.NotificationFilters.outstanding(Occurrence)
+    history = Mondek.NotificationFilters.outstanding(Occurrence, false)
+
+    {
+      from(o in outstanding, select: count()),
+      from(o in outstanding, order_by: [asc: o.inserted_at, asc: o.id], limit: 100),
+      from(o in history, order_by: [desc: o.inserted_at], limit: 100)
+    }
+  end
+
   def snapshot(at \\ now()) do
     runners = Repo.all(Runner)
 
@@ -1732,19 +1744,10 @@ defmodule Mondek.Monitoring do
         from i in Incident, where: i.status == "closed", order_by: [desc: i.closed_at], limit: 100
       )
 
-    unresolved = Mondek.NotificationFilters.outstanding(Occurrence)
-
-    backlog_total = Repo.aggregate(unresolved, :count)
-
-    backlog =
-      Repo.all(from o in unresolved, order_by: [asc: o.inserted_at, asc: o.id], limit: 100)
-
-    terminal =
-      Repo.all(
-        from o in Mondek.NotificationFilters.outstanding(Occurrence, false),
-          order_by: [desc: o.inserted_at],
-          limit: 100
-      )
+    {count_query, backlog_query, terminal_query} = notification_snapshot_queries()
+    backlog_total = Repo.one!(count_query)
+    backlog = Repo.all(backlog_query)
+    terminal = Repo.all(terminal_query)
 
     # Keep the check identity attached to every displayed incident/notification,
     # even if that retired check is outside the recent retirement window.

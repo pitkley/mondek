@@ -9,27 +9,31 @@ defmodule Mondek.NotificationFilters do
   # Expiry ends delivery, but operators still need to see an undelivered
   # failure while the owner is open. Keep this separate from retry eligibility.
   def outstanding(query, wanted \\ true) do
-    from o in query,
-      as: :notice,
-      where:
-        ^wanted ==
-          (o.status not in ["delivered", "superseded", "suppressed", "expired"] or
-             (o.status == "expired" and o.kind not in @recoveries and
-                fragment("?->'flapping'->>'health' IS DISTINCT FROM 'OK'", o.payload) and
-                (exists(
-                   from i in Mondek.Incident,
-                     where: i.id == parent_as(:notice).incident_id and i.status == "open"
-                 ) or
-                   exists(
-                     from i in Mondek.ConditionIncident,
-                       where:
-                         i.id == parent_as(:notice).condition_incident_id and i.status == "open"
-                   ) or
-                   exists(
-                     from i in Mondek.MonitoringIncident,
-                       where:
-                         i.id == parent_as(:notice).monitoring_incident_id and i.status == "open"
-                   ))))
+    outstanding =
+      dynamic(
+        [o],
+        o.status not in ["delivered", "superseded", "suppressed", "expired"] or
+          (o.status == "expired" and o.kind not in @recoveries and
+             fragment("?->'flapping'->>'health' IS DISTINCT FROM 'OK'", o.payload) and
+             (exists(
+                from i in Mondek.Incident,
+                  where: i.id == parent_as(:notice).incident_id and i.status == "open"
+              ) or
+                exists(
+                  from i in Mondek.ConditionIncident,
+                    where: i.id == parent_as(:notice).condition_incident_id and i.status == "open"
+                ) or
+                exists(
+                  from i in Mondek.MonitoringIncident,
+                    where:
+                      i.id == parent_as(:notice).monitoring_incident_id and i.status == "open"
+                )))
+      )
+
+    # Keep the choice visible to PostgreSQL even with a generic prepared plan.
+    # A boolean parameter here hides both partial index predicates.
+    filter = if wanted, do: outstanding, else: dynamic(not (^outstanding))
+    from o in query, as: :notice, where: ^filter
   end
 
   def outstanding_expiry?(%{"payload" => %{"flapping" => %{"health" => "OK"}}}), do: false
