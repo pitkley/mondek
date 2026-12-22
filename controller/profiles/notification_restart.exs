@@ -5,7 +5,7 @@
 # test mode. This profile never sends notifications.
 defmodule NotificationRestart do
   import ExUnit.Assertions
-  alias Mondek.{Fixtures, Monitoring, NotificationActivation, Occurrence, Repo}
+  alias Mondek.{Fixtures, NotificationActivation, Occurrence, Repo}
 
   def run do
     :test = Mix.env()
@@ -64,7 +64,7 @@ defmodule NotificationRestart do
 
       boot(database, path, "true = Mondek.NotificationActivation.current?()")
       refute NotificationActivation.current?()
-      assert {:error, :stale_notification_config} = Monitoring.ingest(Fixtures.envelope([report]))
+      assert {:error, :stale_notification_config} = Fixtures.ingest(report)
       refute Repo.exists?(Occurrence)
 
       write(path, 2, "b")
@@ -74,12 +74,13 @@ defmodule NotificationRestart do
         path,
         """
         report = Jason.decode!(System.fetch_env!("PROBE_REPORT"))
-        {:ok, %{"dispositions" => [%{"disposition" => "current"}]}} = Mondek.Monitoring.ingest(Mondek.Fixtures.envelope([report]))
+        {:ok, %{"dispositions" => [%{"disposition" => "current"}]}} = Mondek.Fixtures.ingest(report)
         """,
         [{"PROBE_REPORT", Jason.encode!(report)}]
       )
 
       notice = Repo.one!(Occurrence)
+      assert notice.incident_id && notice.payload["observation_id"] == report["id"]
       assert notice.destination == "webhook:b"
       assert Repo.one!(Oban.Job).queue == "notifications"
 
@@ -96,6 +97,8 @@ defmodule NotificationRestart do
       assert Repo.one!(Oban.Job).queue == "notification_drain_1"
       assert Repo.reload!(notice) == notice
       refute Repo.exists?(Mondek.Attempt)
+      qualify_fanout(database, path)
+      assert Repo.reload!(notice) == notice
 
       IO.puts(
         "Notification restart passed: overlap, retry, pause, stale revision, rollback and queue handover"
@@ -107,12 +110,70 @@ defmodule NotificationRestart do
     end
   end
 
+  # Production parsing still refuses two active destinations. Only this
+  # isolated child process can install the qualification configuration.
+  defp qualify_fanout(database, path) do
+    report =
+      Fixtures.measurement("CRIT", 1, %{"assignment_id" => "10000000-0000-4000-8000-000000000002"})
+      |> put_in(["results", Access.at(0), "key"], "readiness")
+
+    write(path, 4, ~w(a b))
+    {_, status} = launch(database, path, ":ok", [])
+    assert status != 0
+
+    code = """
+    file = Mondek.NotificationDestinations.load!(System.fetch_env!("PROBE_PATH"),nil,:qualification)
+    Application.put_env(:mondek,:notification_destinations,file)
+    Application.put_env(:mondek,:webhook,file.webhook)
+    {:ok,_} = Application.ensure_all_started(:mondek)
+    """
+
+    extra = [
+      {"MONDEK_NOTIFICATION_CONFIG_FILE", nil},
+      {"MONDEK_NOTIFICATION_ADAPTER", "webhook"},
+      {"PROBE_PATH", path},
+      {"PROBE_REPORT", Jason.encode!(report)}
+    ]
+
+    {output, status} = launch(database, path, code, extra, ["--no-start"])
+    assert status == 0, output
+    assert {:error, :stale_notification_config} = Fixtures.ingest(report)
+
+    retry = """
+    report = Jason.decode!(System.fetch_env!("PROBE_REPORT"))
+    {:ok,%{"dispositions" => [%{"disposition" => status}]}} = Mondek.Fixtures.ingest(report)
+    true = status in ["current","duplicate"]
+    """
+
+    {output, status} = launch(database, path, code <> retry, extra, ["--no-start"])
+    assert status == 0, output
+
+    [[id]] =
+      Repo.query!("SELECT id::text FROM notification_events WHERE replay_key=$1", [report["id"]]).rows
+
+    before = Mondek.NotificationEvent.details(id)
+    assert Enum.sort(Enum.map(before, & &1["destination_id"])) == ~w(a b)
+    write(path, 5, "a")
+    boot(database, path, retry, [{"PROBE_REPORT", Jason.encode!(report)}])
+    assert Mondek.NotificationEvent.details(id) == before
+    assert Repo.aggregate(Occurrence, :count) == 3
+
+    assert [[0]] ==
+             Repo.query!(
+               "SELECT count(*) FROM occurrences WHERE transport_expires_at IS NOT NULL"
+             ).rows
+  end
+
   defp write(path, revision, id) do
     hooks =
       for name <- ~w(a b),
           do: %{type: "webhook", id: name, label: name, url: "https://example.invalid/" <> name}
 
-    File.write!(path, Jason.encode!(%{active: [id], revision: revision, destinations: hooks}))
+    File.write!(
+      path,
+      Jason.encode!(%{active: List.wrap(id), revision: revision, destinations: hooks})
+    )
+
     File.chmod!(path, 0o600)
   end
 
