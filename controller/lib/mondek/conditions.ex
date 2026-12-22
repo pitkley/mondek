@@ -15,6 +15,7 @@ defmodule Mondek.Conditions do
     Control,
     ConditionIncident,
     ConditionFact,
+    NotificationObligation,
     OccurrenceEvidence
   }
 
@@ -451,6 +452,24 @@ defmodule Mondek.Conditions do
   end
 
   defp create_occurrence!(group, fact, member, covers, at, original \\ nil) do
+    occurrence = insert_message!(group, fact, member, covers, at, original)
+    Monitoring.enqueue_notification!(occurrence.id, occurrence.destination)
+    occurrence
+  end
+
+  def replace_message!(previous, group, member, at) do
+    fact = Repo.get!(ConditionFact, previous.condition_fact_id)
+    Monitoring.change(previous, %{status: "superseded"})
+
+    successor =
+      insert_message!(group, fact, member, previous.covered_warn_fact_id, at, previous)
+
+    NotificationObligation.transfer!(previous, successor)
+    successor
+  end
+
+  defp insert_message!(group, fact, member, covers, at, original) do
+    previous = if fact, do: original
     id = Ecto.UUID.generate()
     observation_id = if fact, do: member.latest_observation_id, else: group.closing_observation_id
     observation = if observation_id, do: Repo.get!(Observation, observation_id)
@@ -498,6 +517,9 @@ defmodule Mondek.Conditions do
         id: id,
         condition_incident_id: group.id,
         condition_fact_id: fact && fact.id,
+        obligation_id: previous && previous.obligation_id,
+        message_version: if(previous, do: previous.message_version + 1, else: 1),
+        gate_revision: if(previous, do: previous.gate_revision, else: 0),
         covered_warn_fact_id: covers,
         kind: payload["kind"],
         attention_revision: group.attention_revision,
@@ -517,13 +539,21 @@ defmodule Mondek.Conditions do
       })
     end
 
-    Monitoring.enqueue_notification!(id, destination)
-
     occurrence
   end
 
-  @doc "Eligibility proves only the immutable requested fact, using any currently uncovered supporting contribution."
-  def delivery_eligibility(occurrence, group, at, context \\ nil) do
+  # Only admission may replace a stale message. Inspection still reflects
+  # the holds on already attempted evidence and never writes a new version.
+  def dispatch_eligibility(o, group, at) do
+    if o.condition_fact_id && not NotificationObligation.current?(o),
+      do: :superseded,
+      else: evaluate(o, group, at, nil, :dispatch)
+  end
+
+  def delivery_eligibility(o, group, at, context \\ nil),
+    do: evaluate(o, group, at, context, :inspect)
+
+  defp evaluate(occurrence, group, at, context, mode) do
     cond do
       occurrence.status == "delivered" ->
         :delivered
@@ -546,17 +576,22 @@ defmodule Mondek.Conditions do
 
           true ->
             context = context || delivery_context(group.id, at)
-            base = fact_eligibility(fact, group, context, at)
+            base = fact_eligibility(occurrence, fact, group, context, at, mode)
 
-            if base == :eligible and fact.kind == "severity" and fact.key == "WARN",
-              do:
-                defer_to_critical(
-                  group,
-                  context,
-                  at,
-                  Mondek.NotificationOwnership.key(occurrence)
-                ),
-              else: base
+            if (base == :eligible or match?({:replace, _}, base)) and fact.kind == "severity" and
+                 fact.key == "WARN" do
+              case defer_to_critical(
+                     group,
+                     context,
+                     at,
+                     Mondek.NotificationOwnership.key(occurrence)
+                   ) do
+                :eligible -> base
+                gate -> gate
+              end
+            else
+              base
+            end
         end
     end
   end
@@ -591,51 +626,71 @@ defmodule Mondek.Conditions do
     end
   end
 
-  defp fact_eligibility(fact, group, context, at) do
+  defp fact_eligibility(o, fact, group, context, at, mode) do
     if Monitoring.acknowledgement_active?(group, at) do
       {:gated, ["acknowledgement"], group.acknowledged_until}
     else
-      supporting =
-        Enum.filter(context.members, fn {i, a} ->
-          is_nil(a.retired_at) && supports?(i, fact.kind, fact.key)
-        end)
+      original = o.payload["contribution_id"]
 
-      coverage =
-        Enum.map(supporting, fn {i, _a} ->
-          windows = Map.get(context.maintenance, i.id, [])
-          ack? = Monitoring.acknowledgement_active?(i, at)
+      support =
+        for {i, a} <- context.members,
+            is_nil(a.retired_at),
+            supports?(i, fact.kind, fact.key),
+            do: {i, member_gate(i, context.maintenance, at)}
 
-          gates =
-            if(ack?, do: ["individual_acknowledgement"], else: []) ++
-              if(windows != [], do: ["maintenance"], else: [])
-
-          until =
-            cond do
-              ack? and is_nil(i.acknowledged_until) ->
-                nil
-
-              true ->
-                ([if(ack?, do: i.acknowledged_until)] ++ Enum.map(windows, & &1.ends_at))
-                |> Enum.reject(&is_nil/1)
-                |> Enum.max(DateTime, fn -> nil end)
-            end
-
-          {gates, until}
-        end)
+      eligible = for {i, :eligible} <- support, do: i
+      source = Enum.find(support, fn {i, _} -> i.id == original end)
 
       cond do
-        supporting == [] ->
+        support == [] ->
           :superseded
 
-        Enum.any?(coverage, fn {gates, _} -> gates == [] end) ->
+        match?({_, :eligible}, source) ->
           :eligible
 
-        true ->
-          dates = coverage |> Enum.map(&elem(&1, 1)) |> Enum.reject(&is_nil/1)
+        eligible == [] ->
+          gates = Enum.map(support, &elem(&1, 1))
+          dates = for {:gated, _, until} <- gates, until, do: until
 
-          {:gated, coverage |> Enum.flat_map(&elem(&1, 0)) |> Enum.uniq(),
+          {:gated, gates |> Enum.flat_map(&elem(&1, 1)) |> Enum.uniq(),
            Enum.min(dates, DateTime, fn -> nil end)}
+
+        NotificationObligation.attempted?(o.id) ->
+          # A surviving equivalent contributor can sustain an already sent
+          # fact after withdrawal. Active holds on its original evidence win.
+          case Enum.find(context.members, fn {i, _} -> i.id == original end) do
+            {i, _} -> member_gate(i, context.maintenance, at)
+            nil -> :eligible
+          end
+
+        mode == :dispatch ->
+          {:replace, Enum.min_by(eligible, & &1.id)}
+
+        true ->
+          :eligible
       end
+    end
+  end
+
+  defp member_gate(i, maintenance, at) do
+    windows = Map.get(maintenance, i.id, [])
+    ack? = Monitoring.acknowledgement_active?(i, at)
+
+    gates =
+      if(ack?, do: ["individual_acknowledgement"], else: []) ++
+        if(windows != [], do: ["maintenance"], else: [])
+
+    if gates == [] do
+      :eligible
+    else
+      until =
+        unless ack? and is_nil(i.acknowledged_until) do
+          ([if(ack?, do: i.acknowledged_until)] ++ Enum.map(windows, & &1.ends_at))
+          |> Enum.reject(&is_nil/1)
+          |> Enum.max(DateTime)
+        end
+
+      {:gated, gates, until}
     end
   end
 
@@ -676,9 +731,10 @@ defmodule Mondek.Conditions do
                   (j.attempt < j.max_attempts or j.state == "executing")
           )
 
-        if budget? and fact_eligibility(fact, group, context, at) == :eligible,
-          do: {:gated, ["higher_severity_delivery"], DateTime.add(at, 30)},
-          else: :eligible
+        if budget? and
+             fact_eligibility(occurrence, fact, group, context, at, :inspect) == :eligible,
+           do: {:gated, ["higher_severity_delivery"], DateTime.add(at, 30)},
+           else: :eligible
 
       nil ->
         :eligible

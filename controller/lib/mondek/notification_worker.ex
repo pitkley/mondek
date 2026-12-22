@@ -66,24 +66,43 @@ defmodule Mondek.NotificationWorker do
 
       eligibility = Monitoring.delivery_context_eligibility(occurrence, context, at)
 
-      eligibility =
+      {occurrence, eligibility} =
         cond do
           eligibility in [:delivered, :superseded, :suppressed] ->
-            eligibility
+            {occurrence, eligibility}
 
           not Mondek.NotificationDelivery.enabled?() ->
-            :delivery_disabled
+            {occurrence, :delivery_disabled}
+
+          match?({:replace, _}, eligibility) ->
+            {:replace, member} = eligibility
+            Mondek.CorrelationDelivery.release_pending!(occurrence.id)
+
+            case Mondek.CorrelationDelivery.inspect_gate(occurrence, at) do
+              :eligible ->
+                next = Conditions.replace_message!(occurrence, context.incident, member, at)
+                {next, Mondek.CorrelationDelivery.gate!(next, case_id, at)}
+
+              gate ->
+                {occurrence, gate}
+            end
 
           eligibility == :eligible ->
-            Mondek.CorrelationDelivery.gate!(occurrence, case_id, at)
+            {occurrence, Mondek.CorrelationDelivery.gate!(occurrence, case_id, at)}
 
           true ->
-            eligibility
+            {occurrence, eligibility}
         end
+
+      id = occurrence.id
+      job = if job, do: %{job | args: Map.put(job.args, "occurrence_id", id)}
 
       if job && job.id && not match?({:gated, _, _}, eligibility),
         do:
-          Repo.update_all(from(j in Oban.Job, where: j.id == ^job.id),
+          Repo.update_all(
+            from(j in Oban.Job,
+              where: j.id == ^job.id and fragment("?->>'occurrence_id' = ?", j.args, ^id)
+            ),
             set: [args: Map.delete(job.args, "mondek_hold_revision")]
           )
 
@@ -105,7 +124,10 @@ defmodule Mondek.NotificationWorker do
           if job && job.id do
             # Oban overwrites meta while snoozing; args retain our durable gate
             # revision so a concurrent cancellation cannot strand a long hold.
-            Repo.update_all(from(j in Oban.Job, where: j.id == ^job.id),
+            Repo.update_all(
+              from(j in Oban.Job,
+                where: j.id == ^job.id and fragment("?->>'occurrence_id' = ?", j.args, ^id)
+              ),
               set: [args: Map.put(job.args, "mondek_hold_revision", occurrence.gate_revision)]
             )
           end
@@ -118,7 +140,7 @@ defmodule Mondek.NotificationWorker do
           {:gated, min(86_400, seconds)}
 
         :eligible ->
-          case Mondek.CorrelationDelivery.spend_native!(id) do
+          case Mondek.CorrelationDelivery.spend_native!(occurrence) do
             :exhausted ->
               Monitoring.change(occurrence, %{status: "exhausted"})
               :exhausted

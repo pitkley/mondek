@@ -361,7 +361,7 @@ defmodule Mondek.Monitoring do
     do: Mondek.MonitoringLoss.delivery_eligibility(occurrence, incident, at)
 
   def delivery_context_eligibility(occurrence, %{kind: :condition, incident: group}, at),
-    do: Conditions.delivery_eligibility(occurrence, group, at)
+    do: Conditions.dispatch_eligibility(occurrence, group, at)
 
   def delivery_context_eligibility(occurrence, %{incident: incident, assignment: assignment}, at),
     do: delivery_eligibility(occurrence, incident, assignment, at)
