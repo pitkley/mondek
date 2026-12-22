@@ -121,7 +121,8 @@ defmodule Mondek.NotificationDestinations do
 
   # Compare equivalent authorities for alias detection only. Frozen ownership
   # continues to use the exact URL fingerprint, including path and query.
-  defp endpoint(url) do
+  @doc false
+  def endpoint(url) do
     uri = URI.new!(url)
     {uri.scheme, String.downcase(uri.host), uri.port, uri.path || "/", uri.query}
   end
