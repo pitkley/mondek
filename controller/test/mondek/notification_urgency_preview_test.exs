@@ -96,7 +96,7 @@ defmodule Mondek.NotificationUrgencyPreviewTest do
     assert [%{"path" => "fallback", "urgency" => "unspecified"}] = facts["audit"]["routes"]
   end
 
-  test "unspecified never expands to other recipients or follows a page-on-impact fixture" do
+  test "an impact without an override leaves unspecified on the recipient fallback" do
     [_, ops] = sample()["recipients"]
     fact = Enum.find(sample()["facts"], &(&1["id"] == "lost-last-backup"))
     scenario = %{sample() | "facts" => [%{fact | "recipients" => [ops["id"]]}]}
