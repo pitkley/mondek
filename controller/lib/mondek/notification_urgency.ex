@@ -1,0 +1,159 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationUrgency do
+  @moduledoc """
+  Pure urgency preferences for one eligible fact at a time. No transport,
+  authorization or scheduling decisions live here. An absent project is
+  distinct from an explicitly unspecified preference within a project.
+  """
+  defstruct defaults: %{}, rules: %{}
+
+  @health ~w(warn crit)
+  @levels ~w(unspecified routine immediate)
+
+  @doc "Validate version 1 and index the winning overrides, independent of sample inventory."
+  def compile!(%{"version" => 1} = project) do
+    keys!(project, ~w(version defaults overrides loss_overrides))
+    defaults = Map.get(project, "defaults", %{})
+    preferences!(defaults, ~w(warn crit loss), true)
+
+    health = Map.get(project, "overrides", [])
+    loss = Map.get(project, "loss_overrides", [])
+    unless is_list(health) and is_list(loss), do: invalid!("Expected arrays of overrides")
+
+    ids = Enum.map(health ++ loss, &rule_id!/1)
+    if ids != Enum.uniq(ids), do: invalid!("Duplicate urgency rule ID")
+
+    entries = Enum.flat_map(health, &health_entries!/1) ++ Enum.map(loss, &loss_entry!/1)
+
+    # Each selector has at most one optional dimension. Check every exact
+    # value against its wildcard, including selectors absent from the sample.
+    groups = Enum.group_by(entries, &elem(&1, 0), &elem(&1, 1))
+
+    rules =
+      Map.new(groups, fn {{scope, field, qualifier} = key, candidates} ->
+        general = if qualifier, do: Map.get(groups, {scope, field, nil}, []), else: []
+        {key, winner!(candidates ++ general, field)}
+      end)
+
+    %__MODULE__{defaults: defaults, rules: rules}
+  end
+
+  def compile!(_), do: invalid!("Expected urgency project version 1")
+
+  @doc "Resolve both severities. Declaration arguments are for admitted values or simulation only."
+  def health(project, fact, check \\ %{}, output \\ %{})
+  def health(nil, _, _, _), do: :installation
+
+  def health(%__MODULE__{} = project, fact, check, output) do
+    preferences!(check, @health, false)
+    preferences!(output, @health, false)
+    scope = {identity!(fact, "source_id"), identity!(fact, "check_key")}
+    key = identity!(fact, "output_key")
+
+    Map.new(@health, fn field ->
+      choice =
+        override(project, scope, field, key) ||
+          preference(output, field, "source_output") ||
+          preference(check, field, "source_check") ||
+          default(project, field)
+
+      {field, choice}
+    end)
+  end
+
+  def loss(nil, _, _), do: :installation
+
+  def loss(%__MODULE__{} = project, fact, recipient) do
+    override(project, loss_scope!(fact), "loss", recipient) || default(project, "loss")
+  end
+
+  defp override(project, scope, field, key) do
+    project.rules[{scope, field, key}] || project.rules[{scope, field, nil}]
+  end
+
+  defp default(project, field) do
+    preference(project.defaults, field, "installation_default") ||
+      %{urgency: "unspecified", origin: "unspecified"}
+  end
+
+  defp preference(values, field, origin) do
+    if value = values[field], do: %{urgency: value, origin: origin}
+  end
+
+  defp rule_id!(%{"id" => id, "priority" => priority})
+       when is_binary(id) and is_integer(priority) and priority in -2_147_483_648..2_147_483_647 do
+    unless Regex.match?(~r/\A[a-zA-Z0-9_-]{1,64}\z/, id), do: invalid!("Invalid urgency rule ID")
+    id
+  end
+
+  defp rule_id!(_), do: invalid!("Each urgency rule needs an ID and integer priority")
+
+  defp health_entries!(rule) do
+    keys!(rule, ~w(id priority source_id check_key output_key warn crit))
+    scope = {identity!(rule, "source_id"), identity!(rule, "check_key")}
+    output = optional!(rule, "output_key")
+    values = Map.take(rule, @health)
+    preferences!(values, @health, true)
+    if values == %{}, do: invalid!("Health override needs warn or crit")
+    for field <- Map.keys(values), do: {{scope, field, output}, rule}
+  end
+
+  defp loss_entry!(rule) do
+    keys!(rule, ~w(id priority runner_id coverage_source_id recipient loss))
+    unless rule["loss"] in @levels, do: invalid!("Invalid loss urgency")
+    {{loss_scope!(rule), "loss", optional!(rule, "recipient")}, rule}
+  end
+
+  defp loss_scope!(rule) do
+    case Map.keys(Map.take(rule, ~w(runner_id coverage_source_id))) do
+      [key] -> {:loss, key, identity!(rule, key)}
+      _ -> invalid!("Loss requires exactly one runner_id or coverage_source_id")
+    end
+  end
+
+  defp winner!(rules, field) do
+    highest = Enum.max_by(rules, & &1["priority"])["priority"]
+
+    case Enum.filter(rules, &(&1["priority"] == highest)) do
+      [rule] ->
+        %{
+          urgency: rule[field],
+          origin: "controller_override",
+          rule_id: rule["id"],
+          priority: highest
+        }
+
+      tied ->
+        ids = tied |> Enum.map(& &1["id"]) |> Enum.sort() |> Enum.take(2) |> Enum.join(", ")
+        invalid!("Tied winning #{field} overrides (#{ids})")
+    end
+  end
+
+  defp preferences!(values, fields, allow_clear) do
+    keys!(values, fields)
+
+    for {field, value} <- values do
+      unless value in @levels and (allow_clear or value != "unspecified"),
+        do: invalid!("Invalid #{field} urgency")
+    end
+  end
+
+  defp optional!(row, key), do: if(Map.has_key?(row, key), do: identity!(row, key))
+
+  defp identity!(row, key) do
+    value = row[key]
+
+    unless is_binary(value) and byte_size(value) in 1..512 and String.trim(value) != "",
+      do: invalid!("Expected a nonempty #{key}")
+
+    value
+  end
+
+  defp keys!(row, allowed) do
+    unless is_map(row) and Map.keys(row) -- allowed == [],
+      do: invalid!("Expected an object with only #{Enum.join(allowed, ", ")}")
+  end
+
+  defp invalid!(message), do: raise(ArgumentError, message)
+end
