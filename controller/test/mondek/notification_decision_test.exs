@@ -89,14 +89,26 @@ defmodule Mondek.NotificationDecisionTest do
 
     for changes <- [%{"eligible" => false}, %{"denied" => ["ops"]}] do
       partial = %{@warn | "supporters" => [Map.merge(@urgent, changes), @routine]}
-      assert [^routine, ^reports] = decide([partial])
+      assert [narrowed, ^reports] = decide([partial])
+      assert Map.delete(narrowed, :gate_supporter_ids) == Map.delete(routine, :gate_supporter_ids)
+
+      assert narrowed.gate_supporter_ids ==
+               if(changes["denied"], do: ["a"], else: ["a", "private-stream"])
     end
 
     hidden = %{@warn | "supporters" => [Map.put(@urgent, "denied", ["ops"])]}
     assert decide([hidden]) == []
     held = %{@warn | "supporters" => [%{@urgent | "eligible" => false}]}
 
-    assert [%{status: "held", preference: nil, supporter_ids: [], destinations: []}] =
+    assert [
+             %{
+               status: "held",
+               preference: nil,
+               supporter_ids: [],
+               gate_supporter_ids: ["private-stream"],
+               destinations: []
+             }
+           ] =
              decide([held])
   end
 
