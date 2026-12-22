@@ -121,6 +121,56 @@ defmodule MondekWeb.NotificationProjectTest do
     assert snapshot() == before
   end
 
+  test "live incidents, impacts, acknowledgement, closure and parameter edits preserve review" do
+    connect()
+    project = manifest()
+    preview = request(project)
+    paging = %{"review_token" => preview["review_token"]}
+    result = measurement("CRIT")
+
+    report =
+      update_in(
+        result,
+        ["results", Access.at(0)],
+        &Map.put(&1, "impacts", [%{"key" => "risk", "label" => "private-label"}])
+      )
+
+    ingest(report)
+    incident = Repo.one!(Incident)
+
+    assert Enum.any?(request(project, paging)["rows"], fn row ->
+             row["open"] && Enum.any?(row["actions"], &(&1["impact_key"] == "risk"))
+           end)
+
+    assert {:ok, _} =
+             Monitoring.acknowledge(
+               incident.id,
+               %{
+                 "mode" => "until_incident_ends",
+                 "revision" => incident.acknowledgement_revision,
+                 "attention_revision" => incident.attention_revision
+               },
+               "operator",
+               at()
+             )
+
+    assert Enum.any?(
+             request(project, paging)["existing_work"]["items"],
+             &("acknowledgement" in &1["gates"])
+           )
+
+    ingest(measurement("OK", 2))
+    refute Enum.any?(request(project, paging)["rows"], & &1["open"])
+    Repo.update_all(Assignment, inc: [desired_generation: 1])
+    assert request(project, paging)["valid"]
+    Repo.update_all(ResultStream, set: [environment: "production"])
+    request(project, paging, 409)
+    Repo.update_all(ResultStream, set: [retired_at: at()])
+    empty = request(project)
+    Repo.update_all(ResultStream, set: [retired_at: nil])
+    request(project, %{"review_token" => empty["review_token"]}, 409)
+  end
+
   test "assignments without active outputs never introduce a runner loss scope" do
     Repo.update_all(ResultStream, set: [retired_at: at()])
     Repo.update_all(Assignment, set: [runner_id: nil])
