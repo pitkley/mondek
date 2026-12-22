@@ -454,9 +454,6 @@ defmodule Mondek.RetentionSweeper do
     UNION ALL
     SELECT observation_id::text FROM publisher_lifecycle_evidence
     UNION ALL
-    SELECT ref->>'observation_id' FROM monitoring_interruptions i,
-      LATERAL (VALUES (i.member), (i.evidence)) refs(ref)
-    UNION ALL
     SELECT details->>'observation_id' FROM monitoring_gaps
     UNION ALL
     SELECT ref->>'observation_id' FROM monitoring_incidents m,
@@ -475,8 +472,6 @@ defmodule Mondek.RetentionSweeper do
     """
     EXISTS (
       SELECT 1 FROM (
-        SELECT member AS details FROM monitoring_interruptions
-        UNION ALL
         SELECT details FROM monitoring_gaps
         UNION ALL
         SELECT unnest(member_snapshot) AS details FROM monitoring_incidents

@@ -486,8 +486,11 @@ defmodule Mondek.MonitoringLoss do
           if admitted != [], do: MonitoringMembership.admit!(updated, query, admitted)
           if added != [], do: admit_notices!(updated, added, at)
 
-          if changed and count < MapSet.size(previous) + length(added),
-            do: MonitoringMembership.retire_empty!(updated, ids)
+          if changed and count < MapSet.size(previous) + length(added) do
+            MonitoringMembership.retire_empty!(updated, ids)
+            ended = MapSet.difference(previous, MapSet.new(ids))
+            MonitoringMembership.discard_ended!(updated, MapSet.to_list(ended))
+          end
 
           wake!(episode.id)
         end
@@ -604,6 +607,7 @@ defmodule Mondek.MonitoringLoss do
   end
 
   defp close!(incident, reason, at) do
+    previous_ids = incident.active_gap_ids || []
     evidence = if reason == "monitoring_restored", do: closing_evidence(incident, at), else: []
 
     if incident.acknowledgement_mode do
@@ -636,6 +640,7 @@ defmodule Mondek.MonitoringLoss do
       set: [status: "superseded"]
     )
 
+    MonitoringMembership.discard_ended!(incident, previous_ids)
     wake!(incident.id)
 
     if Mondek.NotificationDelivery.enabled?() do
