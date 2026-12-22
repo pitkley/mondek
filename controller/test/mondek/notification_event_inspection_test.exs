@@ -38,6 +38,78 @@ defmodule Mondek.NotificationEventInspectionTest do
   end
 
   @tag :tmp_dir
+  test "waiting siblings add no queries to a summary page", %{tmp_dir: dir} do
+    ids = for i <- 1..16, do: "receiver_#{i}"
+    NotificationFanout.configure(dir, "https://example.invalid", ids)
+    connect()
+
+    counts =
+      for {key, size} <- [{"capacity", 1}, {"readiness", 3}, {"backlog", 16}] do
+        NotificationFanout.select(Enum.take(ids, size))
+        sample(key, "CRIT", 1, size)
+        now = DateTime.add(at(), size)
+        notices = Repo.all(from o in Occurrence, where: o.inserted_at == ^now)
+        assert length(notices) == size
+        [notice | _] = notices
+
+        query_count(fn ->
+          [row] = Monitoring.inspect_occurrences([notice], now)
+          assert [%{"total" => ^size, "summary" => summary}] = row["delivery_events"]
+          assert summary == "0 of #{size} delivered · #{size} pending"
+        end)
+      end
+
+    assert [same, same, same] = counts
+    assert same > 0
+  end
+
+  @tag :tmp_dir
+  test "summary uses a recorded hold only until it is due or invalidated", %{tmp_dir: dir} do
+    NotificationFanout.configure(dir)
+    connect()
+    ingest(measurement("CRIT"))
+    a = Repo.get_by!(Occurrence, destination: "webhook:a")
+    b = Repo.get_by!(Occurrence, destination: "webhook:b")
+    job = Repo.one!(from j in Oban.Job, where: fragment("?->>'occurrence_id'", j.args) == ^b.id)
+    deadline = DateTime.add(at(), 60)
+    Mondek.NotificationScheduler.record!(b, job, at(), ["maintenance"], deadline, false)
+
+    summary = fn now ->
+      [event] = NotificationEventInspection.for_occurrences([a.id], now, :summary)[a.id]
+      event["summary"]
+    end
+
+    assert summary.(at()) == "0 of 2 delivered · 1 held · 1 pending"
+    assert summary.(deadline) == "0 of 2 delivered · 2 pending"
+    Monitoring.change(b, %{gate_revision: b.gate_revision + 1})
+    assert summary.(at()) == "0 of 2 delivered · 2 pending"
+  end
+
+  defp query_count(fun) do
+    handler = make_ref()
+    counter = :counters.new(1, [])
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:mondek, :repo, :query],
+        &__MODULE__.count_query/4,
+        {self(), counter}
+      )
+
+    try do
+      fun.()
+      :counters.get(counter, 1)
+    after
+      :telemetry.detach(handler)
+    end
+  end
+
+  def count_query(_, _, _, {owner, counter}) do
+    if self() == owner, do: :counters.add(counter, 1, 1)
+  end
+
+  @tag :tmp_dir
   test "separate prior coverage from acceptance, keep the original denominator and bound failed history",
        %{tmp_dir: dir} do
     NotificationFanout.configure(dir)

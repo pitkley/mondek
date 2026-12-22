@@ -88,7 +88,7 @@ defmodule Mondek.NotificationEventInspection do
         [Enum.map(ids, &Ecto.UUID.dump!/1)]
       )
 
-    live = live_work(rows, at, inspected)
+    live = live_work(rows, at, mode, inspected)
 
     projected =
       rows
@@ -105,15 +105,109 @@ defmodule Mondek.NotificationEventInspection do
     if mode == :summary, do: projected, else: with_attempts(projected)
   end
 
-  defp live_work(rows, at, inspected) do
+  defp live_work(rows, at, mode, inspected) do
     ids =
       for %{"status" => s, "occurrence_id" => id, "outcome" => outcome} <- rows,
           s in ["pending", "retrying"],
           outcome != "covered",
-          not Map.has_key?(inspected, id),
+          mode == :summary or not Map.has_key?(inspected, id),
           uniq: true,
           do: id
 
+    case mode do
+      :summary -> summary_gates(ids, at)
+      :detail -> detail_gates(ids, at, inspected)
+    end
+  end
+
+  # Use the same snapshot for every row of an event, even when its siblings
+  # span pages. Never load rendered messages or run admission for each sibling.
+  defp summary_gates([], _), do: %{}
+
+  defp summary_gates(ids, at) do
+    Repo.all(
+      from o in Occurrence,
+        left_join: i in Mondek.Incident,
+        on: i.id == o.incident_id,
+        left_join: c in Mondek.ConditionIncident,
+        on: c.id == o.condition_incident_id,
+        left_join: m in Mondek.MonitoringIncident,
+        on: m.id == o.monitoring_incident_id,
+        left_join: r in Mondek.CorrelationReservation,
+        on: r.occurrence_id == o.id and r.status == "reserved",
+        where: o.id in ^ids,
+        select: %{
+          id: o.id,
+          kind: o.kind,
+          destination: o.destination,
+          payload: %{
+            "email" => %{
+              "from" => o.payload["email"]["from"],
+              "destination_id" => o.payload["email"]["destination_id"]
+            },
+            "webhook_delivery" => %{
+              "destination_id" => o.payload["webhook_delivery"]["destination_id"],
+              "destination_hash" => o.payload["webhook_delivery"]["destination_hash"]
+            }
+          },
+          incident: map(i, [:status, :acknowledgement_mode, :acknowledged_until]),
+          condition: map(c, [:status, :acknowledgement_mode, :acknowledged_until]),
+          loss: map(m, [:status, :acknowledgement_mode, :acknowledged_until]),
+          # A scoped acknowledgement holds a split only if it covers every
+          # admitted interruption still present in that message.
+          covered:
+            fragment(
+              """
+              ? IS NULL OR NOT EXISTS (
+                SELECT FROM monitoring_notice_members n WHERE n.occurrence_id=?
+                  AND n.gap_id=ANY(?) AND NOT (n.gap_id=ANY(?))
+              )
+              """,
+              m.covered_gap_ids,
+              o.id,
+              m.active_gap_ids,
+              m.covered_gap_ids
+            ),
+          reserved: not is_nil(r.id),
+          deadline: o.transport_expires_at,
+          holds:
+            fragment(
+              "CASE WHEN ?.processed_revision = ?.gate_revision AND (?.next_due_at IS NULL OR ?.next_due_at > ?) THEN ?.hold_reasons END",
+              o,
+              o,
+              o,
+              o,
+              type(^at, :utc_datetime_usec),
+              o
+            )
+        }
+    )
+    |> Map.new(fn row ->
+      ack =
+        row.covered and row.kind not in ["resolved", "flapping_recovery"] and
+          Enum.any?(
+            [row.incident, row.condition, row.loss],
+            &Monitoring.acknowledgement_active?(&1, at)
+          )
+
+      holds =
+        (row.holds || []) --
+          ["transport_unavailable", "delivery_disabled", "exact_batch_delivery"]
+
+      held = row.reserved || ack || holds != []
+
+      blocked =
+        (not held or not is_nil(row.deadline)) and not NotificationDelivery.available?(row)
+
+      {row.id,
+       %{
+         "gates" => if(blocked, do: ["transport_unavailable"], else: []),
+         "waiting_on_gates" => held
+       }}
+    end)
+  end
+
+  defp detail_gates(ids, at, inspected) do
     # Only load off-page siblings that need gate evaluation. Keep payloads
     # scoped to a single batch even on a large page of unrelated events.
     ids
