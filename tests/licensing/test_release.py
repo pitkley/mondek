@@ -1,10 +1,12 @@
 # Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 # SPDX-License-Identifier: Apache-2.0
+import gzip
 import hashlib
 import io
 import json
 import re
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -14,6 +16,34 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import release  # noqa: E402
 from release import version_contract  # noqa: E402
+
+
+class ReleaseArchiveTest(unittest.TestCase):
+    def test_gnu_archive_becomes_reproducible_pax(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sdk.tar.gz"
+            name = "sdk/" + "é" * 110
+            with tarfile.open(path, "w:gz", format=tarfile.GNU_FORMAT) as source:
+                folder = tarfile.TarInfo("sdk")
+                folder.type = tarfile.DIRTYPE
+                source.addfile(folder)
+                member = tarfile.TarInfo(name)
+                member.mode = 0o755
+                member.size = 3
+                source.addfile(member, io.BytesIO(b"sdk"))
+            original = path.read_bytes()
+            release.normalize_sdist(path)
+            normalized = path.read_bytes()
+            data = gzip.decompress(normalized)
+            self.assertEqual(data[257:265], tarfile.POSIX_MAGIC)
+            self.assertEqual(data[512 + 156], ord("x"))
+            with tarfile.open(path) as archive:
+                self.assertEqual(archive.getnames(), ["sdk", name])
+                self.assertEqual(archive.getmember(name).mode, 0o755)
+                self.assertEqual(archive.extractfile(name).read(), b"sdk")
+            path.write_bytes(original)
+            release.normalize_sdist(path)
+            self.assertEqual(normalized, path.read_bytes())
 
 
 class ReleaseVersionTest(unittest.TestCase):
