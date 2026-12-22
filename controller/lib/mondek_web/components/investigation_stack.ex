@@ -888,6 +888,7 @@ defmodule MondekWeb.InvestigationStack do
   defp entity_body(%{state: %{identity: {"notification", _}}} = assigns) do
     ~H"""
     <NotificationDetail.body
+      notification_path={fn id -> destination(@host_assigns, {"notification", id}) end}
       inspection={@state.data}
       now={@host_assigns.now}
       full_page={@full_page}
@@ -931,6 +932,7 @@ defmodule MondekWeb.InvestigationStack do
 
     ~H"""
     <PreviewIncidentDetail.body
+      notification_path={fn id -> destination(@host_assigns, {"notification", id}) end}
       incident={@incident}
       detail={@detail}
       kind={@kind}

@@ -13,6 +13,7 @@ defmodule MondekWeb.NotificationDetail do
   attr :entity, :string, required: true
   attr :retry_drafts, :map, default: %{}
   attr :feedback, :any, default: nil
+  attr :notification_path, :any, required: true
   attr :id_prefix, :string, default: ""
   attr :incident_path, :any, required: true
   attr :result_path, :any, required: true
@@ -141,6 +142,12 @@ defmodule MondekWeb.NotificationDetail do
             {elem(@feedback, 1)}
           </p>
         </PreviewDetail.card>
+        <MondekWeb.DeliveryEvidence.detail
+          notification_path={@notification_path}
+          notice={@notice}
+          id_prefix={@id_prefix}
+          level={if @full_page, do: 2, else: 3}
+        />
         <PreviewDetail.card
           level={if @full_page, do: 2, else: 3}
           id={@id_prefix <> "notification-attempts"}

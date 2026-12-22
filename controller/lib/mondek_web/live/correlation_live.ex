@@ -392,7 +392,10 @@ defmodule MondekWeb.CorrelationLive do
             <li :for={b <- @detail["delivery"].batches}>
               {b.id}: {b.status}, terminal {b.terminal_status}
               <ul>
-                <li :for={m <- b.members}>{m.occurrence_id}: {m.status}</li>
+                <li :for={m <- b.members}>
+                  <.link navigate={"/notifications/#{m.occurrence_id}/full"}>{m.occurrence_id}</.link>: {m.status}
+                  <MondekWeb.DeliveryEvidence.summaries events={m[:delivery_events]} />
+                </li>
               </ul>
             </li>
           </ul>
