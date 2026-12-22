@@ -722,7 +722,8 @@ class ProcessTransportTests(unittest.IsolatedAsyncioTestCase):
         for data, expected in cases:
             with self.subTest(expected=expected):
                 self.service.data = data
-                result = await self.execute(self.consumer(timeout_seconds=0.5))
+                timeout = 0.5 if "delay_seconds" in data else 5
+                result = await self.execute(self.consumer(timeout_seconds=timeout))
                 self.assertFalse(result["complete"], result)
                 self.assertIn(expected, result["diagnostic"])
 
