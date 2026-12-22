@@ -227,6 +227,31 @@ defmodule Mondek.ConditionDeliveryTest do
     assert closed.closing_observation_id == recovery_b["id"]
   end
 
+  test "replacement is committed before the webhook and a retry sends identical evidence" do
+    receiver = receiver(503)
+    [first, second] = install(check_specs())
+    send_sample(first, "CRIT", 1, at())
+    original = occurrence("CRIT")
+    queued = job(original)
+    send_sample(second, "CRIT", 1, at())
+    send_sample(first, "OK", 2, DateTime.add(at(), 1))
+    assert {:error, _} = NotificationWorker.perform(queued)
+    assert_receive {:condition_webhook, _, body, true}
+    assert body["contribution_id"] != original.payload["contribution_id"]
+    next = Repo.get!(Occurrence, body["occurrence_id"])
+    assert next.payload == body
+    assert next.obligation_id == original.id
+    assert next.status == "retrying"
+    assert job(next).id == queued.id
+
+    Agent.update(receiver, &%{&1 | status: 204})
+    assert :ok = NotificationWorker.perform(Repo.reload!(queued))
+    assert_receive {:condition_webhook, _, ^body, true}
+    assert Repo.reload!(next).status == "delivered"
+    assert Repo.get!(ConditionFact, next.covered_warn_fact_id).covered_by_occurrence_id == next.id
+    assert Repo.get!(Mondek.CorrelationCredit, next.id).spent == 2
+  end
+
   test "rejected group delivery, explicit retry and shared hold preserve payload and fact budget" do
     receiver = receiver(503)
     {_checks, group} = fire_pair()

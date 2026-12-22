@@ -354,6 +354,128 @@ defmodule Mondek.ConditionsTest do
              )
   end
 
+  test "an unattempted shared fact changes evidence once without changing its delivery budget" do
+    first = member("First")
+    second = member("Second")
+    group = record(first, "CRIT", 1)
+    original = occurrence(group, "severity", "CRIT")
+    record(second, "CRIT", 2)
+    maintain(first, 60)
+    job = Repo.one!(from j in Oban.Job, where: j.worker == "Mondek.NotificationWorker")
+    Monitoring.change(job, %{attempt: 3, max_attempts: 7})
+    credit = Repo.get!(CorrelationCredit, original.id)
+    Monitoring.change(credit, %{epoch: 2, limit: 7})
+    old = Repo.reload!(original)
+
+    assert {:ok, {next, attempt}} = NotificationWorker.begin_attempt(original.id, tick(4), job)
+    assert next.id != original.id
+    assert next.obligation_id == original.id
+    assert next.message_version == 2
+    assert next.gate_revision == old.gate_revision
+    assert next.destination == original.destination
+    assert next.payload["occurrence_id"] == next.id
+    assert next.payload["contribution_id"] != original.payload["contribution_id"]
+    assert next.payload["requested_fact"] == original.payload["requested_fact"]
+
+    assert Repo.get_by!(OccurrenceEvidence, occurrence_id: next.id).incident_id ==
+             next.payload["contribution_id"]
+
+    assert attempt.occurrence_id == next.id
+    assert Repo.reload!(original).payload == original.payload
+    assert Repo.reload!(original).status == "superseded"
+    refute Repo.get(CorrelationCredit, original.id)
+    assert %{epoch: 2, spent: 1, limit: 7} = Repo.get!(CorrelationCredit, next.id)
+    assert {:ok, :superseded} = NotificationWorker.begin_attempt(original.id, tick(5), job)
+    assert %{attempt: 3, max_attempts: 7} = resumed = Repo.reload!(job)
+    assert resumed.args["occurrence_id"] == next.id
+    assert Repo.aggregate(Mondek.NotificationObligation, :count) == 1
+
+    assert_raise Postgrex.Error, ~r/message identity is immutable/, fn ->
+      Monitoring.change(next, %{message_version: 3})
+    end
+
+    assert_raise Ecto.ConstraintError, fn ->
+      Repo.insert!(%{original | id: Ecto.UUID.generate()})
+    end
+  end
+
+  test "an attempted Critical held on its original evidence cannot block a Warning" do
+    first = member("First")
+    group = record(member("Warning"), "WARN", 1)
+    record(first, "CRIT", 2)
+    critical = occurrence(group, "severity", "CRIT")
+    warning = occurrence(group, "severity", "WARN")
+    assert {:ok, {_, attempt}} = NotificationWorker.begin_attempt(critical.id, tick(3))
+    Monitoring.change(attempt, %{status: "failed_or_ambiguous", finished_at: tick(4)})
+    Monitoring.change(Repo.reload!(critical), %{status: "retrying"})
+    record(member("Peer"), "CRIT", 5)
+    maintain(first, 60)
+    group = Repo.reload!(group)
+
+    assert {:gated, ["maintenance"], _} =
+             Conditions.delivery_eligibility(critical, group, tick(6))
+
+    assert {:ok, {:gated, 54}} = NotificationWorker.begin_attempt(critical.id, tick(6))
+    assert :eligible = Conditions.delivery_eligibility(warning, group, tick(6))
+
+    retire(first, "source_removed", tick(7))
+    assert {:ok, {retry, _}} = NotificationWorker.begin_attempt(critical.id, tick(8))
+    assert retry.id == critical.id
+    assert retry.payload == critical.payload
+    assert Repo.get!(CorrelationCredit, critical.id).spent == 2
+  end
+
+  test "competing dispatches replace a stale message only once" do
+    first = member("First")
+    group = record(first, "CRIT", 1)
+    original = occurrence(group, "severity", "CRIT")
+    record(member("Peer"), "CRIT", 2)
+    maintain(first, 60)
+
+    results =
+      1..2
+      |> Enum.map(fn _ ->
+        Task.async(fn ->
+          NotificationWorker.begin_attempt(original.id, tick(4))
+        end)
+      end)
+      |> Task.await_many()
+
+    assert {:ok, :superseded} in results
+    assert [%{message_version: 2} = current] = for({:ok, {o, %Attempt{}}} <- results, do: o)
+    assert Repo.one!(Attempt).occurrence_id == current.id
+    assert Repo.aggregate(Occurrence, :count) == 2
+    assert Repo.one!(CorrelationCredit).spent == 1
+  end
+
+  test "a pending reservation releases before replacement without a second collection period" do
+    {batch, nil, crit, _, other, [_, first, _]} = shared_batch(:pending)
+    record(member("Alternate", source: "three"), "CRIT", 5)
+    maintain(first, 60)
+    assert {:ok, {next, _}} = NotificationWorker.begin_attempt(crit.id, tick(6))
+    assert next.obligation_id == crit.id
+    assert Repo.reload!(batch).status == "released"
+    assert Repo.get!(CorrelationCredit, next.id).handover_until == batch.deadline
+    assert Repo.get!(CorrelationCredit, other.id).spent == 0
+    assert {:ok, :done} = CorrelationDelivery.begin_attempt(batch.id, tick(7))
+    refute Repo.exists?(CorrelationAttempt)
+  end
+
+  test "an admitted batch pins its evidence even after ambiguous release" do
+    {batch, attempt, crit, _, _, [_, first, _]} = shared_batch()
+    record(member("Alternate", source: "three"), "CRIT", 5)
+    maintain(first, 60)
+
+    assert {:ok, _} =
+             CorrelationDelivery.finish(batch.id, attempt.id, {:error, :timeout}, tick(6))
+
+    assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(crit.id, tick(7))
+    assert {:ok, {retry, _}} = NotificationWorker.begin_attempt(crit.id, tick(61))
+    assert retry.id == crit.id
+    assert retry.payload == crit.payload
+    assert Repo.get!(CorrelationCredit, crit.id).spent == 2
+  end
+
   test "withdrawing the original observer keeps equivalent support and frozen notification provenance" do
     linux = member("Linux")
     elastic = member("Elasticsearch")
@@ -766,7 +888,7 @@ defmodule Mondek.ConditionsTest do
     assert Repo.aggregate(Assignment, :count) >= 4
   end
 
-  defp shared_batch do
+  defp shared_batch(state \\ :admitted) do
     linux = member("Linux", source: "one")
     elastic = member("Elastic", source: "two")
     disk = member("Other", key: "other.disk")
@@ -800,7 +922,12 @@ defmodule Mondek.ConditionsTest do
 
     assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(crit.id, tick(4))
     batch = Repo.one!(CorrelationBatch)
-    {:ok, {:send, _, attempt, _}} = CorrelationDelivery.begin_attempt(batch.id, tick(4))
+
+    attempt =
+      if state == :admitted do
+        {:ok, {:send, _, attempt, _}} = CorrelationDelivery.begin_attempt(batch.id, tick(4))
+        attempt
+      end
 
     {batch, attempt, crit, warn, occurrence(other, "severity", "CRIT"), [linux, elastic, disk]}
   end

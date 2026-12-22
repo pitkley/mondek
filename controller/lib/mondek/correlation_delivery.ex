@@ -225,10 +225,29 @@ defmodule Mondek.CorrelationDelivery do
 
   defp held(at), do: {:gated, ["exact_batch_delivery"], DateTime.add(at, 1, :second)}
 
-  def spend_native!(id) do
+  # A pending batch has no admission. The complete owner set is locked by
+  # lock_native!/1. Preserve handover_until so no survivor gets a second wait.
+  def release_pending!(occurrence_id) do
+    batch =
+      Repo.one(
+        from r in CorrelationReservation,
+          join: b in CorrelationBatch,
+          on: b.id == r.batch_id,
+          where:
+            r.occurrence_id == ^occurrence_id and r.status == "reserved" and b.status == "pending",
+          select: b,
+          lock: "FOR UPDATE"
+      )
+
+    if batch, do: release!(batch)
+  end
+
+  def spend_native!(%Occurrence{id: id} = occurrence) do
     case Repo.get(CorrelationCredit, id) do
       nil ->
-        :ok
+        if Repo.get!(Mondek.NotificationObligation, occurrence.obligation_id).legacy_uncredited,
+          do: :ok,
+          else: :exhausted
 
       c when c.spent < c.limit ->
         CaseControls.change_row(c, %{spent: c.spent + 1})
