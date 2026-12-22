@@ -86,40 +86,136 @@ defmodule NotificationAdmission do
             Mondek.Fixtures.seed_source_checks()
             instrument()
 
-            for {layout, queues} <- [
-                  idle: [notifications: 4],
-                  shared: [notifications: 4],
-                  split: [notifications: 2, sibling: 2],
-                  legacy: [notifications: 4, notification_legacy: 2]
-                ] do
-              {:ok, oban} = Oban.start_link(repo: Repo, queues: queues, plugins: false)
-              {:ok, scheduler} = NotificationScheduler.start_link([])
+            timings =
+              for {layout, queues} <- [
+                    idle: [notifications: 4],
+                    shared: [notifications: 4],
+                    split: [notifications: 2, sibling: 2],
+                    legacy: [notifications: 4, notification_legacy: 2]
+                  ] do
+                {:ok, oban} = Oban.start_link(repo: Repo, queues: queues, plugins: false)
+                {:ok, scheduler} = NotificationScheduler.start_link([])
 
-              try do
-                samples = for _ <- 1..@runs, do: sample(layout, port)
+                try do
+                  samples = for _ <- 1..@runs, do: sample(layout, port)
 
-                %{
-                  layout: layout,
-                  slots: Map.new(queues),
-                  samples: samples,
-                  summary_ms: summary(samples)
-                }
-              after
-                GenServer.stop(scheduler)
-                Supervisor.stop(oban)
+                  %{
+                    layout: layout,
+                    slots: Map.new(queues),
+                    samples: samples,
+                    summary_ms: summary(samples)
+                  }
+                after
+                  GenServer.stop(scheduler)
+                  Supervisor.stop(oban)
+                end
               end
-            end
+
+            backlog = for mode <- [:webhook, :off], do: case_backlog(mode)
+            {timings, backlog}
           end,
           pool_size: 12
         )
 
-      IO.puts(Jason.encode!(%{stall_ms: @stall_ms, results: results}))
+      {timings, backlog} = results
+      IO.puts(Jason.encode!(%{stall_ms: @stall_ms, results: timings, case_backlog: backlog}))
     after
       :telemetry.detach(__MODULE__)
       :erlang.trace_pattern(@admit, false, [:local])
       :erlang.trace_pattern(@request, false, [:local])
       Supervisor.stop(sink)
       :ok = Repo.__adapter__().storage_down(config)
+    end
+  end
+
+  # Queue actual native work first. Reconcile an expired acknowledgement
+  # while that queue is busy, and verify the effect, not just job selection.
+  defp case_backlog(mode) do
+    Application.put_env(:mondek, :notification_adapter, mode)
+
+    {:ok, %{"id" => assignment}} =
+      Mondek.Fixtures.create_source_fixture("blocked", "Blocked", %{"path" => "/"})
+
+    incident =
+      Repo.insert!(%Incident{
+        assignment_id: assignment,
+        health: "CRIT",
+        opened_at: DateTime.utc_now(),
+        opening_generation: 1
+      })
+
+    %{num_rows: 2000} =
+      Repo.query!(
+        """
+        WITH notices AS (
+          INSERT INTO occurrences (id,incident_id,kind,attention_revision,payload,destination,inserted_at)
+          SELECT gen_random_uuid(),$1,'update',i,'{"webhook_delivery":{"destination_id":"removed"}}',
+                 'webhook:removed',now() FROM generate_series(1,2000) i RETURNING id
+        )
+        INSERT INTO oban_jobs (worker, queue, args)
+        SELECT 'Mondek.NotificationWorker','notifications',jsonb_build_object('occurrence_id',id) FROM notices
+        """,
+        [Ecto.UUID.dump!(incident.id)]
+      )
+
+    [[id]] =
+      Repo.query!("""
+      WITH c AS (
+        INSERT INTO correlation_cases (id,title,inserted_at) VALUES (gen_random_uuid(),'Probe',now())
+        RETURNING id,topology_revision
+      )
+      INSERT INTO correlation_acknowledgements
+        (id,case_id,revision,topology_revision,mode,until,ceiling,note,actor,inserted_at)
+      SELECT gen_random_uuid(),id,1,topology_revision,'until',now()-interval '1 minute','CRIT','','probe',now()
+      FROM c RETURNING case_id::text
+      """).rows
+
+    :ok = Mondek.NotificationQueues.reassign()
+
+    assert [[2000]] ==
+             Repo.query!(
+               "SELECT count(*) FROM oban_jobs WHERE queue='notification_control' AND state='available'"
+             ).rows
+
+    {:ok, oban} =
+      Oban.start_link(
+        repo: Repo,
+        queues: [notification_control: 1, notification_cases: 1],
+        plugins: false
+      )
+
+    try do
+      reason = if mode == :off, do: "delivery_disabled", else: "transport_unavailable"
+
+      assert Enum.any?(1..100, fn _ ->
+               Process.sleep(20)
+
+               Repo.query!(
+                 "SELECT 1 FROM occurrences WHERE incident_id=$1 AND $2=ANY(hold_reasons) LIMIT 1",
+                 [Ecto.UUID.dump!(incident.id), reason]
+               ).num_rows == 1
+             end)
+
+      job = Mondek.CorrelationDelivery.enqueue!(%{"case_id" => id})
+      wait_for_completion([job.id], System.monotonic_time(:millisecond) + 2000)
+      job = Repo.reload!(job)
+      assert Mondek.CaseControls.latest(id).ended_at
+
+      [[remaining]] =
+        Repo.query!(
+          "SELECT count(*) FROM oban_jobs WHERE queue='notification_control' AND state='available'"
+        ).rows
+
+      assert remaining > 0
+
+      %{
+        mode: mode,
+        queued_ms: ms(job.attempted_at, job.inserted_at),
+        remaining: remaining
+      }
+    after
+      Supervisor.stop(oban)
+      Repo.query!("DELETE FROM oban_jobs WHERE queue='notification_control'")
     end
   end
 

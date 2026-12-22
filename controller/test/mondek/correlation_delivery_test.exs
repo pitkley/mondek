@@ -573,11 +573,11 @@ defmodule Mondek.CorrelationDeliveryTest do
     assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(occurrence(a).id, at())
     batch = Repo.one!(CorrelationBatch)
     job = CorrelationDelivery.enqueue!(%{"case_id" => id})
-    assert job.queue == "notification_control"
+    assert job.queue == "notification_cases"
     Repo.update_all(Oban.Job, set: [queue: "notifications"])
     set_notification_adapter(:off)
     :ok = Mondek.NotificationQueues.reassign()
-    assert Repo.reload!(job).queue == "notification_control"
+    assert Repo.reload!(job).queue == "notification_cases"
 
     assert Repo.exists?(
              from j in Oban.Job,

@@ -120,14 +120,19 @@ defmodule NotificationUpgrade do
   defp verify_queue_handover do
     Repo.query!("""
     INSERT INTO oban_jobs (worker, queue, args, state, attempt, max_attempts)
-    SELECT 'Mondek.CorrelationDeliveryWorker', 'notifications',
+    SELECT 'Mondek.CorrelationDeliveryWorker', 'notification_control',
            jsonb_build_object('case_id', gen_random_uuid()), 'retryable', 1, 3
     FROM generate_series(1,205)
     """)
 
     Repo.query!("""
-    UPDATE oban_jobs SET queue='notification_control' WHERE id IN
+    UPDATE oban_jobs SET queue='notification_cases' WHERE id IN
       (SELECT id FROM oban_jobs WHERE worker='Mondek.CorrelationDeliveryWorker' ORDER BY id LIMIT 100)
+    """)
+
+    Repo.query!("""
+    UPDATE oban_jobs SET state='executing', attempted_at=now()-interval '3 minutes'
+    WHERE id=(SELECT max(id) FROM oban_jobs WHERE worker='Mondek.CorrelationDeliveryWorker')
     """)
 
     history = fn ->
@@ -143,7 +148,7 @@ defmodule NotificationUpgrade do
       assert [[205]] ==
                Repo.query!("""
                SELECT count(*) FROM oban_jobs WHERE worker='Mondek.CorrelationDeliveryWorker'
-                 AND args ? 'case_id' AND queue='notification_control'
+                 AND args ? 'case_id' AND queue='notification_cases'
                """).rows
     end
   end
