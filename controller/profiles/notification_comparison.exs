@@ -1,6 +1,7 @@
 # Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 # SPDX-License-Identifier: Apache-2.0
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_comparison.exs
+# Append --outage to race a 5,000-interruption job against three real writers.
 defmodule NotificationComparisonProfile do
   @moduledoc """
   A fresh individual CRIT per sample, followed by observation and job replay.
@@ -12,17 +13,21 @@ defmodule NotificationComparisonProfile do
   alias Mondek.{
     Attempt,
     Fixtures,
+    Maintenance,
+    MonitoringLoss,
     NotificationActivation,
     NotificationComparison,
     NotificationDestinations,
     NotificationPolicy,
     NotificationPolicyFixture,
     NotificationProjectPreview,
+    NotificationRestrictions,
     Occurrence,
     Repo
   }
 
   @samples 20
+  @interruptions 5_000
 
   def run do
     :test = Mix.env()
@@ -55,9 +60,21 @@ defmodule NotificationComparisonProfile do
       configure(path, 1)
       {:ok, _} = Application.ensure_all_started(:mondek)
       :ok = :telemetry.attach(__MODULE__, [:mondek, :repo, :query], &__MODULE__.query/4, self())
-      results = for count <- [1, 3, 16], do: measure(path, count)
+
+      results =
+        case System.argv() do
+          [] ->
+            %{
+              samples_per_count: @samples,
+              results: for(count <- [1, 3, 16], do: measure(path, count))
+            }
+
+          ["--outage"] ->
+            outage(path)
+        end
+
       false = Repo.exists?(Attempt)
-      IO.puts(Jason.encode!(%{samples_per_count: @samples, results: results}))
+      IO.puts(Jason.encode!(results))
     after
       :telemetry.detach(__MODULE__)
       Application.stop(:mondek)
@@ -80,7 +97,7 @@ defmodule NotificationComparisonProfile do
     ids
   end
 
-  defp measure(path, count) do
+  defp install(path, count) do
     NotificationPolicyFixture.reset!()
     ids = configure(path, count)
     :ignore = NotificationActivation.start_link([])
@@ -125,6 +142,11 @@ defmodule NotificationComparisonProfile do
 
     {:ok, 1} = NotificationPolicy.install(manifest, token, 0, "profile")
     {:ok, 0} = NotificationComparison.tick()
+    {ids, manifest}
+  end
+
+  defp measure(path, count) do
+    {ids, _} = install(path, count)
     sample(ids)
     samples = for _ <- 1..@samples, do: sample(ids)
 
@@ -198,8 +220,157 @@ defmodule NotificationComparisonProfile do
     }
   end
 
-  def query(_, _, _, owner) when self() == owner do
+  # Keep the published inventory small so the contention probe measures
+  # blocking by the comparison, independently of inventory review cost.
+  # Only the pending gap rows are synthetic. The native loss reducer owns
+  # admission, membership, message creation and event capture.
+  defp seed_loss do
+    {:ok, _} = Fixtures.connect()
+    {:ok, _} = MonitoringLoss.reconcile(Fixtures.at())
+    report = Fixtures.measurement("OK")
+
+    Repo.query!(
+      """
+      WITH sample AS (SELECT * FROM monitoring_gaps ORDER BY key LIMIT 1),
+           extra AS (SELECT gen_random_uuid()::text AS stream
+                     FROM generate_series(1, $1 - (SELECT count(*) FROM monitoring_gaps)))
+      INSERT INTO monitoring_gaps(key,identity,scope_key,details,since_at,ready_at)
+      SELECT stream,gen_random_uuid(),scope_key,
+             details || jsonb_build_object('key',stream,'stream_id',stream,
+                         'assignment_id',stream,'source_key',stream,'coverage_id',stream),
+             since_at,ready_at
+      FROM extra CROSS JOIN sample
+      """,
+      [@interruptions]
+    )
+
+    {:ok, _} =
+      Repo.transaction(fn ->
+        NotificationActivation.lock!()
+        Maintenance.lock!(:shared)
+
+        MonitoringLoss.reconcile_runner!(
+          Fixtures.control()["installation_id"],
+          DateTime.add(Fixtures.at(), 86_400),
+          report["assignment_id"]
+        )
+      end)
+
+    [[@interruptions]] = Repo.query!("SELECT count(*) FROM monitoring_interruptions").rows
+    {:ok, 1} = NotificationComparison.tick()
+    job = Repo.one!(from j in Oban.Job, where: j.worker == "Mondek.NotificationComparison")
+    {job, report}
+  end
+
+  defp outage(path) do
+    {_, manifest} = install(path, 1)
+    {job, report} = seed_loss()
+    proposal = put_in(manifest, ["defaults", "loss"], "routine")
+
+    {:ok, %{valid: true, review_token: token}} =
+      NotificationProjectPreview.review(%{"manifest" => proposal})
+
+    request = Ecto.UUID.generate()
+
+    contenders = %{
+      ingest: contender(fn -> Fixtures.disposition(Fixtures.ingest(report)) end),
+      denial: contender(fn -> NotificationRestrictions.deny(request, "ops", "*", "profile") end),
+      install: contender(fn -> NotificationPolicy.install(proposal, token, 1, "profile") end)
+    }
+
+    Process.put(:contenders, contenders)
+    started = System.monotonic_time(:microsecond)
+    :ok = NotificationComparison.perform(job)
+    finished = System.monotonic_time(:microsecond)
+    Process.delete(:contenders)
+
+    # Await every participant before checking results, including on timeout.
+    results =
+      Map.new(contenders, fn {name, task} -> {name, Task.await(task, 15_000)} end)
+
+    timings =
+      Map.new(results, fn {name, {start, duration, result}} ->
+        true = start >= started and start < finished
+
+        case {name, result} do
+          {:ingest, "current"} -> :ok
+          {:denial, {:ok, "pending"}} -> :ok
+          {:install, {:ok, 2}} -> :ok
+          _ -> raise "#{name} failed after #{duration / 1_000} ms with #{inspect(result)}"
+        end
+
+        {name, %{start_ms: (start - started) / 1_000, elapsed_ms: duration / 1_000}}
+      end)
+
+    %{status: "pending"} = NotificationRestrictions.fetch(request)
+    event = job.args["event_id"]
+    %{comparison: [%{recipient: "ops", actions: actions}]} = NotificationComparison.report(event)
+    @interruptions = length(actions)
+    ids = Enum.sort(Enum.map(actions, & &1["fact_id"]))
+
+    [[^ids]] =
+      Repo.query!(
+        """
+        SELECT array_agg(DISTINCT f.native_id ORDER BY f.native_id) FROM notification_decision_facts l
+        JOIN notification_event_facts f ON f.id=l.fact_id
+        WHERE f.event_id=$1
+        """,
+        [Ecto.UUID.dump!(event)]
+      ).rows
+
+    [[bytes]] =
+      Repo.query!(
+        "SELECT octet_length(actions::text) FROM notification_decisions WHERE event_id=$1 AND active",
+        [Ecto.UUID.dump!(event)]
+      ).rows
+
+    %{
+      interruptions: @interruptions,
+      action_json_bytes: bytes,
+      job_ms: (finished - started) / 1_000,
+      decision_insert_ms: Process.get(:insert_us) / 1_000,
+      contenders: timings
+    }
+  end
+
+  defp contender(fun) do
+    Task.async(fn ->
+      receive do
+        :start ->
+          start = System.monotonic_time(:microsecond)
+          {duration, result} = :timer.tc(fun)
+          {start, duration, result}
+      after
+        15_000 -> raise "Worker never reached the expected lock"
+      end
+    end)
+  end
+
+  def query(_, times, %{query: sql}, owner) when self() == owner do
     Process.put(__MODULE__, Process.get(__MODULE__, 0) + 1)
+
+    # Trigger each writer once its conflicting lock has actually been acquired.
+    # Never sleep or pause the worker to manufacture contention.
+    if contenders = Process.get(:contenders) do
+      cond do
+        String.contains?(sql, "pg_advisory_xact_lock(774015)") ->
+          send(contenders.ingest.pid, :start)
+          send(contenders.install.pid, :start)
+
+        String.contains?(sql, "notification_recipient_guards") and
+            String.contains?(sql, "FOR SHARE") ->
+          send(contenders.denial.pid, :start)
+
+        String.contains?(sql, "INSERT INTO notification_decisions") ->
+          Process.put(
+            :insert_us,
+            System.convert_time_unit(times.total_time, :native, :microsecond)
+          )
+
+        true ->
+          :ok
+      end
+    end
   end
 
   def query(_, _, _, _), do: :ok
