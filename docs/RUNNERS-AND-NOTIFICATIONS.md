@@ -49,7 +49,7 @@ See [result stability](RESULT-DETAIL.md#stability) for timelines and recent even
 
 ## Turn delivery off
 
-Set `MONDEK_NOTIFICATION_ADAPTER=off` in the controller environment and recreate or restart it. For the packaged Compose recipe, set it in the environment Compose uses to interpolate `compose.yaml` (normally the installation's `.env`). The controller can start with delivery off without SMTP settings or a webhook secret. Measurements, incident tracking and delivery history remain available.
+Set `MONDEK_NOTIFICATION_ADAPTER=off` in the controller environment and recreate or restart it. For the packaged Compose recipe, set it in the environment Compose uses to interpolate `compose.yaml` (normally the installation's `.env`). The controller can start with delivery off without SMTP settings or a webhook secret. During startup it checks any supplied transport settings independently. Missing or invalid settings do not block startup while off. If a previously unavailable destination is restored and observed before its deadline, the worker clears that deadline without sending. Measurements, incident tracking and delivery history remain available.
 
 While off, the controller suppresses new native notifications, including recovery events, and blocks manual retry. Existing eligible native work and outstanding case terminal work can resume when a delivery adapter is enabled again, subject to their original destinations, retry budgets and eligibility. A frozen case failure batch keeps its original handover deadline. If it expires, eligible native work resumes independently when delivery is enabled. An already admitted attempt can finish if its worker is still running. Pausing work does not spend a delivery attempt or extend its deadline.
 
