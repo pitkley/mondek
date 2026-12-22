@@ -8,81 +8,14 @@ defmodule Mondek.WebhookNotification do
 
   def load!(path, group_id \\ nil) do
     try do
-      raw = read_json!(path, group_id)
+      raw = path |> read_private_file!(group_id) |> Jason.decode!()
       true = Map.keys(raw) |> Enum.sort() == ["active", "destinations"]
       %{"active" => active, "destinations" => destinations} = raw
       true = is_map(destinations) and map_size(destinations) in 1..16
 
       destinations =
         Map.new(destinations, fn {id, options} ->
-          true =
-            Enum.all?(
-              Map.keys(options),
-              &(&1 in ["url", "headers", "timeout_ms", "template", "cacertfile"])
-            )
-
-          true = Regex.match?(~r/\A[a-zA-Z0-9_-]{1,64}\z/, id)
-          true = not Regex.match?(~r/[\x00-\x20\x7f]/, options["url"])
-          uri = URI.new!(options["url"])
-
-          true =
-            is_binary(uri.host) and uri.host != "" and is_nil(uri.userinfo) and
-              is_nil(uri.fragment)
-
-          true =
-            uri.scheme == "https" or
-              (uri.scheme == "http" and uri.host in ["127.0.0.1", "::1", "localhost"])
-
-          true = uri.port in 1..65_535
-          headers = options["headers"] || %{}
-          true = is_map(headers) and map_size(headers) <= 16
-          names = Enum.map(Map.keys(headers), &String.downcase/1)
-          true = length(Enum.uniq(names)) == length(names)
-
-          true =
-            Enum.all?(headers, fn {key, value} ->
-              Regex.match?(~r/\A[a-zA-Z0-9!#$%&'*+.^_`|~-]+\z/, key) and
-                String.downcase(key) not in [
-                  "host",
-                  "content-type",
-                  "content-length",
-                  "transfer-encoding",
-                  "connection",
-                  "x-mondek-occurrence"
-                ] and
-                is_binary(value) and byte_size(value) <= 8192 and
-                not Regex.match?(~r/[\x00-\x1f\x7f]/, value)
-            end)
-
-          timeout = Map.get(options, "timeout_ms", 10_000)
-          true = is_integer(timeout) and timeout in 1000..30_000
-
-          template =
-            case options["template"] do
-              nil ->
-                nil
-
-              "teams" ->
-                NotificationTemplate.load!(teams_path())
-
-              file when is_binary(file) ->
-                NotificationTemplate.load!(Path.expand(file, Path.dirname(path)))
-            end
-
-          for document <- Map.values(examples()), do: render!(template, document)
-          ca = options["cacertfile"]
-
-          true =
-            is_nil(ca) or (is_binary(ca) and File.regular?(Path.expand(ca, Path.dirname(path))))
-
-          {id,
-           %{
-             url: options["url"],
-             headers: headers,
-             timeout_ms: timeout,
-             template: template,
-             cacertfile: ca && Path.expand(ca, Path.dirname(path))
-           }}
+          {id, destination_options!(id, options, path)}
         end)
 
       true = Map.has_key?(destinations, active)
@@ -92,6 +25,77 @@ defmodule Mondek.WebhookNotification do
         raise ArgumentError,
               "Invalid webhook configuration; check file permissions, destination, headers, timeout and template files"
     end
+  end
+
+  @doc false
+  def destination_options!(id, options, path) do
+    true =
+      Enum.all?(
+        Map.keys(options),
+        &(&1 in ["url", "headers", "timeout_ms", "template", "cacertfile"])
+      )
+
+    true = Regex.match?(~r/\A[a-zA-Z0-9_-]{1,64}\z/, id)
+    true = not Regex.match?(~r/[\x00-\x20\x7f]/, options["url"])
+    uri = URI.new!(options["url"])
+
+    true =
+      is_binary(uri.host) and uri.host != "" and is_nil(uri.userinfo) and
+        is_nil(uri.fragment)
+
+    true =
+      uri.scheme == "https" or
+        (uri.scheme == "http" and uri.host in ["127.0.0.1", "::1", "localhost"])
+
+    true = uri.port in 1..65_535
+    headers = options["headers"] || %{}
+    true = is_map(headers) and map_size(headers) <= 16
+    names = Enum.map(Map.keys(headers), &String.downcase/1)
+    true = length(Enum.uniq(names)) == length(names)
+
+    true =
+      Enum.all?(headers, fn {key, value} ->
+        Regex.match?(~r/\A[a-zA-Z0-9!#$%&'*+.^_`|~-]+\z/, key) and
+          String.downcase(key) not in [
+            "host",
+            "content-type",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "x-mondek-occurrence"
+          ] and
+          is_binary(value) and byte_size(value) <= 8192 and
+          not Regex.match?(~r/[\x00-\x1f\x7f]/, value)
+      end)
+
+    timeout = Map.get(options, "timeout_ms", 10_000)
+    true = is_integer(timeout) and timeout in 1000..30_000
+
+    template =
+      case options["template"] do
+        nil ->
+          nil
+
+        "teams" ->
+          NotificationTemplate.load!(teams_path())
+
+        file when is_binary(file) ->
+          NotificationTemplate.load!(Path.expand(file, Path.dirname(path)))
+      end
+
+    for document <- Map.values(examples()), do: render!(template, document)
+    ca = options["cacertfile"]
+
+    true =
+      is_nil(ca) or (is_binary(ca) and File.regular?(Path.expand(ca, Path.dirname(path))))
+
+    %{
+      url: options["url"],
+      headers: headers,
+      timeout_ms: timeout,
+      template: template,
+      cacertfile: ca && Path.expand(ca, Path.dirname(path))
+    }
   end
 
   @doc "Synthetic normalized documents for local previews and startup template validation."
@@ -156,7 +160,8 @@ defmodule Mondek.WebhookNotification do
 
   def teams_path, do: Application.app_dir(:mondek, "priv/notification_templates/teams.json")
 
-  defp read_json!(path, group_id) do
+  @doc false
+  def read_private_file!(path, group_id) do
     # Follow projected Secret links and reject nonregular paths before opening.
     %{type: :regular} = File.stat!(path)
 
@@ -170,7 +175,7 @@ defmodule Mondek.WebhookNotification do
       true = size <= @max_config
       {:ok, bytes} = :file.read(file, @max_config + 1)
       true = byte_size(bytes) <= @max_config
-      Jason.decode!(bytes)
+      bytes
     end)
   end
 
