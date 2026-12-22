@@ -14,6 +14,8 @@ Enable exact batching explicitly for a case. At native dispatch, Mondek consider
 
 The batch's accepted record is exact coverage, not a fake native attempt. Its original work becomes superseded with retained batch history. Late accepted results remain evidence even after ambiguous timeout; they do not recharge credits or reclaim ownership. Terminal delivery has three automatic attempts, uses a separate immutable identity and original destination, and remains visible if exhausted. A reconstruction pass replaces lost/discarded batch jobs using persisted state and unchanged attempt counts.
 
+When a shared Critical covers a Warning, completion records the accepted failure attempt, batch and exact reservations in one transaction. The database and recipient lookup require the same evidence for batch coverage. The frozen batch must include the covering occurrence and match its destination identity. A reservation alone or an accepted terminal attempt grants no coverage. The Warning retains its first covering occurrence for history. Other recipients and later Warning lifetimes remain independent.
+
 Native acknowledgement witnesses use only native ownership. Topology and case controls serialize under gate 774021; policy toggles preserve the original acknowledgement's topology revision. Membership changes advance topology revision and end acknowledgement; parent/child controls remain independent. Recovered members do not end acknowledgement while a reviewed peer remains unresolved. Above-ceiling severity and new member-qualified impacts invalidate it irreversibly. Case acknowledgement ends at its exact deadline or when no reviewed failure remains.
 
 ## Operator and integration

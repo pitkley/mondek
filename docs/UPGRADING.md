@@ -6,6 +6,12 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Shared Critical batch receipts
+
+Stop older controller instances and workers before upgrading. The packaged controller automatically installs a forward-only migration that validates [exact batch receipts](EXACT-BATCH-DELIVERY.md) when a shared Critical covers a Warning. Older workers record batch acceptance too late for that validation. To roll back, restore the pre-upgrade backup with the previous controller.
+
+The migration preserves existing jobs, attempts, credits and occurrence IDs. It cannot reconstruct an acceptance that rolled back after the receiver saw a message. Previously ambiguous deliveries can still fall back to individual notifications.
+
 ## Fresh database baseline
 
 The initial database migration creates the current application schema and the pinned Oban schema. It requires a fresh database and refuses a database containing other migration versions. Historical pre-publication installations require a separately reviewed private transition; replacing migration records or pointing a fresh Compose project at an old volume is not an upgrade procedure. The baseline cannot be rolled back destructively through `ecto.rollback`.
