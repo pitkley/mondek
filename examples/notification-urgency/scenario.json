@@ -1,0 +1,62 @@
+{
+  "recipients": [
+    {
+      "id": "database",
+      "fallback": {"destination": "db-mail"},
+      "routine": {"destination": "db-mail"},
+      "immediate": {"destination": "db-page", "interrupting": true}
+    },
+    {
+      "id": "on-call",
+      "fallback": {"destination": "duty-inbox"},
+      "routine": {"destination": "duty-mail"},
+      "immediate": {"destination": "duty-page", "interrupting": true, "protected": true},
+      "page_on": [
+        {
+          "source_id": "database", "check_key": "backup.production",
+          "output_key": "age", "impact_key": "no-restore-point"
+        }
+      ]
+    }
+  ],
+  "facts": [
+    {
+      "id": "backup-warning", "severity": "WARN", "recipients": ["database", "on-call"],
+      "source_id": "database", "check_key": "backup.production", "output_key": "age"
+    },
+    {
+      "id": "backup-overdue", "condition": "restore-risk", "severity": "CRIT",
+      "recipients": ["database", "on-call"],
+      "source_id": "database", "check_key": "backup.production", "output_key": "age"
+    },
+    {
+      "id": "restore-warning", "condition": "restore-risk", "severity": "WARN",
+      "recipients": ["database", "on-call"],
+      "source_id": "database", "check_key": "backup.production", "output_key": "restore"
+    },
+    {
+      "id": "restore-critical", "severity": "CRIT", "recipients": ["database", "on-call"],
+      "source_id": "database", "check_key": "backup.production", "output_key": "restore"
+    },
+    {
+      "id": "lost-last-backup", "severity": "CRIT", "recipients": ["database", "on-call"],
+      "source_id": "database", "check_key": "backup.production", "output_key": "age",
+      "impact_key": "no-restore-point"
+    },
+    {
+      "id": "network-down", "severity": "CRIT", "recipients": ["on-call"],
+      "source_id": "network", "check_key": "gateway.production", "output_key": "reachability"
+    },
+    {
+      "id": "network-warning", "severity": "WARN", "recipients": ["on-call"],
+      "source_id": "network", "check_key": "gateway.production", "output_key": "reachability"
+    },
+    {
+      "id": "east-missing", "runner_id": "east", "recipients": ["on-call"]
+    },
+    {
+      "id": "audit", "severity": "CRIT", "recipients": ["on-call"],
+      "source_id": "database", "check_key": "audit.production", "output_key": "status"
+    }
+  ]
+}

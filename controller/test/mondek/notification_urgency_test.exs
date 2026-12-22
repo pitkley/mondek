@@ -125,6 +125,10 @@ defmodule Mondek.NotificationUrgencyTest do
     assert %{origin: "installation_default", urgency: "routine"} =
              Urgency.loss(project, %{"runner_id" => "west"}, "ops")
 
+    assert_raise ArgumentError, ~r/Expected an ID/, fn ->
+      Urgency.compile!(%{policy | "loss_overrides" => [%{specific | "recipient" => "ops team"}]})
+    end
+
     assert_raise ArgumentError, ~r/Tied winning loss/, fn ->
       Urgency.compile!(%{policy | "loss_overrides" => [general, %{specific | "priority" => 1}]})
     end

@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "defaults": {"warn": "routine", "crit": "immediate", "loss": "routine"},
+  "overrides": [
+    {
+      "id": "daily-backups",
+      "priority": 10,
+      "source_id": "database",
+      "check_key": "backup.production",
+      "crit": "routine"
+    },
+    {
+      "id": "restore-warning",
+      "priority": 20,
+      "source_id": "database",
+      "check_key": "backup.production",
+      "output_key": "restore",
+      "warn": "immediate"
+    },
+    {
+      "id": "audit-default",
+      "priority": 10,
+      "source_id": "database",
+      "check_key": "audit.production",
+      "crit": "unspecified"
+    }
+  ],
+  "loss_overrides": [
+    {"id": "east-offline", "priority": 10, "runner_id": "east", "loss": "immediate"}
+  ]
+}
