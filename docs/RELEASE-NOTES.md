@@ -12,6 +12,10 @@ Shared incidents can use another eligible contributor’s evidence before the fi
 
 [Monitoring notices](MONITORING-LOSS.md) track each interruption through restoration. A delayed first message reflects the results still missing when delivery starts. After an acknowledgement splits the opening notice, new interruptions alert separately. Each destination receives a closing notice for the interruptions included in its attempted messages, even when the same result lost monitoring more than once.
 
+## Controller dependencies
+
+This release updates Phoenix LiveView to 1.2.18, Plug to 1.21.0 and Postgrex to 0.23.1 following Hex security advisories. Multipart forms still accept ordinary fields. Mondek rejects nonempty file uploads.
+
 ## Upgrading
 
 Back up PostgreSQL and runner state. Stop older controllers and workers before starting one upgraded controller. Allow time and disk space for [notification backfill](UPGRADING.md#notification-obligations-and-message-versions) and [monitoring membership](UPGRADING.md#monitoring-interruption-membership). Keep previous destination settings available while outstanding work drains. Restore the backup to downgrade.

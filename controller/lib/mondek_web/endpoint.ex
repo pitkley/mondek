@@ -23,7 +23,8 @@ defmodule MondekWeb.Endpoint do
   plug MondekWeb.MCPPlug
 
   plug MondekWeb.API.Parsers,
-    parsers: [:urlencoded, :multipart, :json],
+    # Multipart form fields share the request budget. No routes accept uploaded files.
+    parsers: [:urlencoded, {:multipart, file_length: 0}, :json],
     pass: ["*/*"],
     json_decoder: Phoenix.json_library(),
     body_reader: {MondekWeb.BodyReader, :read_body, []},

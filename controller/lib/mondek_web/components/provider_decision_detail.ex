@@ -25,8 +25,7 @@ defmodule MondekWeb.ProviderDecisionDetail do
           Send candidate handles and search status<span :if={@listing["provider"]["evidence"] != []}> with {Enum.join(
             @listing["provider"]["evidence"],
             ", "
-          )}</span>
-          to this provider. Grouping requires a separate operator review.
+          )}</span> to this provider. Grouping requires a separate operator review.
         </p>
         <button
           type="button"
