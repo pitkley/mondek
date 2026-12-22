@@ -101,6 +101,11 @@ defmodule Mondek.ConditionDeliveryTest do
 
     assert Enum.sort(Enum.map(rows, & &1.latest.id)) == Enum.sort([original.id, other.id])
 
+    assert Map.new(rows, fn %{latest: latest} ->
+             [%{"id" => event_id}] = latest.delivery_events
+             {latest.id, event_id}
+           end) == %{original.id => initial, other.id => reevaluation}
+
     send_sample(peer, "WARN", 5, at())
     send_sample(peer, "OK", 6, at())
     assert Repo.aggregate(Occurrence, :count) == 2
