@@ -10,6 +10,7 @@ defmodule Mondek.MonitoringLossTest do
     MonitoringInterruption,
     MonitoringIncident,
     ResultStream,
+    NotificationFanout,
     NotificationWorker
   }
 
@@ -396,31 +397,33 @@ defmodule Mondek.MonitoringLossTest do
            ) == 2
   end
 
-  test "a selection splits only the unattempted destination sharing the same live gaps" do
+  defp delivery_events(loss) do
+    Repo.all(
+      from e in "notification_events",
+        where: e.owner_id == type(^loss.id, Ecto.UUID),
+        order_by: e.inserted_at,
+        select: type(e.id, Ecto.UUID)
+    )
+  end
+
+  @tag :tmp_dir
+  test "a selection splits only the unattempted destination sharing the same live gaps", %{
+    tmp_dir: dir
+  } do
+    NotificationFanout.configure(dir)
     connect()
     sample("UNKNOWN", 1, 1)
     sample_other("10000000-0000-4000-8000-000000000002", "readiness", "UNKNOWN", 1, 1)
     tick(6)
-    original = Repo.one!(Occurrence)
+    original = Repo.get_by!(Occurrence, destination: "webhook:a")
+
+    other =
+      Repo.get_by!(Occurrence, destination: "webhook:b")
+      |> Monitoring.change(%{transport_expires_at: time(20)})
+
     loss = episode()
     [held, free] = loss.active_gap_ids
     assert {:ok, {_, _}} = NotificationWorker.begin_attempt(original.id, time(6))
-    # Seed overlapping work as future fan-out will, without enabling fan-out.
-    id = Ecto.UUID.generate()
-
-    other =
-      Repo.insert!(%Occurrence{
-        id: id,
-        monitoring_incident_id: loss.id,
-        kind: "firing",
-        attention_revision: original.attention_revision,
-        destination: original.destination <> "/other",
-        transport_expires_at: time(20),
-        inserted_at: time(6),
-        payload: Map.put(original.payload, "occurrence_id", id)
-      })
-
-    Mondek.MonitoringMembership.link!(other.id, [held, free])
 
     opts = %{
       "mode" => "until_incident_ends",
@@ -453,6 +456,132 @@ defmodule Mondek.MonitoringLossTest do
              from(m in MonitoringNoticeMember, where: m.occurrence_id == ^original.id),
              :count
            ) == 2
+
+    assert Mondek.MonitoringMembership.named_ids(first) == [held]
+    assert Mondek.MonitoringMembership.named_ids(second) == [free]
+    [event] = delivery_events(loss)
+    links = Mondek.NotificationEvent.details(event)
+
+    for {notice, ids} <- [
+          {original, [held, free]},
+          {other, [held, free]},
+          {first, [held]},
+          {second, [free]}
+        ] do
+      linked = for %{"occurrence_id" => id, "native_id" => gap} <- links, id == notice.id, do: gap
+      assert Enum.sort(linked) == Enum.sort(ids)
+    end
+
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(second.id, time(7))
+
+    # The route now selects only A. B still owns its attempted subset.
+    NotificationFanout.select(~w(a))
+    sample("OK", 2, 8)
+    sample_other("10000000-0000-4000-8000-000000000002", "readiness", "OK", 2, 8)
+    tick(9)
+    a = Repo.get_by!(Occurrence, kind: "resolved", destination: "webhook:a")
+    b = Repo.get_by!(Occurrence, kind: "resolved", destination: "webhook:b")
+    assert MapSet.new(Mondek.MonitoringMembership.named_ids(a)) == MapSet.new([held, free])
+    assert Mondek.MonitoringMembership.named_ids(b) == [free]
+    assert length(a.payload["closing_evidence"]) == 2
+    assert length(b.payload["closing_evidence"]) == 1
+  end
+
+  @tag :tmp_dir
+  test "current scope holds both openings and coalescing resumes separately after acknowledgement",
+       %{tmp_dir: dir} do
+    NotificationFanout.configure(dir)
+    connect()
+    readiness = "10000000-0000-4000-8000-000000000002"
+    backlog = "10000000-0000-4000-8000-000000000003"
+    sample("UNKNOWN", 1, 1)
+    restore_others(1)
+    tick(6)
+    loss = episode()
+
+    opts = %{
+      "scope" => "current",
+      "mode" => "until_incident_ends",
+      "revision" => 0,
+      "attention_revision" => loss.attention_revision
+    }
+
+    assert {:ok, _} = MonitoringLoss.acknowledge(loss.id, opts, "Current losses", time(7))
+    openings = Repo.all(Occurrence)
+    assert length(openings) == 2
+
+    for opening <- openings do
+      assert {:gated, ["acknowledgement"], nil} =
+               MonitoringLoss.delivery_eligibility(opening, episode(), time(7))
+    end
+
+    sample_other(readiness, "readiness", "UNKNOWN", 2, 8)
+    tick(13)
+
+    fresh =
+      Repo.all(from o in Occurrence, where: o.inserted_at == ^time(13), order_by: o.destination)
+
+    assert Enum.map(fresh, & &1.destination) == ~w(webhook:a webhook:b)
+
+    for notice <- fresh do
+      assert :eligible = MonitoringLoss.delivery_eligibility(notice, episode(), time(13))
+    end
+
+    assert {:ok, _} =
+             reviewed_monitoring_acknowledgement_fixture(loss.id, 0, "Resume alerts", time(14))
+
+    finish_pending(14, "delivered")
+    events = delivery_events(loss)
+    assert length(events) == 2
+    sample_other(backlog, "backlog", "UNKNOWN", 2, 15)
+    tick(20)
+    assert delivery_events(loss) == events
+    opening_details = Mondek.NotificationEvent.details(hd(events))
+    assert Enum.count(opening_details, &(&1["reason"] == "coalesced_member")) == 2
+    assert Repo.aggregate(Occurrence, :count) == 4
+
+    for opening <- openings do
+      assert Repo.aggregate(
+               from(m in MonitoringNoticeMember, where: m.occurrence_id == ^opening.id),
+               :count
+             ) == 2
+    end
+  end
+
+  @tag :tmp_dir
+  test "an uncovered destination gets only new losses while the prior opening keeps coverage", %{
+    tmp_dir: dir
+  } do
+    NotificationFanout.configure(dir)
+    NotificationFanout.select(~w(a))
+    connect()
+    sample("UNKNOWN", 1, 1)
+    restore_others(1)
+    tick(6)
+    a = Repo.one!(Occurrence)
+    NotificationFanout.select(~w(a b))
+    tick(7)
+    assert Repo.aggregate(Occurrence, :count) == 1
+    sample_other("10000000-0000-4000-8000-000000000002", "readiness", "UNKNOWN", 2, 8)
+    tick(13)
+    b = Repo.get_by!(Occurrence, destination: "webhook:b")
+    assert b.payload["member_count"] == 1
+    assert Repo.aggregate(Occurrence, :count) == 2
+    [_opening, joined] = delivery_events(episode())
+    details = Mondek.NotificationEvent.details(joined)
+    assert Enum.sort(Enum.map(details, & &1["outcome"])) == ~w(covered created)
+    assert {:ok, {refreshed, _}} = NotificationWorker.begin_attempt(a.id, time(13))
+
+    assert Enum.any?(
+             Mondek.NotificationEvent.details(joined),
+             &(&1["occurrence_id"] == refreshed.id)
+           )
+
+    assert refreshed.message_version == 2
+    assert refreshed.payload["member_count"] == 2
+
+    assert Mondek.MonitoringMembership.named_ids(b) --
+             Mondek.MonitoringMembership.named_ids(refreshed) == []
   end
 
   test "expired loss failures stay outstanding only while the loss remains open" do
@@ -717,6 +846,8 @@ defmodule Mondek.MonitoringLossTest do
     assert Repo.aggregate(Occurrence, :count) == 1
     assert Repo.aggregate(MonitoringInterruption, :count) == 2
     assert Repo.aggregate(MonitoringNoticeMember, :count) == 2
+    [event] = delivery_events(episode())
+    assert length(Mondek.NotificationEvent.details(event)) == 2
     # Current measurements plus the opening and its first recovery at most.
     assert Repo.aggregate(Observation, :count) <= 4
 

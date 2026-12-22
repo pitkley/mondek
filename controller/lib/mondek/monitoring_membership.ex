@@ -151,20 +151,38 @@ defmodule Mondek.MonitoringMembership do
     scope = from i in MonitoringInterruption, where: i.incident_id == ^incident.id
     ended = if ids == :all, do: scope, else: from(i in scope, where: i.gap_id in ^ids)
 
-    Repo.delete_all(
-      from i in ended,
-        where:
-          fragment(
-            """
-            NOT EXISTS (
-              SELECT FROM monitoring_notice_members m JOIN occurrences o ON o.id=m.occurrence_id
-              WHERE m.gap_id=? AND m.position IS NOT NULL AND
-                (o.status NOT IN ('superseded','expired') OR EXISTS (SELECT FROM attempts WHERE occurrence_id=o.id))
+    {_, dropped} =
+      Repo.delete_all(
+        from i in ended,
+          select: i.gap_id,
+          where:
+            fragment(
+              """
+              NOT EXISTS (
+                SELECT FROM monitoring_notice_members m JOIN occurrences o ON o.id=m.occurrence_id
+                WHERE m.gap_id=? AND m.position IS NOT NULL AND
+                  (o.status NOT IN ('superseded','expired') OR EXISTS (SELECT FROM attempts WHERE occurrence_id=o.id))
+              )
+              """,
+              i.gap_id
             )
-            """,
-            i.gap_id
+      )
+
+    # A gap added only for gating must not grow the opening event forever.
+    # A refresh or split creates a second message link and renders that gap,
+    # so preserve its identity even when the new message is later superseded.
+    if dropped != [] do
+      Repo.query!(
+        """
+        DELETE FROM notification_event_facts f
+        WHERE f.reason='coalesced_member' AND f.native_id=ANY($1::text[])
+          AND NOT EXISTS (
+            SELECT FROM notification_event_messages WHERE fact_id=f.id OFFSET 1
           )
-    )
+        """,
+        [dropped]
+      )
+    end
   end
 
   def retire_empty!(incident, ids) do
