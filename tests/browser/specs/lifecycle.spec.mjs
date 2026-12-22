@@ -3,7 +3,7 @@ import { unpackAPI } from '../support/helpers.mjs';
 // SPDX-License-Identifier: Apache-2.0
 import {test, expect} from '@playwright/test';
 import {
-  attachState, checkpoint, connected, demoAssignments, fixtureURL, keyboardFill,
+  attachState, checkpoint, connected, demoAssignments, displayedUTC, fixtureURL, keyboardFill,
   keyboardSubmit, measured, mode, reconnect, setFilter, snapshot, streams,
 } from '../support/helpers.mjs';
 
@@ -15,11 +15,6 @@ test.beforeEach(async ({request}) => {
 
 const resultPage = id => `/results/${id}/full`;
 const incidentPage = id => `/incidents/health/${id}/full`;
-const displayedUTC = value => {
-  const timestamp = new Date(value);
-  const month = new Intl.DateTimeFormat('en-US', {month: 'short', timeZone: 'UTC'}).format(timestamp);
-  return `${String(timestamp.getUTCDate()).padStart(2, '0')} ${month}, ${timestamp.toISOString().slice(11, 19)} UTC`;
-};
 
 test('runner monitoring supports reviewed configuration, live draft recovery and immutable delivery retry', async ({page, request}, testInfo) => {
   const errors = [];

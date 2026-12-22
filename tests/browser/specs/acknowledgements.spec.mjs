@@ -191,7 +191,7 @@ test('unacknowledged warning precedes acknowledged Critical through reload and r
   const incidents=(await snapshot(request)).incidents.filter(item=>item.status==='open');
   const critical=incidents.find(item=>item.assignment_id===httpId);
   const warning=incidents.find(item=>item.assignment_id===consumerId);
-  const rows=()=>page.getByRole('table',{name:'Incidents',exact:true}).locator('tbody > tr').evaluateAll(items=>items.map(item=>item.id));
+  const rows=()=>page.getByRole('table',{name:/^(Unacknowledged|Acknowledged) incidents$/}).locator('tbody > tr').evaluateAll(items=>items.map(item=>item.id));
   await page.goto('/incidents');
   await connected(page);
   await expect.poll(rows).toEqual([`preview-incident-health-${critical.id}`,`preview-incident-health-${warning.id}`]);
@@ -208,7 +208,11 @@ test('unacknowledged warning precedes acknowledged Critical through reload and r
   await expect.poll(rows).toEqual([`preview-incident-health-${warning.id}`,`preview-incident-health-${critical.id}`]);
   for(const width of [390,320]) {
     await page.setViewportSize({width,height:844});
-    await expect(page.getByRole('table',{name:'Incidents',exact:true}).locator('thead th')).toHaveCount(5);
+    for (const name of ['Unacknowledged incidents','Acknowledged incidents']) {
+      const table = page.getByRole('table',{name,exact:true});
+      await expect(table.locator('thead th')).toHaveCount(5);
+      await expect(table.locator('tbody > tr')).toHaveCount(1);
+    }
     await checkpoint(page,testInfo,`acknowledged-list-${width}`);
   }
   await page.setViewportSize({width:1280,height:900});

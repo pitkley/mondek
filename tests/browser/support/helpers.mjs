@@ -5,6 +5,12 @@ import AxeBuilder from '@axe-core/playwright';
 
 export const fixtureURL = process.env.MONDEK_BROWSER_FIXTURE_URL || 'http://localhost:58080';
 
+export const displayedUTC = value => {
+  const timestamp = new Date(value);
+  const month = new Intl.DateTimeFormat('en-US', {month: 'short', timeZone: 'UTC'}).format(timestamp);
+  return `${String(timestamp.getUTCDate()).padStart(2, '0')} ${month}, ${timestamp.toISOString().slice(11, 19)} UTC`;
+};
+
 export async function mode(request, changes) {
   const response = await request.post(`${fixtureURL}/mode`, { data: changes });
   expect(response.ok(), await response.text()).toBeTruthy();
