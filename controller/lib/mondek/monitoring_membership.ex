@@ -106,26 +106,41 @@ defmodule Mondek.MonitoringMembership do
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
   end
 
+  # The owner lock serializes changes. Point at the obligation so message
+  # refreshes follow it, but a manual retry cannot displace a newer opening.
+  def open!(notice) do
+    Repo.query!(
+      """
+      INSERT INTO monitoring_openings (incident_id, destination_identity, obligation_id)
+      VALUES ($1, $2, $3)
+      ON CONFLICT (incident_id, destination_identity)
+      DO UPDATE SET obligation_id = EXCLUDED.obligation_id
+      """,
+      [
+        Ecto.UUID.dump!(notice.monitoring_incident_id),
+        NotificationOwnership.key(notice),
+        Ecto.UUID.dump!(notice.obligation_id)
+      ]
+    )
+  end
+
   def coalesce(incident, target) do
-    # Only the original opening can absorb new losses. A split permanently
-    # retires it, even if a later acknowledgement covers the entire episode.
-    first =
-      from o in NotificationOwnership.for_recipient(Occurrence, NotificationOwnership.key(target)),
-        where: o.monitoring_incident_id == ^incident.id and o.kind == "firing",
-        # Skip unlinked legacy messages but retain the retired opening as
-        # a split marker after its last interruption has been discarded.
-        where:
-          o.status == "superseded" or
-            fragment(
-              "EXISTS (SELECT FROM monitoring_notice_members m WHERE m.occurrence_id=?)",
-              o.id
-            ),
-        order_by: [asc: o.attention_revision, desc: o.message_version],
-        limit: 1,
-        select: %{id: o.id, status: o.status}
+    key = NotificationOwnership.key(target)
 
     Repo.one(
-      from o in subquery(first), where: o.status not in ["superseded", "exhausted"], select: o.id
+      from o in Occurrence,
+        join: opening in "monitoring_openings",
+        on: opening.obligation_id == o.obligation_id,
+        where:
+          opening.incident_id == type(^incident.id, Ecto.UUID) and
+            opening.destination_identity == ^key,
+        where: o.status not in ["superseded", "exhausted"],
+        where:
+          fragment(
+            "EXISTS (SELECT FROM monitoring_notice_members m WHERE m.occurrence_id=?)",
+            o.id
+          ),
+        select: o.id
     )
   end
 

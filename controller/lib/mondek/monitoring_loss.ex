@@ -434,7 +434,7 @@ defmodule Mondek.MonitoringLoss do
         MonitoringMembership.admit!(incident, query, ids)
 
         if Mondek.NotificationDelivery.enabled?(),
-          do: occurrence!(incident, "firing", at, nil, ids)
+          do: occurrence!(incident, "firing", at, nil, ids, true)
 
       count > 0 ->
         changed = episode.active_gap_ids != ids
@@ -527,7 +527,7 @@ defmodule Mondek.MonitoringLoss do
       if opening do
         MonitoringMembership.link!(opening, ids, :coalesced)
       else
-        batch!(incident, ids, at, target)
+        batch!(incident, ids, at, target, incident.acknowledgement_scope == "episode")
       end
     end
   end
@@ -578,7 +578,7 @@ defmodule Mondek.MonitoringLoss do
     end
   end
 
-  defp batch!(incident, ids, at, target) do
+  defp batch!(incident, ids, at, target, opening? \\ false) do
     query = active_gaps(incident, at)
     snapshot = Repo.all(from g in query, where: g.identity in ^ids, limit: @snapshot_limit)
 
@@ -587,7 +587,8 @@ defmodule Mondek.MonitoringLoss do
       "firing",
       at,
       target,
-      ids
+      ids,
+      opening?
     )
   end
 
@@ -649,7 +650,7 @@ defmodule Mondek.MonitoringLoss do
 
       for original <- originals do
         {snapshot, ids} = terminal_members(incident, original)
-        occurrence!(snapshot, "resolved", at, original, ids)
+        occurrence!(snapshot, "resolved", at, original, ids, false)
       end
     end
   end
@@ -747,8 +748,9 @@ defmodule Mondek.MonitoringLoss do
     successor
   end
 
-  defp occurrence!(incident, kind, at, original, ids) do
+  defp occurrence!(incident, kind, at, original, ids, opening?) do
     notice = insert_message!(incident, kind, at, original, ids, nil)
+    if opening?, do: MonitoringMembership.open!(notice)
     Monitoring.enqueue_notification!(notice.id, notice.destination)
   end
 
