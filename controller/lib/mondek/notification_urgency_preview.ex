@@ -55,7 +55,7 @@ defmodule Mondek.NotificationUrgencyPreview do
         "fields" => choices,
         "routes" => routes,
         "severity" => fact["severity"],
-        "warnings" => warnings(choices)
+        "warnings" => Urgency.warnings(choices)
       })
     else
       fields!(fact, ["id", "recipients" | @loss])
@@ -69,14 +69,6 @@ defmodule Mondek.NotificationUrgencyPreview do
       Map.put(base, "routes", routes)
     end
   end
-
-  defp warnings(%{"warn" => %{urgency: "immediate"}, "crit" => %{urgency: crit}})
-       when crit != "immediate",
-       do: [
-         "WARN is Immediate but CRIT is #{crit}. A failed WARN page may stop retrying on escalation."
-       ]
-
-  defp warnings(_), do: []
 
   defp health_route!(recipient, choices, %{"severity" => severity} = fact)
        when severity in ~w(WARN CRIT) do

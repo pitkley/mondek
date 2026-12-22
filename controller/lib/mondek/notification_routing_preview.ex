@@ -1,0 +1,361 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationRoutingPreview do
+  @moduledoc """
+  Evaluate inventory without planning a delivery. Operator diagnostics stay
+  outside the recipient projections. Never copy a stream, payload, incident
+  title or shared condition summary into an action.
+  """
+  alias Mondek.NotificationUrgency, as: Urgency
+
+  @dynamic ~w(impact_key severity urgency)
+  @page_size 10
+
+  def evaluate(project, scopes, available, page) do
+    initial = %{
+      rows: [],
+      evaluations: 0,
+      seen: MapSet.new(),
+      blocked: 0,
+      missed_immediate: 0,
+      excluded: 0
+    }
+
+    offset = (page - 1) * @page_size
+
+    state =
+      scopes
+      |> Enum.with_index()
+      |> Enum.reduce(initial, fn {scope, index}, state ->
+        {row, marks} = review_scope(project, scope, available)
+
+        evaluations = state.evaluations + length(row.actions)
+
+        if evaluations > 100_000,
+          do: raise(ArgumentError, "Preview exceeds 100000 action scenarios")
+
+        rows =
+          if index >= offset and index < offset + @page_size,
+            do: [row | state.rows],
+            else: state.rows
+
+        %{
+          state
+          | rows: rows,
+            evaluations: evaluations,
+            seen: MapSet.union(state.seen, marks),
+            blocked: state.blocked + count(row.status == "blocked"),
+            excluded: state.excluded + count(row.status == "intentionally_blocked"),
+            missed_immediate: state.missed_immediate + row.missed_immediate
+        }
+      end)
+
+    conflicts = possible_ties(project.routes)
+    ids = MapSet.new(scopes, & &1.id)
+
+    %{
+      page: page,
+      page_size: @page_size,
+      total: length(scopes),
+      rows: Enum.reverse(state.rows),
+      blocked: state.blocked,
+      missed_immediate: state.missed_immediate,
+      excluded: state.excluded,
+      unknown_blocks: MapSet.difference(project.blocks, ids) |> Enum.sort(),
+      conflicts: Enum.take(conflicts, 100),
+      conflict_count: length(conflicts),
+      rules: diagnostics(project, state.seen)
+    }
+  end
+
+  defp count(true), do: 1
+  defp count(false), do: 0
+
+  defp review_scope(project, scope, available) do
+    fact = scope.selector
+    mappings = Enum.filter(project.mappings, &matches?(fact, &1["match"]))
+    routes = Enum.filter(project.routes, &matches?(fact, Map.drop(&1["match"], @dynamic)))
+    recipients = mappings |> Enum.map(& &1["recipient"]) |> Enum.uniq() |> Enum.sort()
+    excluded = MapSet.member?(project.blocks, scope.id)
+    {choices, marks, warnings} = preferences(project, fact, recipients)
+    marks = Enum.reduce(mappings, marks, &MapSet.put(&2, {&1["id"], :winner}))
+
+    marks =
+      Enum.reduce(routes, marks, fn rule, seen ->
+        id = rule["id"]
+        seen = MapSet.put(seen, {id, :inventory})
+
+        if rule["recipient"] in recipients do
+          seen = MapSet.put(seen, {id, :authorized})
+
+          if rule["match"]["impact_key"] in scope.impacts,
+            do: MapSet.put(seen, {id, :observed}),
+            else: seen
+        else
+          seen
+        end
+      end)
+
+    {actions, marks} =
+      if excluded do
+        {[], marks}
+      else
+        for recipient <- recipients, reduce: {[], marks} do
+          acc ->
+            rules = Enum.filter(routes, &(&1["recipient"] == recipient))
+            scenarios = scenarios(fact, choices[recipient], rules, scope.impacts)
+
+            Enum.reduce(scenarios, acc, fn scenario, {actions, seen} ->
+              {action, seen} =
+                select_action(project.recipients[recipient], scenario, rules, available, seen)
+
+              projection = if action.status == "direct", do: scope.id
+              {[Map.put(action, :evidence_scope, projection) | actions], seen}
+            end)
+        end
+      end
+
+    failures = Enum.filter(actions, &(&1.status == "blocked"))
+
+    missed =
+      if recipients == [] and !excluded do
+        unassigned_immediate(project, fact)
+      else
+        Enum.count(
+          failures,
+          &(&1.preference.urgency == "immediate" and not &1.hypothetical_impact)
+        )
+      end
+
+    status =
+      cond do
+        excluded -> "intentionally_blocked"
+        recipients == [] or failures != [] -> "blocked"
+        true -> "reviewed"
+      end
+
+    row = %{
+      scope: scope.id,
+      selector: fact,
+      warnings: warnings,
+      status: status,
+      open: scope.open,
+      mapping_ids: Enum.map(mappings, & &1["id"]),
+      missed_immediate: missed,
+      reason: if(recipients == [] and !excluded, do: "unmapped"),
+      actions: Enum.reverse(actions),
+      excluded_recipients:
+        Map.keys(project.recipients)
+        |> Enum.reject(&(&1 in recipients and !excluded))
+        |> Enum.sort()
+    }
+
+    {row, marks}
+  end
+
+  defp unassigned_immediate(project, %{"kind" => "health"} = fact) do
+    Enum.count(Urgency.health(project.urgency, fact), fn {_, preference} ->
+      preference.urgency == "immediate"
+    end)
+  end
+
+  defp unassigned_immediate(project, fact),
+    do: count(Urgency.loss(project.urgency, fact, nil).urgency == "immediate")
+
+  defp preferences(project, %{"kind" => "health"} = fact, recipients) do
+    fields = Urgency.health(project.urgency, fact)
+
+    seen =
+      for rule <- project.overrides,
+          matches?(fact, Map.take(rule, ~w(source_id check_key output_key))),
+          into: MapSet.new(),
+          do: {rule["id"], :inventory}
+
+    marks = Enum.reduce(Map.values(fields), seen, &winner/2)
+    {Map.new(recipients, &{&1, fields}), marks, Urgency.warnings(fields)}
+  end
+
+  defp preferences(project, fact, recipients) do
+    seen =
+      for rule <- project.losses,
+          matches?(fact, Map.take(rule, ~w(runner_id coverage_source_id))),
+          reduce: MapSet.new() do
+        seen ->
+          seen = MapSet.put(seen, {rule["id"], :inventory})
+
+          if recipients != [] and (is_nil(rule["recipient"]) or rule["recipient"] in recipients),
+            do: MapSet.put(seen, {rule["id"], :authorized}),
+            else: seen
+      end
+
+    choices = Map.new(recipients, &{&1, Urgency.loss(project.urgency, fact, &1)})
+    {choices, Enum.reduce(Map.values(choices), seen, &winner/2), []}
+  end
+
+  defp winner(%{rule_id: id}, seen), do: MapSet.put(seen, {id, :winner})
+  defp winner(_, seen), do: seen
+
+  defp scenarios(%{"kind" => "health"} = fact, fields, rules, observed) do
+    keys = for rule <- rules, key = rule["match"]["impact_key"], key, do: key
+
+    for severity <- ~w(WARN CRIT), impact <- [nil | Enum.sort(Enum.uniq(keys ++ observed))] do
+      choice = fields[String.downcase(severity)]
+
+      selector =
+        Map.merge(fact, %{
+          "severity" => severity,
+          "urgency" => choice.urgency,
+          "impact_key" => impact
+        })
+
+      {selector, choice, impact != nil and impact not in observed}
+    end
+  end
+
+  defp scenarios(fact, choice, _, _),
+    do: [{Map.put(fact, "urgency", choice.urgency), choice, false}]
+
+  defp select_action(owner, {selector, choice, future}, rules, available, seen) do
+    candidates =
+      if choice.urgency == "unspecified",
+        do: [],
+        else: Enum.filter(rules, &matches?(selector, &1["match"]))
+
+    seen = Enum.reduce(candidates, seen, &MapSet.put(&2, {&1["id"], :candidate}))
+    priority = candidates |> Enum.map(& &1["priority"]) |> Enum.max(fn -> nil end)
+    winners = Enum.filter(candidates, &(&1["priority"] == priority))
+
+    base = %{
+      recipient: owner["id"],
+      preference: choice,
+      severity: selector["severity"],
+      impact_key: selector["impact_key"],
+      hypothetical_impact: future
+    }
+
+    case winners do
+      [] ->
+        {dispatch(base, owner, [owner["fallback"]], nil, available), seen}
+
+      [rule] ->
+        {dispatch(base, owner, rule["destinations"], rule, available),
+         MapSet.put(seen, {rule["id"], :winner})}
+
+      tied ->
+        ids = Enum.map(tied, & &1["id"]) |> Enum.sort()
+        marks = Enum.reduce(ids, seen, &MapSet.put(&2, {&1, :tie}))
+        {Map.merge(base, %{status: "blocked", reason: "route_tie", conflicts: ids}), marks}
+    end
+  end
+
+  defp dispatch(base, owner, ids, rule, available) do
+    protected = rule != nil and rule["protected"] == true
+    immediate = base.preference.urgency == "immediate"
+
+    reason =
+      cond do
+        immediate and is_nil(rule) -> "missing_immediate_route"
+        immediate and not Enum.any?(ids, &(&1 in owner["interrupting"])) -> "not_interrupting"
+        not Enum.all?(ids, &MapSet.member?(available, &1)) -> "unavailable_destination"
+        true -> nil
+      end
+
+    Map.merge(base, %{
+      status: if(reason, do: "blocked", else: "direct"),
+      reason: reason,
+      destinations: if(reason, do: [], else: ids),
+      rule_id: rule && rule["id"],
+      protected: protected,
+      exact_case_eligible:
+        is_nil(reason) and not protected and base.preference.urgency == "routine" and
+          not is_nil(base.severity),
+      held_destinations: [],
+      recovery_if_attempted: if(reason, do: [], else: ids)
+    })
+  end
+
+  defp matches?(fact, match), do: Enum.all?(match, fn {k, v} -> fact[k] == v end)
+
+  # Even a currently absent output can appear later. Exact selectors overlap
+  # when their common fields agree. Only a higher rule that covers the
+  # intersection can remove the tie. Enumerate both finite dimensions.
+  defp possible_ties(routes) do
+    pairs =
+      for a <- routes,
+          b <- routes,
+          a["id"] < b["id"],
+          a["recipient"] == b["recipient"],
+          a["priority"] == b["priority"],
+          compatible?(a["match"], b["match"]),
+          overlap_wins?(Map.merge(a["match"], b["match"]), a, routes),
+          into: MapSet.new(),
+          do: [a["id"], b["id"]]
+
+    Enum.sort(pairs)
+  end
+
+  defp compatible?(a, b),
+    do: Enum.all?(a, fn {key, value} -> !Map.has_key?(b, key) or b[key] == value end)
+
+  defp overlap_wins?(overlap, rule, routes) do
+    higher =
+      Enum.filter(
+        routes,
+        &(&1["recipient"] == rule["recipient"] and &1["priority"] > rule["priority"])
+      )
+
+    severities = if overlap["kind"] == "health", do: ~w(WARN CRIT), else: [nil]
+
+    Enum.any?(severities, fn severity ->
+      Enum.any?(~w(routine immediate), fn urgency ->
+        selector = %{"severity" => severity, "urgency" => urgency}
+
+        compatible?(overlap, selector) and
+          not Enum.any?(higher, &matches?(Map.merge(overlap, selector), &1["match"]))
+      end)
+    end)
+  end
+
+  defp diagnostics(project, seen) do
+    groups = [
+      {"mapping", project.mappings},
+      {"route", project.routes},
+      {"override", project.overrides},
+      {"loss_override", project.losses}
+    ]
+
+    for {type, rules} <- groups, rule <- rules do
+      id = rule["id"]
+      selector = rule["match"] || Map.drop(rule, ~w(id priority warn crit loss recipient))
+
+      status =
+        cond do
+          {id, :tie} in seen ->
+            "tie"
+
+          type == "mapping" and {id, :winner} in seen ->
+            "matched"
+
+          {id, :inventory} not in seen ->
+            "no_inventory"
+
+          type in ["route", "loss_override"] and {id, :authorized} not in seen ->
+            "no_authorized_match"
+
+          selector["impact_key"] && {id, :observed} not in seen ->
+            "pending_impact"
+
+          {id, :winner} in seen ->
+            "matched"
+
+          type == "route" and {id, :candidate} not in seen ->
+            "inactive"
+
+          true ->
+            "lower_priority"
+        end
+
+      %{type: type, id: id, selector: selector, recipient: rule["recipient"], status: status}
+    end
+  end
+end
