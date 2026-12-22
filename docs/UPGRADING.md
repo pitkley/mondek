@@ -6,6 +6,14 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Notification obligations and message versions
+
+Back up PostgreSQL and stop all old controllers and workers before starting one upgraded controller. Allow disk space and startup time for one obligation per retained occurrence, updates to the occurrence table and index creation. The packaged migrator holds the migration lock and installs the schema, backfills up to 500 records per transaction, then validates the one-to-one mapping, destination fingerprints and active reservation budgets before switching indexes. Web and worker processes start only after successful migration.
+
+If the process stops, restart the same upgraded build. Rows still lacking an obligation are the remaining work list. A validation error requires investigation before serving traffic. Keep older builds stopped. These migrations are forward-only. Restore the backup to downgrade.
+
+Existing occurrences become version one under the default recipient with their frozen endpoint identities. The migration sends nothing and preserves jobs, credits, attempts, batch membership and message IDs. Uncredited legacy notices stay native-only. A monitoring notice retains its existing revision and snapshot, including any truncation. No new gap identities are inferred. A temporary flapping recovery remains distinct from closure.
+
 ## Shared Critical batch receipts
 
 Stop older controller instances and workers before upgrading. The packaged controller automatically installs a forward-only migration that validates [exact batch receipts](EXACT-BATCH-DELIVERY.md) when a shared Critical covers a Warning. Older workers record batch acceptance too late for that validation. To roll back, restore the pre-upgrade backup with the previous controller.

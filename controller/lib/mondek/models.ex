@@ -379,6 +379,8 @@ defmodule Mondek.Occurrence do
   use Ecto.Schema
   @primary_key {:id, :binary_id, autogenerate: true}
   schema "occurrences" do
+    field :obligation_id, Ecto.UUID, read_after_writes: true
+    field :message_version, :integer, default: 1
     field :monitoring_incident_id, Ecto.UUID
     field :condition_incident_id, Ecto.UUID
     field :condition_fact_id, Ecto.UUID
