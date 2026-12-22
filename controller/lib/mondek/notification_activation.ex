@@ -160,20 +160,40 @@ defmodule Mondek.NotificationActivation do
   # used by isolated profiles. Normal startup always binds a positive generation.
   defp bound, do: Application.get_env(:mondek, :notification_generation, {0, nil})
 
-  # Leave headroom for the HTTP server within Compose's three-second budget.
+  # DBConnection can wait for its pool polling interval before noticing an
+  # expired checkout. Bound the whole probe as well as the single query, while
+  # letting short bursts queue normally. Compose allows three seconds.
   def readiness do
+    repo = Repo.get_dynamic_repo()
+
+    probe =
+      Task.async(fn ->
+        Repo.put_dynamic_repo(repo)
+        check_generation()
+      end)
+
+    case Task.yield(probe, 1500) || Task.shutdown(probe, :brutal_kill) do
+      {:ok, result} -> result
+      _ -> {:error, :database_unavailable}
+    end
+  end
+
+  defp check_generation do
     {generation, revision} = bound()
 
     case Repo.query("SELECT generation,file_revision FROM notification_activation", [],
            timeout: 1000,
-           queue: false
+           checkout_retries: 0
          ) do
       {:ok, %{rows: [[^generation, ^revision]]}} -> :ok
       {:ok, _} -> {:error, :stale_notification_config}
       {:error, _} -> {:error, :database_unavailable}
     end
   rescue
-    _ in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, :database_unavailable}
+    _ in [DBConnection.ConnectionError, Postgrex.Error, RuntimeError] ->
+      {:error, :database_unavailable}
+  catch
+    :exit, _ -> {:error, :database_unavailable}
   end
 
   def current? do
