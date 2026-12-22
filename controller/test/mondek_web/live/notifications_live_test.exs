@@ -41,6 +41,32 @@ defmodule MondekWeb.NotificationsLiveTest do
     end
   end
 
+  test "a missing transport explains the hold in the panel and full page" do
+    smtp = Application.get_env(:mondek, :smtp)
+
+    on_exit(fn ->
+      if smtp,
+        do: Application.put_env(:mondek, :smtp, smtp),
+        else: Application.delete_env(:mondek, :smtp)
+    end)
+
+    set_notification_adapter(:smtp)
+    Application.put_env(:mondek, :smtp, from: "from@example.invalid", to: "to@example.invalid")
+    connect()
+    ingest(measurement("CRIT"))
+    notice = Repo.one!(Occurrence)
+
+    Application.put_env(:mondek, :notification_adapter, :webhook)
+    Application.delete_env(:mondek, :smtp)
+    assert {:snooze, 30} = Mondek.NotificationWorker.perform(Repo.one!(Oban.Job))
+
+    for {suffix, surface} <- [{"", "#overview-panel"}, {"/full", "#notification-page"}] do
+      {:ok, view, _} = live(build_conn(), "/notifications/#{notice.id}#{suffix}")
+      assert has_element?(view, surface <> " td", "Restore its configuration to resume delivery")
+      refute has_element?(view, surface <> " td", "Acknowledgement has no scheduled expiry")
+    end
+  end
+
   test "delivery off keeps history visible and hides retry in both detail routes" do
     occurrence = notice()
     set_notification_adapter(:off)

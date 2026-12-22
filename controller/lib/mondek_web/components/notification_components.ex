@@ -89,6 +89,10 @@ defmodule MondekWeb.NotificationComponents do
     end
   end
 
+  def notification_gate_summary(%{"gates" => ["transport_unavailable"]}),
+    do:
+      "The original notification destination is unavailable. Restore its configuration to resume delivery."
+
   def notification_gate_summary(occurrence) do
     gates = Enum.map_join(occurrence["gates"] || [], " and ", &humanize/1)
 

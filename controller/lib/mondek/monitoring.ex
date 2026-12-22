@@ -2048,6 +2048,13 @@ defmodule Mondek.Monitoring do
           do: Mondek.CorrelationDelivery.inspect_gate(occurrence, at),
           else: eligibility
 
+      eligibility =
+        if delivery_enabled and eligibility == :eligible and
+             occurrence.status in ["pending", "retrying"] and
+             not Mondek.NotificationDelivery.available?(occurrence),
+           do: {:gated, ["transport_unavailable"], nil},
+           else: eligibility
+
       {gates, gated_until} =
         case eligibility do
           {:gated, gates, until} -> {gates, until}
