@@ -27,6 +27,40 @@ defmodule Mondek.MonitoringLossDeliveryTest do
     assert inspected["attempt_count"] == 1
   end
 
+  test "a late receipt survives cutover without replanning under the retired configuration" do
+    receiver(:controlled)
+    {incident, occurrence, clock} = fire()
+    execution = Task.async(fn -> NotificationWorker.perform(job(occurrence)) end)
+    assert_receive {:webhook_waiting, server}, 1500
+    retired_at = DateTime.add(clock, 1)
+
+    assert {:ok, _} =
+             withdraw_source_fixture(
+               "10000000-0000-4000-8000-000000000001",
+               "Retired while sending",
+               retired_at
+             )
+
+    assert Repo.reload!(incident).status == "open"
+
+    current = Application.fetch_env!(:mondek, :notification_generation)
+    on_exit(fn -> Application.put_env(:mondek, :notification_generation, current) end)
+    Application.put_env(:mondek, :notification_generation, {-1, nil})
+    send(server, {:respond, 204})
+    assert :ok = Task.await(execution)
+    assert Repo.one!(Attempt).status == "accepted"
+    assert Repo.reload!(occurrence).status == "delivered"
+    assert Repo.reload!(incident).status == "open"
+    refute Repo.exists?(from o in Occurrence, where: o.kind == "resolved")
+
+    Application.put_env(:mondek, :notification_generation, current)
+    assert {:ok, _} = MonitoringLoss.reconcile(retired_at)
+    assert Repo.reload!(incident).status == "closed"
+
+    assert Repo.one!(from o in Occurrence, where: o.kind == "resolved").destination ==
+             occurrence.destination
+  end
+
   test "dispatch observes retirement immediately without a tick or an invented recovery" do
     {incident, occurrence, clock} = fire()
     retired_at = DateTime.add(clock, 1)
@@ -330,7 +364,10 @@ defmodule Mondek.MonitoringLossDeliveryTest do
     pid =
       start_supervised!(
         {Bandit,
-         plug: {Mondek.TestWebhook, owner: self(), status: status}, port: 0, ip: {127, 0, 0, 1}}
+         plug:
+           {Mondek.TestWebhook, owner: self(), status: status, controlled: status == :controlled},
+         port: 0,
+         ip: {127, 0, 0, 1}}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(pid)

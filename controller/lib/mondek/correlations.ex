@@ -131,6 +131,7 @@ defmodule Mondek.Correlations do
 
   defp transact(fun) do
     Repo.transaction(fn ->
+      Mondek.NotificationActivation.lock!()
       lock!()
       fun.()
     end)

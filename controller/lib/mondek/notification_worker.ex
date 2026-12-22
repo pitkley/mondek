@@ -51,6 +51,9 @@ defmodule Mondek.NotificationWorker do
           job.attempt >= job.max_attempts
         )
 
+      {:error, :stale_notification_config} ->
+        {:snooze, 1}
+
       {:error, :stale_job} ->
         :ok
 
@@ -61,6 +64,7 @@ defmodule Mondek.NotificationWorker do
 
   def begin_attempt(id, at, job \\ nil) do
     Repo.transaction(fn ->
+      Mondek.NotificationActivation.lock!()
       Mondek.Maintenance.lock!(:shared)
       occurrence = Repo.get!(Occurrence, id)
       case_id = Mondek.CorrelationDelivery.lock_native!(occurrence)
@@ -258,7 +262,16 @@ defmodule Mondek.NotificationWorker do
       # Individual delivery locks its assignment; grouped delivery locks the
       # condition identity and never takes another observer's assignment lock.
       Mondek.CorrelationDelivery.lock_native!(occurrence)
-      context = Monitoring.lock_delivery_context!(occurrence, at)
+      # After I/O the admitting controller may have been superseded. Record
+      # the receipt without running a loss sweep under its old settings.
+      context =
+        if id = occurrence.monitoring_incident_id do
+          MonitoringLoss.lock_incident!(id)
+          %{kind: :monitoring}
+        else
+          Monitoring.lock_delivery_context!(occurrence, at)
+        end
+
       current = Repo.one!(from o in Occurrence, where: o.id == ^occurrence.id, lock: "FOR UPDATE")
 
       Monitoring.change(attempt, %{

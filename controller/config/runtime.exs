@@ -172,97 +172,119 @@ end
 
 config :mondek, :access, Mondek.AccessConfig.load!(settings, public_uri)
 
+destinations =
+  if env.("MONDEK_NOTIFICATION_CONFIG_FILE", nil) != nil,
+    do: Mondek.NotificationDestinations.runtime!(settings)
+
 notification_adapter =
-  case env.(
-         "MONDEK_NOTIFICATION_ADAPTER",
-         if(deployment?, do: "smtp", else: "webhook")
-       ) do
-    "smtp" -> :smtp
-    "webhook" -> :webhook
-    "off" -> :off
-    _ -> raise "MONDEK_NOTIFICATION_ADAPTER must be smtp, webhook or off"
-  end
+  case destinations do
+    :invalid ->
+      :off
 
-# While paused, recognize restored destinations without requiring either
-# transport to be configured. Invalid optional settings are independent.
-configure_transport = fn configure ->
-  if notification_adapter == :off do
-    try do
-      configure.()
-    rescue
-      _ in [ArgumentError, RuntimeError] -> :ok
-    end
-  else
-    configure.()
-  end
-end
+    %{active: id} ->
+      active = Map.fetch!(destinations.destinations, id)
+      config :mondek, :webhook, destinations.webhook
+      config :mondek, :smtp, destinations.smtp[active[:to]]
+      if settings["MONDEK_NOTIFICATION_ADAPTER"] == "off", do: :off, else: active.type
 
-configure_transport.(fn ->
-  case env.("MONDEK_WEBHOOK_CONFIG_FILE", nil) do
     nil ->
-      if deployment? and notification_adapter == :webhook,
-        do: raise("MONDEK_WEBHOOK_CONFIG_FILE is required for deployment webhooks")
-
-    path ->
-      group_id =
-        case env.("MONDEK_WEBHOOK_CONFIG_GROUP_ID", nil) do
-          nil ->
-            nil
-
-          value ->
-            case Integer.parse(value) do
-              {id, ""} when id in 0..4_294_967_294 -> id
-              _ -> raise "MONDEK_WEBHOOK_CONFIG_GROUP_ID must be an integer from 0 to 4294967294"
-            end
+      notification_adapter =
+        case env.("MONDEK_NOTIFICATION_ADAPTER", nil) do
+          nil -> if(deployment?, do: :smtp, else: :webhook)
+          "file" -> raise "MONDEK_NOTIFICATION_CONFIG_FILE is required for file mode"
+          "smtp" -> :smtp
+          "webhook" -> :webhook
+          "off" -> :off
+          _ -> raise "MONDEK_NOTIFICATION_ADAPTER must be smtp, webhook or off"
         end
 
-      config :mondek, :webhook, Mondek.WebhookNotification.load!(path, group_id)
+      # While paused, recognize restored destinations without requiring either
+      # transport to be configured. Invalid optional settings are independent.
+      configure_transport = fn configure ->
+        if notification_adapter == :off do
+          try do
+            configure.()
+          rescue
+            _ in [ArgumentError, RuntimeError] -> :ok
+          end
+        else
+          configure.()
+        end
+      end
+
+      configure_transport.(fn ->
+        case env.("MONDEK_WEBHOOK_CONFIG_FILE", nil) do
+          nil ->
+            if deployment? and notification_adapter == :webhook,
+              do: raise("MONDEK_WEBHOOK_CONFIG_FILE is required for deployment webhooks")
+
+          path ->
+            group_id =
+              case env.("MONDEK_WEBHOOK_CONFIG_GROUP_ID", nil) do
+                nil ->
+                  nil
+
+                value ->
+                  case Integer.parse(value) do
+                    {id, ""} when id in 0..4_294_967_294 ->
+                      id
+
+                    _ ->
+                      raise "MONDEK_WEBHOOK_CONFIG_GROUP_ID must be an integer from 0 to 4294967294"
+                  end
+              end
+
+            config :mondek, :webhook, Mondek.WebhookNotification.load!(path, group_id)
+        end
+      end)
+
+      if notification_adapter == :smtp or env.("MONDEK_SMTP_HOST", nil) not in [nil, ""] do
+        configure_transport.(fn ->
+          integer_env! = fn name, default ->
+            case Integer.parse(env.(name, default)) do
+              {value, ""} -> value
+              _ -> raise "#{name} must be an integer"
+            end
+          end
+
+          optional_env = fn name ->
+            case env.(name, nil) do
+              "" -> nil
+              value -> value
+            end
+          end
+
+          transport =
+            case env.("MONDEK_SMTP_TRANSPORT", "plain") do
+              "plain" -> :plain
+              "starttls" -> :starttls
+              "tls" -> :tls
+              _ -> raise "MONDEK_SMTP_TRANSPORT must be plain, starttls or tls"
+            end
+
+          smtp =
+            Mondek.NotificationDelivery.validate_config!(
+              host: env.("MONDEK_SMTP_HOST", nil),
+              port: integer_env!.("MONDEK_SMTP_PORT", "25"),
+              transport: transport,
+              username: optional_env.("MONDEK_SMTP_USERNAME"),
+              password: optional_env.("MONDEK_SMTP_PASSWORD"),
+              from: env.("MONDEK_SMTP_FROM", nil),
+              to: env.("MONDEK_SMTP_TO", nil),
+              timeout_ms: integer_env!.("MONDEK_SMTP_TIMEOUT_MS", "10000")
+            )
+
+          config :mondek, smtp: smtp
+        end)
+      end
+
+      notification_adapter
   end
-end)
-
-if notification_adapter == :smtp or env.("MONDEK_SMTP_HOST", nil) not in [nil, ""] do
-  configure_transport.(fn ->
-    integer_env! = fn name, default ->
-      case Integer.parse(env.(name, default)) do
-        {value, ""} -> value
-        _ -> raise "#{name} must be an integer"
-      end
-    end
-
-    optional_env = fn name ->
-      case env.(name, nil) do
-        "" -> nil
-        value -> value
-      end
-    end
-
-    transport =
-      case env.("MONDEK_SMTP_TRANSPORT", "plain") do
-        "plain" -> :plain
-        "starttls" -> :starttls
-        "tls" -> :tls
-        _ -> raise "MONDEK_SMTP_TRANSPORT must be plain, starttls or tls"
-      end
-
-    smtp =
-      Mondek.NotificationDelivery.validate_config!(
-        host: env.("MONDEK_SMTP_HOST", nil),
-        port: integer_env!.("MONDEK_SMTP_PORT", "25"),
-        transport: transport,
-        username: optional_env.("MONDEK_SMTP_USERNAME"),
-        password: optional_env.("MONDEK_SMTP_PASSWORD"),
-        from: env.("MONDEK_SMTP_FROM", nil),
-        to: env.("MONDEK_SMTP_TO", nil),
-        timeout_ms: integer_env!.("MONDEK_SMTP_TIMEOUT_MS", "10000")
-      )
-
-    config :mondek, smtp: smtp
-  end)
-end
 
 config :mondek,
   deployment_mode: deployment?,
   notification_adapter: notification_adapter,
+  notification_destinations: destinations,
   public_url: if(deployment?, do: URI.to_string(public_uri), else: nil),
   transport_hold_seconds:
     (case Integer.parse(env.("MONDEK_TRANSPORT_HOLD_SECONDS", "604800")) do
@@ -274,7 +296,8 @@ config :mondek,
     |> String.to_integer()
     |> min(100)
     |> max(1),
-  webhook_url: env.("MONDEK_WEBHOOK_URL", "http://127.0.0.1:58080/webhook")
+  webhook_url:
+    unless(destinations, do: env.("MONDEK_WEBHOOK_URL", "http://127.0.0.1:58080/webhook"))
 
 for {setting, name, default} <- [
       {:monitoring_loss_grace_seconds, "MONDEK_MONITORING_LOSS_GRACE_SECONDS", "120"},

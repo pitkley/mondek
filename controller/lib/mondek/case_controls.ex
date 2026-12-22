@@ -171,6 +171,7 @@ defmodule Mondek.CaseControls do
   def transaction(id, fun) do
     with {:ok, id} <- Ecto.UUID.cast(id) do
       Repo.transaction(fn ->
+        Mondek.NotificationActivation.lock!()
         Correlations.lock!()
         _c = Repo.get(CorrelationCase, id) || Repo.rollback(:not_found)
         ms = members(id)

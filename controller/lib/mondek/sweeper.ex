@@ -19,7 +19,11 @@ defmodule Mondek.Sweeper do
     MonitoringLoss.reconcile(at)
     Monitoring.notify()
     Mondek.ConsumerState.cleanup()
-    Repo.transaction(fn -> Mondek.CorrelationDelivery.repair!() end)
+
+    Repo.transaction(fn ->
+      Mondek.NotificationActivation.lock!()
+      Mondek.CorrelationDelivery.repair!()
+    end)
 
     if rem(count, 60) == 0, do: Mondek.OperatorSessions.cleanup()
 

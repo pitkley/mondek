@@ -4,7 +4,7 @@ defmodule Mondek.RuntimeConfigurationTest do
   use ExUnit.Case, async: false
 
   @runtime Path.expand("../../config/runtime.exs", __DIR__)
-  @variables ~w(MONDEK_RETENTION_RECEIPT_DAYS MONDEK_RETENTION_HISTORY_DAYS MONDEK_RETENTION_MAX_OBSERVATIONS MONDEK_DEPLOYMENT_MODE SECRET_KEY_BASE DATABASE_URL MONDEK_DATABASE_POOL_SIZE PGSSLMODE PGSSLROOTCERT PGPASSWORD PGHOST PGPORT PGUSER PGDATABASE PORT MONDEK_PUBLIC_URL MONDEK_SEED_DEMO MONDEK_NOTIFICATION_ADAPTER MONDEK_WEBHOOK_CONFIG_FILE MONDEK_WEBHOOK_CONFIG_GROUP_ID MONDEK_CONFIGURATION_GIT_HEADER_AUTH MONDEK_CONFIGURATION_GIT_TOKEN MONDEK_CONFIGURATION_GIT_TOKEN_FILE MONDEK_SMTP_HOST MONDEK_SMTP_PORT MONDEK_SMTP_TRANSPORT MONDEK_SMTP_USERNAME MONDEK_SMTP_PASSWORD MONDEK_SMTP_FROM MONDEK_SMTP_TO MONDEK_SMTP_TIMEOUT_MS)
+  @variables ~w(MONDEK_RETENTION_RECEIPT_DAYS MONDEK_RETENTION_HISTORY_DAYS MONDEK_RETENTION_MAX_OBSERVATIONS MONDEK_DEPLOYMENT_MODE SECRET_KEY_BASE DATABASE_URL MONDEK_DATABASE_POOL_SIZE PGSSLMODE PGSSLROOTCERT PGPASSWORD PGHOST PGPORT PGUSER PGDATABASE PORT MONDEK_PUBLIC_URL MONDEK_SEED_DEMO MONDEK_NOTIFICATION_ADAPTER MONDEK_NOTIFICATION_CONFIG_FILE MONDEK_NOTIFICATION_CONFIG_GROUP_ID MONDEK_WEBHOOK_URL MONDEK_WEBHOOK_CONFIG_FILE MONDEK_WEBHOOK_CONFIG_GROUP_ID MONDEK_CONFIGURATION_GIT_HEADER_AUTH MONDEK_CONFIGURATION_GIT_TOKEN MONDEK_CONFIGURATION_GIT_TOKEN_FILE MONDEK_SMTP_HOST MONDEK_SMTP_PORT MONDEK_SMTP_TRANSPORT MONDEK_SMTP_USERNAME MONDEK_SMTP_PASSWORD MONDEK_SMTP_FROM MONDEK_SMTP_TO MONDEK_SMTP_TIMEOUT_MS)
 
   setup do
     variables =
@@ -400,10 +400,107 @@ defmodule Mondek.RuntimeConfigurationTest do
     })
   end
 
-  test "deployment requires SMTP settings by default while local delivery stays webhook" do
-    assert configuration()[:notification_adapter] == :webhook
+  @tag :tmp_dir
+  test "the private file selects the adapter and pausing keeps restored definitions", %{
+    tmp_dir: dir
+  } do
     deployment()
     System.delete_env("MONDEK_NOTIFICATION_ADAPTER")
+    Enum.each(~w(MONDEK_SMTP_HOST MONDEK_SMTP_FROM MONDEK_SMTP_TO), &System.put_env(&1, ""))
+    path = Path.join(dir, "notifications.json")
+    on_exit(fn -> File.rm(path) end)
+    System.put_env("MONDEK_NOTIFICATION_CONFIG_FILE", path)
+
+    mail = %{
+      type: "smtp",
+      id: "mail",
+      label: "Mail",
+      host: "relay",
+      from: "a@example.invalid",
+      to: "b@example.invalid"
+    }
+
+    hook = %{type: "webhook", id: "hook", label: "Hook", url: "https://example.invalid/hook"}
+    file = %{revision: 1, active: ["hook"], destinations: [hook, mail]}
+    File.write!(path, Jason.encode!(file))
+    File.chmod!(path, 0o640)
+    assert_raise ArgumentError, &configuration/0
+    System.put_env("MONDEK_NOTIFICATION_CONFIG_GROUP_ID", to_string(File.stat!(path).gid))
+    selected = configuration()
+    System.put_env("MONDEK_NOTIFICATION_ADAPTER", "file")
+    assert configuration() == selected
+    assert selected[:notification_adapter] == :webhook
+    assert selected[:webhook].active == "hook"
+    refute selected[:smtp]
+    refute selected[:webhook_url]
+    assert selected[:notification_destinations].smtp[mail.to][:destination_id] == "mail"
+
+    File.write!(path, Jason.encode!(%{file | revision: 2, active: ["mail"]}))
+    enabled = configuration()
+    assert enabled[:notification_adapter] == :smtp
+    assert enabled[:smtp][:destination_id] == "mail"
+    assert enabled[:webhook].destinations["hook"].url == hook.url
+    System.put_env("MONDEK_NOTIFICATION_ADAPTER", "off")
+    paused = configuration()
+    assert paused[:notification_adapter] == :off
+    assert paused[:notification_destinations] == enabled[:notification_destinations]
+    assert paused[:smtp] == enabled[:smtp]
+    assert paused[:webhook] == enabled[:webhook]
+  end
+
+  @tag :tmp_dir
+  test "an invalid file fails closed, including when paused", %{tmp_dir: dir} do
+    path = Path.join(dir, "private-value.json")
+    on_exit(fn -> File.rm(path) end)
+    System.put_env("MONDEK_NOTIFICATION_CONFIG_FILE", path)
+    assert_raise ArgumentError, &configuration/0
+    File.write!(path, "{private-value")
+    File.chmod!(path, 0o600)
+    assert_raise ArgumentError, &configuration/0
+
+    System.put_env("MONDEK_NOTIFICATION_ADAPTER", "off")
+
+    warning =
+      ExUnit.CaptureIO.capture_io(:stderr, fn ->
+        paused = configuration()
+        assert paused[:notification_adapter] == :off
+        assert paused[:notification_destinations] == :invalid
+        refute paused[:webhook]
+        refute paused[:smtp]
+        refute paused[:webhook_url]
+      end)
+
+    assert warning =~ "Invalid notification configuration"
+    refute warning =~ "private-value"
+  end
+
+  test "explicit transport settings conflict with file mode" do
+    System.put_env("MONDEK_NOTIFICATION_CONFIG_FILE", "private-value")
+
+    for {name, value} <- [
+          {"MONDEK_NOTIFICATION_ADAPTER", "smtp"},
+          {"MONDEK_NOTIFICATION_ADAPTER", "webhook"},
+          {"MONDEK_SMTP_HOST", "relay"},
+          {"MONDEK_WEBHOOK_CONFIG_FILE", "private-value"},
+          {"MONDEK_WEBHOOK_URL", "private-value"}
+        ] do
+      System.put_env(name, value)
+      assert_raise ArgumentError, ~r/requires removing legacy/, &configuration/0
+      System.delete_env(name)
+    end
+
+    System.put_env("MONDEK_NOTIFICATION_CONFIG_GROUP_ID", "-1")
+    assert_raise ArgumentError, ~r/MONDEK_NOTIFICATION_CONFIG_GROUP_ID/, &configuration/0
+  end
+
+  test "deployment requires SMTP settings by default while local delivery stays webhook" do
+    assert configuration()[:notification_adapter] == :webhook
+    System.put_env("MONDEK_NOTIFICATION_ADAPTER", "")
+    assert_raise RuntimeError, ~r/MONDEK_NOTIFICATION_ADAPTER/, &configuration/0
+    System.put_env("MONDEK_NOTIFICATION_ADAPTER", "file")
+    assert_raise RuntimeError, ~r/MONDEK_NOTIFICATION_CONFIG_FILE/, &configuration/0
+    System.delete_env("MONDEK_NOTIFICATION_ADAPTER")
+    deployment()
     Enum.each(~w(MONDEK_SMTP_HOST MONDEK_SMTP_FROM MONDEK_SMTP_TO), &System.delete_env/1)
 
     assert_raise ArgumentError, ~r/Invalid SMTP configuration/, &configuration/0

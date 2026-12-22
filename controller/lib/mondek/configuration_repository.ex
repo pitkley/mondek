@@ -25,6 +25,7 @@ defmodule Mondek.ConfigurationRepository do
       Repo.transaction(fun)
     else
       Repo.transaction(fn ->
+        Mondek.NotificationActivation.lock!()
         lock!()
         Process.put(__MODULE__, true)
 
@@ -50,6 +51,7 @@ defmodule Mondek.ConfigurationRepository do
   def accept_push(expected_head, candidate) do
     result =
       Repo.transaction(fn ->
+        Mondek.NotificationActivation.lock!()
         lock!()
         initialize!()
 

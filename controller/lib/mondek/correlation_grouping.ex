@@ -61,6 +61,8 @@ defmodule Mondek.CorrelationGrouping do
 
   def resume_condition(id, cursor) do
     Repo.transaction(fn ->
+      Mondek.NotificationActivation.lock!()
+
       query =
         from i in Incident,
           where: i.condition_incident_id == ^id and i.status == "open",
@@ -89,6 +91,8 @@ defmodule Mondek.CorrelationGrouping do
   # gets its own fresh, fenced search irrespective of the reverse scan.
   def reverse(opening, cursor) do
     Repo.transaction(fn ->
+      Mondek.NotificationActivation.lock!()
+
       if Policy.enabled?() do
         if parent = opening_placement(opening) do
           children = reverse_children(parent, cursor)
@@ -180,6 +184,7 @@ defmodule Mondek.CorrelationGrouping do
       {:ok, nil}
     else
       Repo.transaction(fn ->
+        Mondek.NotificationActivation.lock!()
         Maintenance.lock!(:shared)
         Correlations.lock!()
         declarations = CorrelationCandidates.opening_rules(type, id)
@@ -369,6 +374,9 @@ defmodule Mondek.CorrelationGroupingWorker do
 
       {:ok, _} ->
         :ok
+
+      {:error, :stale_notification_config} ->
+        {:snooze, 1}
 
       {:error, reason} ->
         {:error, reason}

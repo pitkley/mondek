@@ -148,6 +148,15 @@ defmodule MondekWeb.API.Response do
         error: "Supply a valid review before applying changes."
       })
 
+  def respond(conn, {:error, :stale_notification_config}),
+    do:
+      error(
+        conn,
+        503,
+        "stale_notification_config",
+        "Controller configuration changed. Retry on the current controller."
+      )
+
   def respond(conn, {:error, reason}),
     do:
       conn

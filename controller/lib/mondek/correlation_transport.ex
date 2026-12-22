@@ -5,15 +5,30 @@ defmodule Mondek.CorrelationTransport do
   def freeze!(payload, title, original) do
     basis = %{
       "destination" => original.destination,
-      "email" => original.payload["email"] && Map.drop(original.payload["email"], ~w(message)),
+      "email" => original.payload["email"] && Map.delete(original.payload["email"], "message"),
       "webhook" => original.payload["webhook_delivery"],
       "title" => title
     }
 
-    {render(payload, basis), basis}
+    freeze(payload, basis)
   end
 
-  def terminal!(payload, basis), do: {render(payload, basis), basis}
+  def terminal!(payload, basis), do: freeze(payload, basis)
+
+  defp freeze(payload, basis) do
+    basis =
+      if basis["email"] do
+        Map.update!(
+          basis,
+          "email",
+          &Mondek.NotificationDelivery.bind_email(basis["destination"], &1)
+        )
+      else
+        basis
+      end
+
+    {render(payload, basis), basis}
+  end
 
   defp render(payload, basis) do
     cond do

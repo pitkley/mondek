@@ -306,7 +306,8 @@ defmodule Mondek.CorrelationDelivery do
 
   defp transport_key(o),
     do:
-      {o.destination, o.payload["email"] && Map.take(o.payload["email"], ~w(from public_url)),
+      {o.destination,
+       o.payload["email"] && Map.take(o.payload["email"], ~w(from public_url destination_id)),
        o.payload["webhook_delivery"] &&
          Map.take(
            o.payload["webhook_delivery"],
@@ -425,6 +426,7 @@ defmodule Mondek.CorrelationDelivery do
 
   def begin_attempt(id, at \\ nil) do
     Repo.transaction(fn ->
+      Mondek.NotificationActivation.lock!()
       Mondek.Maintenance.lock!(:shared)
       Mondek.Correlations.lock!(:shared)
       b = Repo.get(CorrelationBatch, id) || Repo.rollback(:not_found)
@@ -805,8 +807,10 @@ defmodule Mondek.CorrelationDeliveryWorker do
   def perform(job), do: Mondek.NotificationQueues.dispatch(job, fn -> execute(job) end)
 
   defp execute(%Oban.Job{args: %{"case_id" => id}}) do
-    Mondek.CorrelationDelivery.reconcile(id)
-    :ok
+    case Mondek.CorrelationDelivery.reconcile(id) do
+      {:error, :stale_notification_config} -> {:snooze, 1}
+      _ -> :ok
+    end
   end
 
   defp execute(%Oban.Job{args: %{"batch_id" => id}}) do
@@ -834,6 +838,9 @@ defmodule Mondek.CorrelationDeliveryWorker do
 
       {:ok, :done} ->
         :ok
+
+      {:error, :stale_notification_config} ->
+        {:snooze, 1}
 
       {:error, reason} ->
         {:error, inspect(reason)}
