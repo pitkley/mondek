@@ -3,7 +3,7 @@ import { unpackAPI } from '../support/helpers.mjs';
 // SPDX-License-Identifier: Apache-2.0
 import { test, expect } from '@playwright/test';
 import { mkdir, rename, rm } from 'node:fs/promises';
-import { checkpoint, connected, mode, snapshot, streams } from '../support/helpers.mjs';
+import { checkpoint, connected, displayedUTC, mode, snapshot, streams } from '../support/helpers.mjs';
 
 const root = '/discovery-fixture';
 async function inventory(request) {
@@ -128,14 +128,16 @@ test('consumer discoveries propose source changes without accepting inventory an
     await checkpoint(page, testInfo, 'discovery-transport-restored-320');
     await page.goto(`/incidents/health/${incident.id}/full`);
     await connected(page);
-    await expect(page.locator('#preview-health-evidence')).toContainText('2 directories need review');
-    await expect(page.locator('#preview-health-evidence')).not.toContainText("'new-volume'");
-    await expect(page.locator('#preview-health-evidence time[datetime]')).toHaveAttribute('datetime', openingResult.source_at);
+    await expect(page.locator('#preview-health-evidence')).toContainText('3 directories need review');
+    await expect(page.locator('#preview-health-evidence')).toContainText("'new-volume'");
     await page.locator(`#preview-measurements-${incident.id} > summary`).click();
     const opening = page.locator(`#preview-measurements-${incident.id} [data-observation-id="${openingId}"]`);
     await expect(opening).toHaveCount(1);
     await expect(opening).toContainText('2 directories need review');
+    await expect(opening).not.toContainText("'new-volume'");
     await opening.getByText('Timing and identity', {exact: true}).click();
+    await expect(opening.getByRole('row').filter({has: page.getByRole('rowheader', {name: 'Source time', exact: true})})
+      .getByRole('cell')).toHaveText(displayedUTC(openingResult.source_at));
     await expect(opening.getByRole('row').filter({has: page.getByRole('rowheader', {name: 'Observation', exact: true})})
       .getByRole('cell')).toHaveText(openingId);
     await page.getByRole('link', {name: /View latest check result/}).first().click();
