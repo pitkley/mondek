@@ -4,7 +4,7 @@
 
 Use independent Oban queues. Keep four slots for the single active destination, two for deliverable historical work, one for paused or unavailable deliveries and one dedicated to case reconciliation. The last two queues perform no receiver I/O. Separating them lets expired case acknowledgements end while blocked deliveries wait for rechecks. Both native and case batch sends use the receiver's capacity. Oban owns execution, retry and rescue. The scheduler signals the queues of the actual jobs it releases.
 
-For future file-based fan-out, use two slots per active destination when several are active. Retain four for a sole active destination and allow two per draining endpoint with outstanding work. Requalify those limits with real multi-destination transactions before enabling them. A saturated destination can still delay itself. Limits apply per controller.
+File mode starts a bounded producer for each listed inactive entry, even with no waiting jobs, because a later closure may be owed. Slots are assigned by sorted inactive IDs at each startup. Handover reassigns jobs by frozen identity before the new controller admits delivery. For future fan-out, use two slots per active destination when several are active. Retain four for a sole active destination and allow two per draining endpoint with outstanding work. Requalify those limits with real multi-destination transactions before enabling them. A saturated destination can still delay itself. Limits apply per controller.
 
 ## Local measurements
 

@@ -49,7 +49,7 @@ See [result stability](RESULT-DETAIL.md#stability) for timelines and recent even
 
 ## Notification worker capacity
 
-The active destination retains four delivery slots. Two separate slots serve still-deliverable earlier destinations, including mail queued for a previous recipient through the current relay. Paused or unavailable deliveries share one slot. Case reconciliation has its own slot so an expired acknowledgement can end even during a backlog of blocked deliveries. Existing holds, retry budgets and transport expiry still apply. Restored destinations return to delivery queues on restart. A busy receiver can delay its own later notifications, and historical destinations share capacity with each other.
+The active destination retains four delivery slots. Legacy mode shares two separate slots across earlier destinations, including mail queued for a previous recipient through the current relay. In [file mode](NOTIFICATION-DESTINATIONS.md), each listed inactive destination has a separate two-slot queue ready for future closures. Only explicitly listed mailboxes can receive mail. Paused or unavailable deliveries share one slot. Case reconciliation has its own slot so an expired acknowledgement can end even during a backlog of blocked deliveries. Existing holds, retry budgets and transport expiry still apply. Restored destinations return to delivery queues on restart. A busy receiver can delay its own later notifications, and legacy historical destinations share capacity with each other.
 
 These limits apply per controller. Stop the old instance before restarting with changed settings. See [queue handover](UPGRADING.md#notification-queue-handover).
 

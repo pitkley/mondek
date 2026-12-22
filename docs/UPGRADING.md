@@ -6,6 +6,10 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Notification destination activation
+
+Migration `20261222170000` creates one activation record. Existing installations keep their settings and activate automatically on startup. Stop pre-upgrade controllers before migration because they do not check the generation. To adopt a [private destination file](NOTIFICATION-DESTINATIONS.md), include prior receivers whose work must drain. After first activation an enabled controller requires a valid file. Roll back configuration with a higher file revision. Never clear the activation record to bypass a mismatch.
+
 ## Notification queue handover
 
 Stop the previous controller and its workers before starting the new build. Run one active controller. After migrations and before starting Oban, the controller reassigns waiting notification jobs in pages of 100. This can add startup time for a large backlog. It preserves job IDs, states, schedules, attempt counts and frozen delivery addresses. Restarting repeats the assignment safely. Startup also moves interrupted case reconciliation jobs to the dedicated case queue without releasing them early. Oban still rescues interrupted executions. Workers recheck queue ownership before delivery.
