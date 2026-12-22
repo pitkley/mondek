@@ -8,9 +8,16 @@ defmodule MondekWeb.API.V1.SystemController do
   def open_api_operation(:overview), do: MondekWeb.API.Contract.operation(:overview)
 
   def health(conn, _) do
-    if Mondek.NotificationActivation.current?(),
-      do: reply(conn, %{status: "ok"}),
-      else: respond(conn, {:error, :stale_notification_config})
+    case Mondek.NotificationActivation.readiness() do
+      :ok ->
+        reply(conn, %{status: "ok"})
+
+      {:error, :database_unavailable} ->
+        error(conn, 503, "unavailable", "Controller readiness unavailable.")
+
+      stale ->
+        respond(conn, stale)
+    end
   end
 
   def snapshot(conn, _), do: MondekWeb.API.Read.run(conn, &Monitoring.snapshot/1)

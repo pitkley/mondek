@@ -87,6 +87,35 @@ defmodule Mondek.NotificationActivationTest do
     Application.fetch_env!(:mondek, :notification_generation)
   end
 
+  test "health fails within the Compose timeout when PostgreSQL cannot answer" do
+    {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, port} = :inet.port(socket)
+
+    pool =
+      start_supervised!(
+        {Repo,
+         name: nil,
+         hostname: "127.0.0.1",
+         port: port,
+         pool_size: 1,
+         pool: DBConnection.ConnectionPool}
+      )
+
+    {:ok, client} = :gen_tcp.accept(socket, 2000)
+    previous = Repo.put_dynamic_repo(pool)
+
+    try do
+      started = System.monotonic_time(:millisecond)
+      assert json_response(get(build_conn(), "/health"), 503)["error"]["code"] == "unavailable"
+      assert System.monotonic_time(:millisecond) - started < 2500
+    after
+      Repo.put_dynamic_repo(previous)
+      stop_supervised!(Repo)
+      :gen_tcp.close(client)
+      :gen_tcp.close(socket)
+    end
+  end
+
   test "legacy mode activates on every restart, including pause and SMTP edits" do
     connect()
 

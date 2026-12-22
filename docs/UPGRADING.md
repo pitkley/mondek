@@ -6,6 +6,10 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Controller readiness
+
+After 0.0.17, `/health` checks database access and the controller’s active notification generation. It returns HTTP 503 during database outages and after a handover. Use it as a readiness probe. Remove any automatic restart policy tied to this endpoint before upgrading. For process liveness, use the process supervisor or a TCP check on the HTTP listener.
+
 ## Notification destination activation
 
 Migration `20261222170000` creates one activation record. Existing installations keep their settings and activate automatically on startup. Stop pre-upgrade controllers before migration because they do not check the generation. To adopt a [private destination file](NOTIFICATION-DESTINATIONS.md), include prior receivers whose work must drain. After first activation an enabled controller requires a valid file. Roll back configuration with a higher file revision. Never clear the activation record to bypass a mismatch.

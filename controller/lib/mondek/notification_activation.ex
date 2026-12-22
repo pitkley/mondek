@@ -149,6 +149,22 @@ defmodule Mondek.NotificationActivation do
   # used by isolated profiles. Normal startup always binds a positive generation.
   defp bound, do: Application.get_env(:mondek, :notification_generation, {0, nil})
 
+  # Leave headroom for the HTTP server within Compose's three-second budget.
+  def readiness do
+    {generation, revision} = bound()
+
+    case Repo.query("SELECT generation,file_revision FROM notification_activation", [],
+           timeout: 1000,
+           queue: false
+         ) do
+      {:ok, %{rows: [[^generation, ^revision]]}} -> :ok
+      {:ok, _} -> {:error, :stale_notification_config}
+      {:error, _} -> {:error, :database_unavailable}
+    end
+  rescue
+    _ in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, :database_unavailable}
+  end
+
   def current? do
     {generation, revision} = bound()
 
