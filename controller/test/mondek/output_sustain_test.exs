@@ -618,6 +618,15 @@ defmodule Mondek.OutputSustainTest do
     assert a.kind == "flapping_started"
     assert b.kind == c.kind and c.kind == "firing"
     refute Repo.one!(ResultStream).flap_delivery["deferred_targets"]
+
+    [[boundary]] =
+      Repo.query!("SELECT replay_key FROM notification_events WHERE id=$1", [
+        Ecto.UUID.dump!(state["deferred_event_id"])
+      ]).rows
+
+    assert boundary != b.payload["observation_id"]
+    assert {:ok, _} = Mondek.RetentionSweeper.sweep(DateTime.add(@base, 90, :day))
+    assert Repo.get(Observation, boundary)
   end
 
   @tag :tmp_dir

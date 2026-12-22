@@ -52,6 +52,19 @@ defmodule Mondek.FlapHistory do
   defp compact([]), do: 0
 
   defp compact(ids) do
+    # Capture event IDs before the message links cascade. A shared event
+    # remains evidence until the final destination has been compacted.
+    events =
+      Repo.query!(
+        """
+          SELECT DISTINCT f.event_id FROM notification_event_messages m
+          JOIN notification_event_facts f ON m.fact_id=f.id
+          WHERE m.occurrence_id=ANY($1::uuid[])
+        """,
+        [ids]
+      ).rows
+      |> List.flatten()
+
     # RETURNING makes retries idempotent. No summary row can grant acceptance.
     [[count]] =
       Repo.query!(
@@ -74,6 +87,17 @@ defmodule Mondek.FlapHistory do
         """,
         [ids]
       ).rows
+
+    Repo.query!(
+      """
+        DELETE FROM notification_events e WHERE e.id=ANY($1::uuid[])
+        AND NOT EXISTS (SELECT FROM notification_event_facts f
+          JOIN notification_event_messages m ON m.fact_id=f.id WHERE f.event_id=e.id)
+        AND NOT EXISTS (SELECT FROM result_streams s WHERE s.id=e.owner_id
+          AND s.flap_delivery->>'deferred_event_id'=e.id::text)
+      """,
+      [events]
+    )
 
     count
   end
