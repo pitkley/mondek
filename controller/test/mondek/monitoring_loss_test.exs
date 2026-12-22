@@ -6,6 +6,8 @@ defmodule Mondek.MonitoringLossTest do
   alias Mondek.{
     MonitoringLoss,
     MonitoringGap,
+    MonitoringNoticeMember,
+    MonitoringInterruption,
     MonitoringIncident,
     ResultStream,
     NotificationWorker
@@ -236,6 +238,7 @@ defmodule Mondek.MonitoringLossTest do
     assert Repo.get!(MonitoringIncident, loss.id).closure_reason == "scope_withdrawn"
     resolved = Repo.one!(from o in Occurrence, where: o.kind == "resolved")
     assert resolved.payload["closure_reason"] == "scope_withdrawn"
+    assert resolved.payload["closing_evidence"] == []
     refute Repo.exists?(MonitoringGap)
   end
 
@@ -301,7 +304,154 @@ defmodule Mondek.MonitoringLossTest do
              MonitoringLoss.delivery_eligibility(opening, episode(), time(15))
   end
 
-  test "an unchanged destination receives the final membership of a growing episode" do
+  defp switch_destination(original) do
+    on_exit(fn -> Application.put_env(:mondek, :webhook_url, original) end)
+    Application.put_env(:mondek, :webhook_url, original <> "/next")
+  end
+
+  defp sample_other(id, key, health, sequence, seconds) do
+    report =
+      sample_report(health, sequence, seconds)
+      |> Map.put("assignment_id", id)
+      |> put_in(["results", Access.at(0), "key"], key)
+
+    assert disposition(ingest(report, time(seconds))) == "current"
+  end
+
+  defp restore_others(seconds) do
+    sample_other("10000000-0000-4000-8000-000000000002", "readiness", "OK", 1, seconds)
+    sample_other("10000000-0000-4000-8000-000000000003", "backlog", "OK", 1, seconds)
+  end
+
+  test "interruption evidence outlives live gaps and expires with its episode" do
+    single()
+    sample("UNKNOWN", 2, 2)
+    tick(7)
+    gap = Repo.one!(MonitoringGap)
+    opening = Repo.one!(Occurrence)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(opening.id, time(7))
+    sample("OK", 3, 8)
+    refute Repo.exists?(MonitoringGap)
+
+    assert Repo.get!(MonitoringInterruption, gap.identity).evidence["source_at"] ==
+             Monitoring.iso(time(8))
+
+    assert Repo.aggregate(MonitoringNoticeMember, :count) == 2
+    Repo.delete_all(Oban.Job)
+    terminal = Repo.get_by!(Occurrence, kind: "resolved")
+    Monitoring.change(terminal, %{status: "delivered", delivered_at: time(9)})
+    assert {:ok, _} = Mondek.Sweeper.sweep(time(40 * 86_400))
+    refute Repo.get(MonitoringIncident, opening.monitoring_incident_id)
+    refute Repo.exists?(MonitoringNoticeMember)
+    refute Repo.exists?(MonitoringInterruption)
+  end
+
+  test "a pre-scope notice keeps its original gate and cannot acquire guessed links on selection" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    tick(14)
+    notice = Repo.one!(Occurrence)
+    loss = Monitoring.change(episode(), %{active_gap_ids: nil})
+    Repo.delete_all(MonitoringInterruption)
+    Repo.update_all(MonitoringGap, set: [notice_revision: 1])
+    id = hd(Repo.all(from g in MonitoringGap, select: g.identity))
+
+    opts = %{
+      "mode" => "until_incident_ends",
+      "scope" => "selected",
+      "gap_ids" => [id],
+      "revision" => 0,
+      "attention_revision" => loss.attention_revision
+    }
+
+    assert {:ok, _} = MonitoringLoss.acknowledge(loss.id, opts, "Legacy", time(15))
+    assert Repo.aggregate(MonitoringInterruption, :count) == 3
+    refute Repo.exists?(MonitoringNoticeMember)
+    assert Repo.one!(Occurrence).id == notice.id
+    assert :eligible = MonitoringLoss.delivery_eligibility(notice, episode(), time(15))
+  end
+
+  test "an attempted legacy batch and exact work at the same endpoint both survive closure" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    legacy = Repo.one!(Occurrence)
+    Repo.delete_all(MonitoringNoticeMember)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(legacy.id, time(6))
+    tick(14)
+    later = Repo.one!(from o in Occurrence, where: o.id != ^legacy.id)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(later.id, time(15))
+    restore_others(16)
+    sample("OK", 2, 17)
+    terminal = Repo.get_by!(Occurrence, kind: "resolved")
+    assert terminal.payload["member_count"] == 3
+
+    assert Enum.sort(terminal.payload["member_snapshot"]) ==
+             Enum.sort(legacy.payload["member_snapshot"] ++ later.payload["member_snapshot"])
+
+    assert Repo.aggregate(
+             from(m in MonitoringNoticeMember, where: m.occurrence_id == ^terminal.id),
+             :count
+           ) == 2
+  end
+
+  test "a selection splits only the unattempted destination sharing the same live gaps" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    sample_other("10000000-0000-4000-8000-000000000002", "readiness", "UNKNOWN", 1, 1)
+    tick(6)
+    original = Repo.one!(Occurrence)
+    loss = episode()
+    [held, free] = loss.active_gap_ids
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(original.id, time(6))
+    # Seed overlapping work as future fan-out will, without enabling fan-out.
+    id = Ecto.UUID.generate()
+
+    other =
+      Repo.insert!(%Occurrence{
+        id: id,
+        monitoring_incident_id: loss.id,
+        kind: "firing",
+        attention_revision: original.attention_revision,
+        destination: original.destination <> "/other",
+        inserted_at: time(6),
+        payload: Map.put(original.payload, "occurrence_id", id)
+      })
+
+    Mondek.MonitoringMembership.link!(other.id, [held, free])
+
+    opts = %{
+      "mode" => "until_incident_ends",
+      "scope" => "selected",
+      "gap_ids" => [held],
+      "revision" => 0,
+      "attention_revision" => loss.attention_revision
+    }
+
+    assert {:ok, _} = MonitoringLoss.acknowledge(loss.id, opts, "One", time(7))
+    assert Repo.reload!(other).status == "superseded"
+    assert :eligible = MonitoringLoss.delivery_eligibility(original, episode(), time(7))
+
+    [first, second] =
+      Repo.all(
+        from o in Occurrence,
+          where: o.destination == ^other.destination and o.status == "pending",
+          order_by: o.attention_revision
+      )
+
+    assert {:gated, ["acknowledgement"], nil} =
+             MonitoringLoss.delivery_eligibility(first, episode(), time(7))
+
+    assert :eligible = MonitoringLoss.delivery_eligibility(second, episode(), time(7))
+
+    assert Repo.aggregate(
+             from(m in MonitoringNoticeMember, where: m.occurrence_id == ^original.id),
+             :count
+           ) == 2
+  end
+
+  test "an unchanged destination coalesces new gaps but closes only attempted members" do
     connect()
     sample("UNKNOWN", 1, 1)
     tick(6)
@@ -309,6 +459,8 @@ defmodule Mondek.MonitoringLossTest do
     assert {:ok, {_, _}} = NotificationWorker.begin_attempt(opening.id, time(6))
     tick(14)
     tick(15)
+    assert episode().member_count == 3
+    assert Repo.aggregate(Occurrence, :count) == 1
     sample("OK", 2, 16)
 
     for id <- ["10000000-0000-4000-8000-000000000002", "10000000-0000-4000-8000-000000000003"] do
@@ -317,14 +469,118 @@ defmodule Mondek.MonitoringLossTest do
 
     tick(18)
     terminal = Repo.get_by!(Occurrence, kind: "resolved")
+    assert terminal.payload["member_snapshot"] == opening.payload["member_snapshot"]
+    assert terminal.payload["member_count"] == 1
 
-    assert terminal.payload["member_snapshot"] ==
-             Repo.get!(MonitoringIncident, opening.monitoring_incident_id).member_snapshot
+    assert Repo.get!(MonitoringIncident, opening.monitoring_incident_id).closure_reason ==
+             "scope_withdrawn"
 
-    refute terminal.payload["member_snapshot"] == opening.payload["member_snapshot"]
+    assert terminal.payload["closure_reason"] == "monitoring_restored"
+    assert [restored] = terminal.payload["closing_evidence"]
+    assert restored["source_at"] == Monitoring.iso(time(16))
   end
 
-  test "a former destination does not receive later interruptions owned by another destination" do
+  test "switching back coalesces with the active opening for that endpoint" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    opening = Repo.one!(Occurrence)
+    switch_destination(opening.destination)
+    tick(14)
+    later = Repo.one!(from o in Occurrence, where: o.id != ^opening.id)
+    assert later.destination == opening.destination <> "/next"
+    Application.put_env(:mondek, :webhook_url, opening.destination)
+    id = "10000000-0000-4000-8000-000000000002"
+    sample_other(id, "readiness", "OK", 1, 16)
+    sample_other(id, "readiness", "UNKNOWN", 2, 17)
+    tick(22)
+    assert episode().member_count == 3
+    assert Repo.aggregate(Occurrence, :count) == 2
+
+    sample("OK", 2, 23)
+    assert :eligible = MonitoringLoss.delivery_eligibility(opening, episode(), time(23))
+    assert :eligible = MonitoringLoss.delivery_eligibility(later, episode(), time(23))
+  end
+
+  test "an episode hold also gates a newly admitted endpoint until released" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    opening = Repo.one!(Occurrence)
+
+    opts = %{
+      "mode" => "until_incident_ends",
+      "scope" => "episode",
+      "revision" => 0,
+      "attention_revision" => 1
+    }
+
+    assert {:ok, _} = MonitoringLoss.acknowledge(episode().id, opts, "Whole runner", time(6))
+    switch_destination(opening.destination)
+    tick(14)
+    later = Repo.one!(from o in Occurrence, where: o.id != ^opening.id)
+    assert later.destination == opening.destination <> "/next"
+    assert later.payload["member_count"] == 2
+
+    for notice <- [opening, later] do
+      assert {:gated, ["acknowledgement"], nil} =
+               MonitoringLoss.delivery_eligibility(notice, episode(), time(14))
+    end
+
+    assert {:ok, _} =
+             reviewed_monitoring_acknowledgement_fixture(
+               episode().id,
+               0,
+               "Resume alerts",
+               time(15)
+             )
+
+    for notice <- [opening, later] do
+      assert :eligible = MonitoringLoss.delivery_eligibility(notice, episode(), time(15))
+    end
+  end
+
+  test "a destination change without acknowledgement separates attempts and exact recoveries" do
+    connect()
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    opening = Repo.one!(Occurrence)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(opening.id, time(6))
+    switch_destination(opening.destination)
+    tick(14)
+    tick(15)
+    later = Repo.one!(from o in Occurrence, where: o.id != ^opening.id)
+    assert later.destination == opening.destination <> "/next"
+    assert later.payload["member_count"] == 2
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(later.id, time(15))
+    sample("OK", 2, 16)
+
+    # A second interruption coalesces at the new endpoint. Neither endpoint
+    # attempted it, and it cannot replace the original recovery evidence.
+    sample("UNKNOWN", 3, 17)
+    tick(22)
+    assert Repo.aggregate(Occurrence, :count) == 2
+    restore_others(23)
+    sample("OK", 4, 24)
+    assert [_] = Repo.get!(MonitoringIncident, opening.monitoring_incident_id).closing_evidence
+
+    for {notice, restored} <- [{opening, 16}, {later, 23}] do
+      terminal = Repo.get_by!(Occurrence, kind: "resolved", destination: notice.destination)
+      assert terminal.payload["member_count"] == notice.payload["member_count"]
+      assert terminal.payload["member_snapshot"] == notice.payload["member_snapshot"]
+
+      assert Enum.sort(
+               for row <- terminal.payload["closing_evidence"],
+                   do: {row["stream_id"], row["since_at"], row["source_at"]}
+             ) ==
+               Enum.sort(
+                 for row <- notice.payload["member_snapshot"],
+                     do: {row["stream_id"], row["since_at"], Monitoring.iso(time(restored))}
+               )
+    end
+  end
+
+  test "two attempted interruptions of one stream share a terminal with distinct recoveries" do
     connect()
     sample("UNKNOWN", 1, 1)
     tick(6)
@@ -332,41 +588,31 @@ defmodule Mondek.MonitoringLossTest do
     assert {:ok, {_, _}} = NotificationWorker.begin_attempt(opening.id, time(6))
     opts = %{"mode" => "until_incident_ends", "revision" => 0, "attention_revision" => 1}
     assert {:ok, _} = MonitoringLoss.acknowledge(episode().id, opts, "Current losses", time(6))
-    original = opening.destination
-    on_exit(fn -> Application.put_env(:mondek, :webhook_url, original) end)
-    Application.put_env(:mondek, :webhook_url, original <> "/next")
     tick(14)
-    tick(15)
-    later = Repo.one!(from o in Occurrence, where: o.id != ^opening.id)
-    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(later.id, time(15))
     sample("OK", 2, 16)
-
-    # A second interruption of the first stream has a different start.
-    # Its eventual restoration must not be attributed to the old recipient.
     sample("UNKNOWN", 3, 17)
     tick(22)
-
-    for {id, key} <- [
-          {"10000000-0000-4000-8000-000000000002", "readiness"},
-          {"10000000-0000-4000-8000-000000000003", "backlog"}
-        ] do
-      report =
-        sample_report("OK", 1, 23)
-        |> Map.put("assignment_id", id)
-        |> put_in(["results", Access.at(0), "key"], key)
-
-      assert disposition(ingest(report, time(23))) == "current"
-    end
-
+    fresh = Repo.one!(from o in Occurrence, order_by: [desc: o.inserted_at], limit: 1)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(fresh.id, time(22))
+    restore_others(23)
     sample("OK", 4, 24)
-    assert [_] = Repo.get!(MonitoringIncident, opening.monitoring_incident_id).closing_evidence
 
-    for notice <- [opening, later] do
-      terminal = Repo.get_by!(Occurrence, kind: "resolved", destination: notice.destination)
-      assert terminal.payload["closing_evidence"] == []
-      assert terminal.payload["member_count"] == notice.payload["member_count"]
-      assert terminal.payload["member_snapshot"] == notice.payload["member_snapshot"]
-    end
+    terminal = Repo.get_by!(Occurrence, kind: "resolved")
+    assert terminal.payload["member_count"] == 2
+    [first] = opening.payload["member_snapshot"]
+    [second] = fresh.payload["member_snapshot"]
+    assert first["stream_id"] == second["stream_id"]
+    refute first["since_at"] == second["since_at"]
+    assert Enum.sort(terminal.payload["member_snapshot"]) == Enum.sort([first, second])
+
+    assert Enum.sort(
+             for row <- terminal.payload["closing_evidence"],
+                 do: {row["since_at"], row["source_at"]}
+           ) ==
+             [
+               {first["since_at"], Monitoring.iso(time(16))},
+               {second["since_at"], Monitoring.iso(time(24))}
+             ]
   end
 
   for attempted <- [false, true] do
@@ -499,6 +745,8 @@ defmodule Mondek.MonitoringLossTest do
     tick(5)
     loss = episode()
     assert loss.scope_kind == "coverage"
+    opening = Repo.get_by!(Occurrence, monitoring_incident_id: loss.id)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(opening.id, time(5))
     assert hd(loss.member_snapshot)["source_key"] == candidate["key"]
     selected = F.publication([F.candidate(F.check())])
     assert {:ok, _} = Monitoring.inventory(selected, time(6))
@@ -509,6 +757,11 @@ defmodule Mondek.MonitoringLossTest do
     assert episode().id == loss.id
     assert disposition(F.sample(selected, "OK", 2, time(16))) == "current"
     assert Repo.get!(MonitoringIncident, loss.id).closure_reason == "monitoring_restored"
+    terminal = Repo.get_by!(Occurrence, monitoring_incident_id: loss.id, kind: "resolved")
+    assert [evidence] = terminal.payload["closing_evidence"]
+    assert evidence["coverage_id"] == first_gap.key
+    assert evidence["since_at"] == Monitoring.iso(first_gap.since_at)
+    assert evidence["source_at"] == Monitoring.iso(time(16))
   end
 
   test "unbound declarations never invent missing targets and authoritative withdrawal is closure" do
@@ -548,6 +801,8 @@ defmodule Mondek.MonitoringLossTest do
     loss = episode()
     assert loss.member_count == 300
     assert length(loss.member_snapshot) == 100
+    assert Repo.aggregate(MonitoringNoticeMember, :count) == 300
+    assert Repo.aggregate(MonitoringInterruption, :count) == 300
     assert Repo.aggregate(Occurrence, :count) == 1
     assert MonitoringLoss.detail(loss.id, time(8))["members"]["total"] == 300
 
@@ -556,6 +811,9 @@ defmodule Mondek.MonitoringLossTest do
 
     assert length(MonitoringLoss.detail(loss.id, time(8))["members"]["items"]) == 25
     opts = %{"mode" => "until_incident_ends", "revision" => 0, "attention_revision" => 1}
+
+    original = Repo.one!(Occurrence)
+    switch_destination(original.destination)
 
     last =
       List.last(
@@ -589,6 +847,8 @@ defmodule Mondek.MonitoringLossTest do
     [held, free] =
       Repo.all(from o in Occurrence, where: o.status == "pending", order_by: o.attention_revision)
 
+    assert held.destination == original.destination
+    assert free.destination == original.destination
     assert held.payload["member_count"] == 1
     assert hd(held.payload["member_snapshot"])["key"] == last["key"]
     assert free.payload["member_count"] == 299

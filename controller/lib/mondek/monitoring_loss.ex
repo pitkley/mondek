@@ -3,11 +3,13 @@
 defmodule Mondek.MonitoringLoss do
   @moduledoc "Persisted monitoring gaps and operator episodes, independent of measured target health."
   import Ecto.Query
+  import Mondek.MonitoringMembership, only: [member: 1]
 
   alias Mondek.{
     Repo,
     Monitoring,
     MonitoringGap,
+    MonitoringMembership,
     MonitoringIncident,
     Assignment,
     ResultStream,
@@ -109,7 +111,10 @@ defmodule Mondek.MonitoringLoss do
              (gap.details["initial_knowledge"] == "awaiting" and not due?(gap, at)))
 
       if not offline? and restored? do
-        if gap, do: Repo.delete!(gap)
+        if gap do
+          MonitoringMembership.record_restoration!(gap, runner_evidence(stream))
+          Repo.delete!(gap)
+        end
       else
         reason =
           cond do
@@ -217,6 +222,7 @@ defmodule Mondek.MonitoringLoss do
 
       if is_nil(scope) or
            (scope["status"] == "observed" and after?(scope["latest_source_at"], gap.since_at)) do
+        if scope, do: MonitoringMembership.record_restoration!(gap, coverage_evidence(scope))
         Repo.delete!(gap)
       else
         if scope["status"] != "missing" do
@@ -397,13 +403,6 @@ defmodule Mondek.MonitoringLoss do
       (is_nil(incident.covered_gap_ids) or identity in incident.covered_gap_ids)
   end
 
-  defp member(g),
-    do:
-      Map.merge(g.details, %{
-        "since_at" => Monitoring.iso(g.since_at),
-        "ready_at" => Monitoring.iso(g.ready_at)
-      })
-
   defp reduce_scope!(scope, kind, runner_id, source_id, label, at, withdrew?) do
     episode =
       Repo.one(from i in MonitoringIncident, where: i.scope_key == ^scope and i.status == "open")
@@ -431,7 +430,10 @@ defmodule Mondek.MonitoringLoss do
             member_snapshot: snapshot
           })
 
-        if Mondek.NotificationDelivery.enabled?(), do: occurrence!(incident, "firing", at)
+        MonitoringMembership.admit!(incident, query, ids)
+
+        if Mondek.NotificationDelivery.enabled?(),
+          do: occurrence!(incident, "firing", at, nil, ids)
 
       count > 0 ->
         changed = episode.active_gap_ids != ids
@@ -478,27 +480,14 @@ defmodule Mondek.MonitoringLoss do
             })
           end
 
-          # A scoped hold must never release the frozen notification for an
-          # older gap just because another result lost monitoring.
-          if added != [] and separate_batch?(episode) do
-            batch!(updated, added, at)
-          end
+          # A pre-scope episode has no saved identities. Adopt live gaps
+          # without inventing a delivery or assigning them to old messages.
+          admitted = if is_nil(episode.active_gap_ids), do: ids, else: added
+          if admitted != [], do: MonitoringMembership.admit!(updated, query, admitted)
+          if added != [], do: admit_notices!(updated, added, at)
 
-          if changed and count < MapSet.size(previous) + length(added) do
-            # Exhausted work has no remaining worker to retire it.
-            live = from g in exclude(query, :order_by), select: g.notice_revision
-
-            Repo.update_all(
-              from(o in Occurrence,
-                where:
-                  o.monitoring_incident_id == ^episode.id and
-                    o.kind == "firing" and
-                    o.status in ["pending", "retrying", "delivering", "exhausted"] and
-                    o.attention_revision not in subquery(live)
-              ),
-              set: [status: "superseded"]
-            )
-          end
+          if changed and count < MapSet.size(previous) + length(added),
+            do: MonitoringMembership.retire_empty!(updated, ids)
 
           wake!(episode.id)
         end
@@ -518,18 +507,26 @@ defmodule Mondek.MonitoringLoss do
     end
   end
 
-  # Whole-episode acknowledgement gates all batches. Once the initial
-  # notice was split or retired, new members cannot rejoin obsolete work.
-  defp separate_batch?(%{acknowledgement_scope: "episode"} = incident) do
-    Repo.exists?(
-      from o in Occurrence,
-        where:
-          o.monitoring_incident_id == ^incident.id and
-            o.kind == "firing" and o.attention_revision == 1 and o.status == "superseded"
+  defp admit_notices!(incident, ids, at) do
+    # Keep new interruptions out of legacy revision-one gates, even when off.
+    Repo.update_all(from(g in MonitoringGap, where: g.identity in ^ids),
+      set: [notice_revision: incident.attention_revision]
     )
-  end
 
-  defp separate_batch?(_), do: true
+    if Mondek.NotificationDelivery.enabled?() do
+      target = Mondek.NotificationDelivery.active_target()
+
+      opening =
+        if incident.acknowledgement_scope == "episode",
+          do: MonitoringMembership.coalesce(incident, target)
+
+      if opening do
+        MonitoringMembership.link!(opening, ids, :coalesced)
+      else
+        batch!(incident, ids, at, target)
+      end
+    end
+  end
 
   # Only an unattempted notice can be replaced when a selection divides
   # its membership. Once attempted, retries keep the exact original evidence.
@@ -541,10 +538,6 @@ defmodule Mondek.MonitoringLoss do
          Mondek.NotificationDelivery.enabled?() do
       covered = MapSet.new(incident.covered_gap_ids)
 
-      groups =
-        Repo.all(from g in active_gaps(incident, at), select: {g.notice_revision, g.identity})
-        |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-
       pending =
         Repo.all(
           from o in Occurrence,
@@ -555,19 +548,20 @@ defmodule Mondek.MonitoringLoss do
             order_by: o.attention_revision
         )
 
+      groups = MonitoringMembership.groups(active_gaps(incident, at), pending)
+
       Enum.reduce(pending, incident, fn notice, owner ->
-        case Enum.split_with(
-               groups[notice.attention_revision] || [],
-               &MapSet.member?(covered, &1)
-             ) do
+        ids = Map.get(groups, notice.id, [])
+
+        case Enum.split_with(ids, &MapSet.member?(covered, &1)) do
           {[_ | _] = held, [_ | _] = free} ->
             Monitoring.change(notice, %{status: "superseded"})
 
             updated =
               Monitoring.change(owner, %{attention_revision: owner.attention_revision + 2})
 
-            batch!(%{owner | attention_revision: owner.attention_revision + 1}, held, at)
-            batch!(updated, free, at)
+            batch!(%{owner | attention_revision: owner.attention_revision + 1}, held, at, notice)
+            batch!(updated, free, at, notice)
             updated
 
           _ ->
@@ -579,25 +573,17 @@ defmodule Mondek.MonitoringLoss do
     end
   end
 
-  defp batch!(incident, ids, at) do
-    revision = incident.attention_revision
+  defp batch!(incident, ids, at, target) do
+    query = active_gaps(incident, at)
+    snapshot = Repo.all(from g in query, where: g.identity in ^ids, limit: @snapshot_limit)
 
-    Repo.update_all(from(g in MonitoringGap, where: g.identity in ^ids),
-      set: [notice_revision: revision]
+    occurrence!(
+      %{incident | member_snapshot: Enum.map(snapshot, &member/1), member_count: length(ids)},
+      "firing",
+      at,
+      target,
+      ids
     )
-
-    # Even with delivery disabled these gaps must not inherit revision 1
-    # and release an unrelated held notice when delivery resumes.
-    if Mondek.NotificationDelivery.enabled?() do
-      query = active_gaps(incident, at)
-      snapshot = Repo.all(from g in query, where: g.identity in ^ids, limit: @snapshot_limit)
-
-      occurrence!(
-        %{incident | member_snapshot: Enum.map(snapshot, &member/1), member_count: length(ids)},
-        "firing",
-        at
-      )
-    end
   end
 
   defp refresh_deferrals!(query, at) do
@@ -655,22 +641,50 @@ defmodule Mondek.MonitoringLoss do
     if Mondek.NotificationDelivery.enabled?() do
       originals = Mondek.NotificationOwnership.attempted(:monitoring_incident_id, incident.id)
 
-      if originals != [] do
-        current = Mondek.NotificationOwnership.current()
-
-        changed? =
-          Repo.exists?(
-            from o in Occurrence,
-              where: o.monitoring_incident_id == ^incident.id and o.kind == "firing",
-              where: fragment("mondek_recipient(?,?)", o.destination, o.payload) != ^current
-          )
-
-        for original <- originals do
-          snapshot = if changed?, do: terminal_snapshot(incident, original), else: incident
-          occurrence!(snapshot, "resolved", at, original)
-        end
+      for original <- originals do
+        {snapshot, ids} = terminal_members(incident, original)
+        occurrence!(snapshot, "resolved", at, original, ids)
       end
     end
+  end
+
+  defp terminal_members(incident, original) do
+    # A legacy message has no provable IDs. Preserve its bounded snapshot
+    # alongside any later exact batches without assigning it their evidence.
+    prior =
+      case MonitoringMembership.last_legacy_attempt(incident, original) do
+        nil ->
+          %{
+            member_count: 0,
+            member_snapshot: [],
+            closing_evidence: [],
+            closure_reason: "monitoring_restored"
+          }
+
+        legacy ->
+          terminal_snapshot(incident, legacy)
+      end
+
+    exact = MonitoringMembership.attempted(incident, original, @snapshot_limit)
+    restored? = exact.restored? and prior.closure_reason == "monitoring_restored"
+    members = exact.members ++ prior.member_snapshot
+
+    evidence =
+      cond do
+        not restored? -> []
+        length(members) > @snapshot_limit -> exact.evidence
+        true -> exact.evidence ++ prior.closing_evidence
+      end
+
+    snapshot = %{
+      incident
+      | member_snapshot: Enum.take(members, @snapshot_limit),
+        member_count: length(exact.ids) + prior.member_count,
+        closure_reason: if(restored?, do: "monitoring_restored", else: "scope_withdrawn"),
+        closing_evidence: evidence
+    }
+
+    {snapshot, exact.ids}
   end
 
   # The incident's final membership can belong to a different destination.
@@ -701,7 +715,7 @@ defmodule Mondek.MonitoringLoss do
     }
   end
 
-  defp occurrence!(incident, kind, at, original \\ nil) do
+  defp occurrence!(incident, kind, at, original, ids) do
     id = Ecto.UUID.generate()
 
     payload = %{
@@ -742,6 +756,7 @@ defmodule Mondek.MonitoringLoss do
       inserted_at: at
     })
 
+    MonitoringMembership.link!(id, ids)
     Monitoring.enqueue_notification!(id, destination)
   end
 
@@ -749,19 +764,7 @@ defmodule Mondek.MonitoringLoss do
     ids = Enum.map(incident.member_snapshot, & &1["stream_id"]) |> Enum.reject(&is_nil/1)
 
     Repo.all(from s in ResultStream, where: s.id in ^ids, order_by: s.id, limit: @snapshot_limit)
-    |> Enum.map(fn s ->
-      %{
-        "stream_id" => s.id,
-        "label" => s.label,
-        "target" => s.target,
-        "environment" => s.environment,
-        "observation_id" => s.current["observation_id"],
-        "source_at" => s.current["source_at"],
-        "generation" => s.current["generation"],
-        "health" => s.current["health"],
-        "knowledge" => "fresh"
-      }
-    end)
+    |> Enum.map(&runner_evidence/1)
   end
 
   defp closing_evidence(incident, at) do
@@ -770,14 +773,30 @@ defmodule Mondek.MonitoringLoss do
     Mondek.Coverage.monitoring_scopes(at)
     |> Enum.filter(&MapSet.member?(ids, &1["id"]))
     |> Enum.take(@snapshot_limit)
-    |> Enum.map(
-      &%{
-        "coverage_id" => &1["id"],
-        "label" => &1["check_label"],
-        "source_at" => &1["latest_source_at"],
-        "knowledge" => "observed"
-      }
-    )
+    |> Enum.map(&coverage_evidence/1)
+  end
+
+  defp runner_evidence(s) do
+    %{
+      "stream_id" => s.id,
+      "label" => s.label,
+      "target" => s.target,
+      "environment" => s.environment,
+      "observation_id" => s.current["observation_id"],
+      "source_at" => s.current["source_at"],
+      "generation" => s.current["generation"],
+      "health" => s.current["health"],
+      "knowledge" => "fresh"
+    }
+  end
+
+  defp coverage_evidence(scope) do
+    %{
+      "coverage_id" => scope["id"],
+      "label" => scope["check_label"],
+      "source_at" => scope["latest_source_at"],
+      "knowledge" => "observed"
+    }
   end
 
   def maintenance_windows(incident, at), do: elem(collection_holds(incident, at), 0)
@@ -813,7 +832,7 @@ defmodule Mondek.MonitoringLoss do
 
       true ->
         query = active_gaps(incident, at)
-        gaps = Repo.all(from g in query, where: g.notice_revision == ^o.attention_revision)
+        gaps = Repo.all(MonitoringMembership.live(query, o))
         if gaps == [], do: :superseded, else: delivery_holds(gaps, incident, at)
     end
   end
@@ -859,6 +878,9 @@ defmodule Mondek.MonitoringLoss do
     if length(ids) != incident.member_count or
          (not is_nil(incident.active_gap_ids) and incident.active_gap_ids != ids),
        do: Repo.rollback(:stale)
+
+    if is_nil(incident.active_gap_ids),
+      do: MonitoringMembership.admit!(incident, active_gaps(incident, at), ids)
 
     case {scope, selected} do
       {"episode", nil} ->
