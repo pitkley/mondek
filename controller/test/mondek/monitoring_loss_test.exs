@@ -539,6 +539,66 @@ defmodule Mondek.MonitoringLossTest do
     end
   end
 
+  for scope <- ["current", "selected"], ending <- [:manual, :timed, :automatic] do
+    @scope scope
+    @ending ending
+    test "#{scope} scope stops separating losses after #{ending} acknowledgement end" do
+      connect()
+      readiness = "10000000-0000-4000-8000-000000000002"
+      backlog = "10000000-0000-4000-8000-000000000003"
+      sample("UNKNOWN", 1, 1)
+      sample_other(readiness, "readiness", "OK", 1, 1)
+      sample_other(backlog, "backlog", "OK", 1, 1)
+      tick(6)
+      loss = episode()
+
+      opts = %{
+        "scope" => @scope,
+        "revision" => 0,
+        "attention_revision" => loss.attention_revision,
+        "mode" => "until_incident_ends"
+      }
+
+      opts =
+        if @scope == "selected", do: Map.put(opts, "gap_ids", loss.active_gap_ids), else: opts
+
+      opts =
+        if @ending == :timed,
+          do: Map.merge(opts, %{"mode" => "duration", "seconds" => 39}),
+          else: opts
+
+      assert {:ok, _} = MonitoringLoss.acknowledge(loss.id, opts, "Current outage", time(7))
+
+      case @ending do
+        :manual ->
+          assert {:ok, _} =
+                   reviewed_monitoring_acknowledgement_fixture(
+                     loss.id,
+                     0,
+                     "Resume alerts",
+                     time(8)
+                   )
+
+        :timed ->
+          assert Monitoring.acknowledgement_active?(episode(), time(45))
+
+        :automatic ->
+          sample_other(backlog, "backlog", "UNKNOWN", 2, 8)
+          tick(13)
+          sample("OK", 2, 14)
+          assert is_nil(episode().acknowledgement_mode)
+      end
+
+      refute Monitoring.acknowledgement_active?(episode(), time(46))
+      if @ending != :timed, do: finish_pending(16, "delivered")
+      before = Repo.aggregate(Attempt, :count)
+      repeat_interruptions(readiness, "readiness", 1)
+      assert episode().id == loss.id
+      assert Repo.aggregate(Attempt, :count) - before == if(@ending == :manual, do: 0, else: 1)
+      refute Repo.exists?(from o in Occurrence, where: o.status == "pending")
+    end
+  end
+
   for later_destination <- [false, true] do
     @later_destination later_destination
     test "new losses cannot join a split opening, later destination=#{later_destination}" do
@@ -876,10 +936,21 @@ defmodule Mondek.MonitoringLossTest do
       sample("UNKNOWN", 3, 17)
       tick(22)
       assert episode().id == loss.id
-      assert Repo.aggregate(Occurrence, :count) == 3
-      fresh = Repo.one!(from o in Occurrence, order_by: [desc: o.inserted_at], limit: 1)
-      assert :eligible = MonitoringLoss.delivery_eligibility(fresh, episode(), time(22))
-      assert fresh.payload["member_count"] == 1
+
+      if @attempted do
+        assert Repo.aggregate(Occurrence, :count) == 2
+
+        assert Repo.exists?(
+                 from m in MonitoringNoticeMember,
+                   where: m.occurrence_id == ^opening.id and is_nil(m.position)
+               )
+      else
+        assert Repo.reload!(opening).status == "superseded"
+        assert Repo.aggregate(Occurrence, :count) == 3
+        fresh = Repo.one!(from o in Occurrence, order_by: [desc: o.inserted_at], limit: 1)
+        assert :eligible = MonitoringLoss.delivery_eligibility(fresh, episode(), time(22))
+        assert fresh.payload["member_count"] == 1
+      end
     end
   end
 

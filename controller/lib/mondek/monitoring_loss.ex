@@ -459,27 +459,30 @@ defmodule Mondek.MonitoringLoss do
               had_withdrawals: episode.had_withdrawals or withdrew?
             })
 
-          if remaining == [] and not is_nil(updated.acknowledgement_mode) do
-            next = updated.acknowledgement_revision + 1
+          updated =
+            if remaining == [] and not is_nil(updated.acknowledgement_mode) do
+              next = updated.acknowledgement_revision + 1
 
-            control!(
-              updated,
-              "acknowledgement_ended",
-              "All acknowledged interruptions ended",
-              at,
-              "Mondek",
-              %{
-                acknowledgement_mode: "ended",
+              control!(
+                updated,
+                "acknowledgement_ended",
+                "All acknowledged interruptions ended",
+                at,
+                "Mondek",
+                %{
+                  acknowledgement_mode: "ended",
+                  acknowledgement_revision: next
+                }
+              )
+
+              Monitoring.change(updated, %{
+                acknowledgement_mode: nil,
+                acknowledged_until: nil,
                 acknowledgement_revision: next
-              }
-            )
-
-            Monitoring.change(updated, %{
-              acknowledgement_mode: nil,
-              acknowledged_until: nil,
-              acknowledgement_revision: next
-            })
-          end
+              })
+            else
+              updated
+            end
 
           # A pre-scope episode has no saved identities. Adopt live gaps
           # without inventing a delivery or assigning them to old messages.
@@ -520,14 +523,19 @@ defmodule Mondek.MonitoringLoss do
     if Mondek.NotificationDelivery.enabled?() do
       target = Mondek.NotificationDelivery.active_target()
 
+      # The saved scope remains useful for audit after a hold ends.
+      group? =
+        incident.acknowledgement_scope == "episode" or
+          not Monitoring.acknowledgement_active?(incident, at)
+
       opening =
-        if incident.acknowledgement_scope == "episode",
+        if group?,
           do: MonitoringMembership.coalesce(incident, target, at)
 
       if opening do
         MonitoringMembership.link!(opening, ids, :coalesced)
       else
-        batch!(incident, ids, at, target, incident.acknowledgement_scope == "episode")
+        batch!(incident, ids, at, target, group?)
       end
     end
   end
