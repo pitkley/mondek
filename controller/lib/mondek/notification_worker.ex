@@ -63,7 +63,7 @@ defmodule Mondek.NotificationWorker do
   end
 
   def begin_attempt(id, at, job \\ nil) do
-    Repo.transaction(fn ->
+    Mondek.NotificationTransactions.transaction(fn ->
       Mondek.NotificationActivation.lock!()
       Mondek.Maintenance.lock!(:shared)
       occurrence = Repo.get!(Occurrence, id)
@@ -258,7 +258,7 @@ defmodule Mondek.NotificationWorker do
           {false, nil, failure_message(reason)}
       end
 
-    Repo.transaction(fn ->
+    Mondek.NotificationTransactions.transaction(fn ->
       # Individual delivery locks its assignment; grouped delivery locks the
       # condition identity and never takes another observer's assignment lock.
       Mondek.CorrelationDelivery.lock_native!(occurrence)

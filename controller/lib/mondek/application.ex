@@ -11,6 +11,7 @@ defmodule Mondek.Application do
     children =
       [
         Mondek.Repo,
+        Mondek.NotificationTransactions,
         Mondek.GatewayKeys,
         Supervisor.child_spec({Mondek.GatewayKeys, name: Mondek.CloudflareDiagnosticKeys},
           id: Mondek.CloudflareDiagnosticKeys
