@@ -569,6 +569,7 @@ defmodule Mondek.CorrelationProviderDecisions do
   defp transaction(fun),
     do:
       Repo.transaction(fn ->
+        Mondek.NotificationActivation.lock!()
         Correlations.lock!()
         fun.()
       end)
@@ -599,10 +600,18 @@ defmodule Mondek.CorrelationProviderWorker do
           end
 
         case CorrelationProviderDecisions.complete(id, lease, result) do
-          {:ok, :retry} -> {:snooze, 3}
-          {:error, :stale_attempt} -> {:snooze, 1}
-          _ -> :ok
+          {:ok, :retry} ->
+            {:snooze, 3}
+
+          {:error, reason} when reason in [:stale_attempt, :stale_notification_config] ->
+            {:snooze, 1}
+
+          _ ->
+            :ok
         end
+
+      {:error, :stale_notification_config} ->
+        {:snooze, 1}
 
       {:ok, {:wait, seconds}} ->
         {:snooze, seconds}

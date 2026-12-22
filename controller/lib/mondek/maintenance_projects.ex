@@ -75,6 +75,7 @@ defmodule Mondek.MaintenanceProjects do
   def apply(token, manifest, at \\ nil, actor \\ "Local operator") do
     result =
       Repo.transaction(fn ->
+        Mondek.NotificationActivation.lock!()
         Maintenance.lock!()
         manifest = normalize!(manifest)
         review = verify!(token)

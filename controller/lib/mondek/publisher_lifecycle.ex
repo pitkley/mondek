@@ -105,6 +105,7 @@ defmodule Mondek.PublisherLifecycle do
   def apply(token, proposal, at \\ nil, actor \\ "Local operator") do
     result =
       Repo.transaction(fn ->
+        Mondek.NotificationActivation.lock!()
         Mondek.Correlations.lock!(:shared)
         p = proposal!(proposal)
 

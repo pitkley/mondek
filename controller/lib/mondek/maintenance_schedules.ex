@@ -83,6 +83,7 @@ defmodule Mondek.MaintenanceSchedules do
   def apply(token, proposal, at \\ nil, actor \\ "Local operator") do
     result =
       Repo.transaction(fn ->
+        Mondek.NotificationActivation.lock!()
         review = verify!(token, "create")
         Maintenance.lock!()
         {p, scope, rows, expanded} = prepare!(proposal, true)
@@ -322,9 +323,10 @@ defmodule Mondek.MaintenanceSchedules do
           select: s.id
       )
 
-    Enum.each(ids, fn id ->
-      {:ok, _} =
+    Enum.reduce_while(ids, 0, fn id, count ->
+      result =
         Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
           Maintenance.lock!()
 
           case Repo.get(MaintenanceSeries, id) do
@@ -335,9 +337,12 @@ defmodule Mondek.MaintenanceSchedules do
               :ok
           end
         end)
-    end)
 
-    length(ids)
+      case result do
+        {:ok, _} -> {:cont, count + 1}
+        {:error, :stale_notification_config} -> {:halt, count}
+      end
+    end)
   end
 
   defp start_generation(%{proposal: %{"recurrence" => %{"end_mode" => "open"}}} = series, windows) do
@@ -424,6 +429,7 @@ defmodule Mondek.MaintenanceSchedules do
   def cancel(id, token, reason, at \\ nil, actor \\ "Local operator") do
     result =
       Repo.transaction(fn ->
+        Mondek.NotificationActivation.lock!()
         review = verify!(token, "cancel")
         Maintenance.lock!()
         note!(reason)

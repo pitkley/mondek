@@ -4,10 +4,11 @@ defmodule Mondek.SMTPNotificationTest do
   use Mondek.DataCase, async: false
   import ExUnit.CaptureLog
   alias Mondek.NotificationDelivery, as: Delivery
+  alias Mondek.NotificationQueues, as: Queues
   alias Mondek.NotificationWorker, as: Worker
 
   setup do
-    keys = [:notification_adapter, :smtp, :public_url]
+    keys = [:notification_adapter, :notification_destinations, :smtp, :public_url]
     original = Map.new(keys, &{&1, Application.fetch_env(:mondek, &1)})
 
     on_exit(fn ->
@@ -86,6 +87,121 @@ defmodule Mondek.SMTPNotificationTest do
     connect()
     ingest(measurement(health))
     Repo.one!(Occurrence)
+  end
+
+  defp destinations(active, entries) do
+    definitions =
+      Map.new(entries, fn {id, options} ->
+        {id, %{type: :smtp, to: options[:to], label: id}}
+      end)
+
+    mailboxes =
+      Map.new(entries, fn {id, options} ->
+        {options[:to], Keyword.put(options, :destination_id, id)}
+      end)
+
+    config = %{
+      active: active,
+      destinations: definitions,
+      smtp: mailboxes,
+      webhook: nil,
+      revision: 1
+    }
+
+    Application.put_env(:mondek, :notification_destinations, config)
+    Application.put_env(:mondek, :smtp, mailboxes[definitions[active].to])
+  end
+
+  test "file adoption requires the exact legacy mailbox and uses that entry's relay for recovery" do
+    active = receiver()
+    former = receiver()
+    notice = fire()
+    refute Map.has_key?(notice.payload["email"], "destination_id")
+    job = Repo.one!(Oban.Job)
+    replacement = Keyword.put(config(active.smtp_port), :to, "new@example.invalid")
+    destinations("new", [{"new", replacement}])
+    refute Delivery.available?(notice)
+    assert {:error, :smtp_configuration_unavailable} = Delivery.deliver(notice)
+    assert :ok = Queues.reassign()
+    assert Repo.reload!(job).queue == "notification_control"
+    assert {:snooze, _} = Worker.perform(Repo.reload!(job))
+    refute Repo.exists?(Attempt)
+    assert request(active, "/state")["connections"] == 0
+    assert request(former, "/state")["connections"] == 0
+
+    destinations("new", [{"new", replacement}, {"former", config(former.smtp_port)}])
+    assert :ok = Queues.reassign()
+    assert Repo.reload!(job).queue == "notification_drain_1"
+    assert %{success: 1} = Oban.drain_queue(queue: :notification_drain_1)
+    assert disposition(ingest(measurement("OK", 2))) == "current"
+    recovery = Repo.get_by!(Occurrence, kind: "resolved")
+    assert recovery.payload["email"]["destination_id"] == "former"
+    assert Mondek.NotificationOwnership.key(notice) == Mondek.NotificationOwnership.key(recovery)
+    assert %{success: 1} = Oban.drain_queue(queue: :notification_drain_1)
+    assert request(active, "/state")["connections"] == 0
+
+    assert Enum.map(request(former, "/records"), & &1["occurrence_id"]) == [
+             notice.id,
+             recovery.id
+           ]
+  end
+
+  test "mail binds the permanent ID and sender while the relay can rotate" do
+    initial = receiver()
+    rotated = receiver()
+    destinations("ops", [{"ops", config(initial.smtp_port)}])
+    notice = fire()
+    assert notice.payload["email"]["destination_id"] == "ops"
+    job = Repo.one!(Oban.Job)
+    assert job.queue == "notifications"
+    new = Keyword.put(config(rotated.smtp_port), :from, "other@example.invalid")
+    destinations("different", [{"different", new}])
+    refute Delivery.available?(notice)
+    assert :ok = Queues.reassign()
+    assert Repo.reload!(job).queue == "notification_control"
+    assert {:error, :smtp_configuration_unavailable} = Delivery.deliver(notice)
+
+    destinations("ops", [{"ops", new}])
+    assert :ok = Queues.reassign()
+    assert %{success: 1} = Oban.drain_queue(queue: :notifications)
+    [receipt] = request(rotated, "/records")
+    assert receipt["from"] == "mondek@example.invalid"
+    assert receipt["raw"] == notice.payload["email"]["message"] <> "\r\n"
+    assert request(initial, "/state")["connections"] == 0
+  end
+
+  test "file queues are bounded and interrupted jobs follow their endpoint across disappearing slots" do
+    original = config(2525)
+    destinations("ops", [{"ops", original}])
+    fire()
+    Repo.update_all(Oban.Job, set: [state: "executing", attempted_at: at(), attempt: 1])
+    running = Repo.one!(Oban.Job)
+    entries = for n <- 1..15, do: {"id-#{n}", Keyword.put(original, :to, "n#{n}@example.invalid")}
+    destinations("id-1", [{"ops", original} | entries])
+
+    opts = [
+      queues: [
+        notifications: 4,
+        notification_legacy: 2,
+        notification_control: 1,
+        notification_cases: 1
+      ]
+    ]
+
+    queues = Queues.oban_options(opts)[:queues]
+    assert queues[:notifications] == 4
+    refute queues[:notification_legacy]
+    assert queues[:notification_control] == 1
+    assert queues[:notification_cases] == 1
+    assert Enum.count(queues, fn {_, slots} -> slots == 2 end) == 15
+    assert Queues.oban_options(queues: false) == [queues: false]
+    assert :ok = Queues.reassign()
+    assert Repo.reload!(running) == %{running | queue: "notification_drain_15"}
+    destinations("id-1", [hd(entries)])
+    for _ <- 1..2, do: assert(:ok == Queues.reassign())
+    assert Repo.reload!(running) == %{running | queue: "notification_control"}
+    assert Queues.oban_options(opts)[:queues][:notification_drain_15] == nil
+    refute Repo.exists?(Attempt)
   end
 
   test "SMTP configuration refuses header injection, partial credentials and plaintext authentication without disclosing values" do

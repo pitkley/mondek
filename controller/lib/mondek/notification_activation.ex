@@ -1,0 +1,169 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationActivation do
+  @moduledoc """
+  Serialize startup with destination selection and attempt admission. Each
+  successful start gets its own generation, even for an unchanged file.
+  """
+  require Logger
+  alias Mondek.{NotificationDelivery, NotificationOwnership, NotificationQueues, Repo}
+
+  def child_spec(_),
+    do: %{id: __MODULE__, start: {__MODULE__, :start_link, [[]]}, restart: :temporary}
+
+  def start_link(_) do
+    case activate() do
+      {:ok, binding} ->
+        Application.put_env(:mondek, :notification_generation, binding)
+        :ignore
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc false
+  def activate do
+    Repo.transaction(
+      fn ->
+        [[previous, routing, owners]] =
+          Repo.query!(
+            "SELECT file_revision, routing, mailboxes FROM notification_activation FOR UPDATE"
+          ).rows
+
+        file = Application.get_env(:mondek, :notification_destinations)
+
+        {revision, content, mailboxes} =
+          case validate(file, previous, routing, owners) do
+            {:ok, state} ->
+              state
+
+            {:error, reason} ->
+              if NotificationDelivery.enabled?(), do: Repo.rollback(reason)
+              Logger.warning("Notification routing remains paused: " <> reason)
+              # Never treat a missing or rejected file as authorization to use
+              # legacy settings when checking restoration during a pause.
+              Application.put_env(:mondek, :notification_destinations, :invalid)
+              Application.delete_env(:mondek, :webhook)
+              Application.delete_env(:mondek, :smtp)
+              {previous, routing, owners}
+          end
+
+        NotificationQueues.reassign()
+
+        [[generation]] =
+          Repo.query!(
+            """
+            UPDATE notification_activation
+            SET generation=generation+1, file_revision=$1, routing=$2, mailboxes=$3
+            RETURNING generation
+            """,
+            [revision, content, mailboxes]
+          ).rows
+
+        {generation, revision}
+      end,
+      timeout: :infinity
+    )
+  end
+
+  defp validate(nil, nil, _, _), do: {:ok, {nil, %{}, %{}}}
+
+  defp validate(nil, previous, _, _),
+    do:
+      {:error,
+       "Restore the notification file at revision #{previous} or higher before enabling delivery"}
+
+  defp validate(:invalid, _, _, _), do: {:error, "Invalid notification file"}
+
+  defp validate(file, previous, routing, owners) do
+    endpoints =
+      Map.new(file.destinations, fn
+        {id, %{type: :webhook, url: url}} ->
+          {id, %{"webhook" => Mondek.WebhookNotification.fingerprint(url)}}
+
+        {id, %{type: :smtp, to: mailbox}} ->
+          {id,
+           %{
+             "smtp" =>
+               NotificationOwnership.key(%{destination: "mailto:" <> mailbox, payload: %{}})
+           }}
+      end)
+
+    content = %{"active" => file.active, "destinations" => endpoints}
+
+    cond do
+      previous && file.revision < previous ->
+        {:error,
+         "Notification revision #{file.revision} is older than #{previous}. Use a higher revision to roll back"}
+
+      file.revision == previous and content != routing ->
+        {:error, "Notification routing changed at revision #{previous}. Increase the revision"}
+
+      file.revision == previous ->
+        {:ok, {previous, routing, owners}}
+
+      true ->
+        current = for {id, %{"smtp" => key}} <- endpoints, into: %{}, do: {key, id}
+        retained = retained_mailboxes(owners, current)
+
+        case Enum.find(retained, fn {key, id} ->
+               Map.has_key?(current, key) and current[key] != id
+             end) do
+          nil ->
+            {:ok, {file.revision, content, Map.merge(retained, current)}}
+
+          {_, id} ->
+            {:error,
+             "This SMTP mailbox still belongs to destination #{id}. Restore its original ID"}
+        end
+    end
+  end
+
+  defp retained_mailboxes(owners, current) do
+    changed = for {key, id} <- owners, current[key] != id, do: key
+
+    if changed == [] do
+      owners
+    else
+      # Legacy ownership uses mailbox identity, even after an ID is removed.
+      # Flap state can outlive a retained occurrence.
+      keys =
+        Repo.query!(
+          """
+          SELECT key FROM unnest($1::text[]) AS keys(key)
+          WHERE EXISTS (SELECT FROM notification_obligations WHERE destination_identity=key)
+             OR EXISTS (SELECT FROM correlation_batches WHERE mondek_recipient(destination,payload)=key)
+             OR EXISTS (SELECT FROM result_streams WHERE
+                  jsonb_exists(flap_delivery->'recipients',key) OR
+                  mondek_recipient(flap_delivery#>>'{deferred_target,destination}', '{}'::jsonb)=key)
+          """,
+          [changed]
+        ).rows
+
+      Map.take(owners, List.flatten(keys))
+    end
+  end
+
+  # Generation zero belongs only to freshly migrated, unstarted databases
+  # used by isolated profiles. Normal startup always binds a positive generation.
+  defp bound, do: Application.get_env(:mondek, :notification_generation, {0, nil})
+
+  def current? do
+    {generation, revision} = bound()
+
+    Repo.query!("SELECT generation,file_revision FROM notification_activation").rows == [
+      [generation, revision]
+    ]
+  end
+
+  def lock! do
+    {generation, revision} = bound()
+
+    unless Repo.query!("SELECT generation,file_revision FROM notification_activation FOR SHARE").rows ==
+             [[generation, revision]],
+           do: Repo.rollback(:stale_notification_config)
+
+    :ok
+  end
+end

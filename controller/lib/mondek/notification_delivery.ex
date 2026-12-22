@@ -93,7 +93,8 @@ defmodule Mondek.NotificationDelivery do
           "public_url" => Application.get_env(:mondek, :public_url) || MondekWeb.Endpoint.url()
         }
 
-        %{destination: "mailto:" <> options[:to], payload: %{"email" => address}}
+        destination = "mailto:" <> options[:to]
+        %{destination: destination, payload: %{"email" => bind_email(destination, address)}}
 
       Application.get_env(:mondek, :webhook) ->
         address = Mondek.WebhookNotification.active_address()
@@ -108,9 +109,24 @@ defmodule Mondek.NotificationDelivery do
     end
   end
 
+  # A legacy attempt can acquire a new closure or batch after the mailbox
+  # is adopted. Bind that new work without rewriting the original message.
+  @doc false
+  def bind_email("mailto:" <> recipient, address) do
+    case Application.get_env(:mondek, :notification_destinations) do
+      %{smtp: %{^recipient => options}} ->
+        Map.put_new(address, "destination_id", Keyword.fetch!(options, :destination_id))
+
+      _ ->
+        address
+    end
+  end
+
   defp email(payload, label, summary, measured_health, destination, address) do
+    address = bind_email(destination, address)
+
     metadata =
-      Map.merge(Map.take(address, ~w(from public_url)), %{
+      Map.merge(Map.take(address, ~w(from public_url destination_id)), %{
         "label" => label,
         "summary" => summary,
         "measured_health" => measured_health
@@ -138,21 +154,58 @@ defmodule Mondek.NotificationDelivery do
   def expired?(%{transport_expires_at: nil}, _at), do: false
   def expired?(notice, at), do: DateTime.compare(at, notice.transport_expires_at) != :lt
 
-  def available?(%{destination: "webhook:" <> _} = occurrence),
-    do: Mondek.WebhookNotification.available?(occurrence)
+  def available?(notice), do: route(notice) != :unavailable
 
-  def available?(%{destination: "mailto:" <> recipient} = occurrence),
-    do:
-      not is_nil(Application.get_env(:mondek, :smtp)) and valid_mailbox?(recipient) and
-        valid_mailbox?(get_in(occurrence.payload, ["email", "from"]))
+  @doc false
+  def route(%{destination: "webhook:" <> id} = notice) do
+    if get_in(notice.payload, ["webhook_delivery", "destination_id"]) == id and
+         Mondek.WebhookNotification.available?(notice) do
+      case Application.get_env(:mondek, :notification_destinations) do
+        nil -> :legacy
+        %{destinations: %{^id => %{type: :webhook}}} -> {:destination, id}
+        _ -> :unavailable
+      end
+    else
+      :unavailable
+    end
+  end
 
-  def available?(_), do: true
+  def route(%{destination: "mailto:" <> recipient} = notice) do
+    case smtp_transport(recipient, notice.payload["email"] || %{}) do
+      nil -> :unavailable
+      options -> if id = options[:destination_id], do: {:destination, id}, else: :legacy
+    end
+  end
+
+  # Local development HTTP jobs have no file destination identity.
+  def route(_) do
+    if is_nil(Application.get_env(:mondek, :notification_destinations)),
+      do: :legacy,
+      else: :unavailable
+  end
+
+  defp smtp_transport(recipient, metadata) do
+    if valid_mailbox?(recipient) and valid_mailbox?(metadata["from"]) do
+      frozen = metadata["destination_id"]
+
+      case Application.get_env(:mondek, :notification_destinations) do
+        nil when is_nil(frozen) ->
+          Application.get_env(:mondek, :smtp)
+
+        %{smtp: %{^recipient => options}} ->
+          id = Keyword.fetch!(options, :destination_id)
+          if is_nil(frozen) or frozen == id, do: options
+
+        _ ->
+          nil
+      end
+    end
+  end
 
   def deliver(%{destination: "mailto:" <> recipient} = occurrence) do
-    options = Application.get_env(:mondek, :smtp)
     metadata = occurrence.payload["email"] || %{}
 
-    if options && valid_mailbox?(recipient) && valid_mailbox?(metadata["from"]) do
+    if options = smtp_transport(recipient, metadata) do
       email = {metadata["from"], [recipient], message(occurrence)}
 
       # Disable the library's own retries: every network attempt must have its
@@ -188,10 +241,19 @@ defmodule Mondek.NotificationDelivery do
     end
   end
 
-  def deliver(%{destination: "webhook:" <> _} = occurrence),
-    do: Mondek.WebhookNotification.deliver(occurrence)
+  def deliver(%{destination: "webhook:" <> _} = occurrence) do
+    if available?(occurrence),
+      do: Mondek.WebhookNotification.deliver(occurrence),
+      else: {:error, :webhook_configuration_unavailable}
+  end
 
   def deliver(occurrence) do
+    if available?(occurrence),
+      do: deliver_local(occurrence),
+      else: {:error, :webhook_configuration_unavailable}
+  end
+
+  defp deliver_local(occurrence) do
     uri = URI.parse(occurrence.destination)
 
     if uri.scheme == "http" and uri.host in ["target", "127.0.0.1", "localhost", "::1"] and

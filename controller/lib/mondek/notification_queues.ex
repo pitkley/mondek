@@ -7,17 +7,39 @@ defmodule Mondek.NotificationQueues do
   cannot queue ahead of it. Queue names never contain receiver input.
   """
   import Ecto.Query
-  alias Mondek.{CorrelationBatch, NotificationDelivery, Occurrence, Repo}
+  alias Mondek.{CorrelationBatch, NotificationActivation, NotificationDelivery, Occurrence, Repo}
 
   @workers ["Mondek.NotificationWorker", "Mondek.CorrelationDeliveryWorker"]
   @waiting ~w(available scheduled retryable)
 
-  def child_spec(_),
-    do: %{id: __MODULE__, start: {__MODULE__, :start_link, [[]]}, restart: :temporary}
+  # A configuration lists at most 16 IDs including one active destination.
+  # Allocate atoms only at compile time. Rebuild the assignment on startup
+  # before admitting delivery, then check it again on every execution.
+  @drains for n <- 1..15, do: :"notification_drain_#{n}"
+  @drain_names Enum.map(@drains, &Atom.to_string/1)
 
-  def start_link(_) do
-    reassign()
-    :ignore
+  def oban_options(opts) do
+    case {opts[:queues], Application.get_env(:mondek, :notification_destinations)} do
+      {queues, config} when is_list(queues) and not is_nil(config) ->
+        # A retired destination can be owed a closure even when no delivery
+        # is queued at boot. Keep its producer ready for that later work.
+        drains = for {_, queue} <- slots(config), do: {queue, 2}
+        Keyword.put(opts, :queues, Keyword.delete(queues, :notification_legacy) ++ drains)
+
+      _ ->
+        opts
+    end
+  end
+
+  defp slots(:invalid), do: %{}
+
+  defp slots(%{active: active, destinations: destinations}) do
+    destinations
+    |> Map.delete(active)
+    |> Map.keys()
+    |> Enum.sort()
+    |> Enum.zip(@drains)
+    |> Map.new()
   end
 
   def queue(%{"case_id" => _}), do: :notification_cases
@@ -34,12 +56,13 @@ defmodule Mondek.NotificationQueues do
         where: n.id in ^ids,
         select:
           {n.id, n.destination, fragment("?->'email'->>'from'", n.payload),
+           fragment("?->'email'->>'destination_id'", n.payload),
            fragment("?->'webhook_delivery'->>'destination_id'", n.payload),
            fragment("?->'webhook_delivery'->>'destination_hash'", n.payload)}
     )
-    |> Map.new(fn {id, destination, sender, name, hash} ->
+    |> Map.new(fn {id, destination, sender, email_id, name, hash} ->
       payload = %{
-        "email" => %{"from" => sender},
+        "email" => %{"from" => sender, "destination_id" => email_id},
         "webhook_delivery" => %{"destination_id" => name, "destination_hash" => hash}
       }
 
@@ -48,16 +71,21 @@ defmodule Mondek.NotificationQueues do
   end
 
   def classify(notice) do
-    cond do
-      not NotificationDelivery.enabled?() -> :notification_control
-      not NotificationDelivery.available?(notice) -> :notification_control
-      active?(notice.destination) -> :notifications
-      true -> :notification_legacy
+    case NotificationDelivery.enabled?() && NotificationDelivery.route(notice) do
+      {:destination, id} ->
+        config = Application.fetch_env!(:mondek, :notification_destinations)
+        if id == config.active, do: :notifications, else: Map.fetch!(slots(config), id)
+
+      :legacy ->
+        if active?(notice.destination), do: :notifications, else: :notification_legacy
+
+      _ ->
+        :notification_control
     end
   end
 
   # Availability already checked the frozen webhook URL fingerprint. Avoid
-  # rendering a new snapshot (the endpoint hasn't started during handover).
+  # rendering a new snapshot during handover.
   defp active?(destination) do
     case Application.get_env(:mondek, :notification_adapter, :webhook) do
       :smtp ->
@@ -71,16 +99,20 @@ defmodule Mondek.NotificationQueues do
     end
   end
 
-  # Only change queue metadata before Oban starts. Include interrupted
-  # case reconciliations so Lifeline rescues them on the dedicated queue.
+  # Only change queue metadata under the activation lock. Include interrupted
+  # file jobs so Lifeline can rescue them even if their old slot is gone.
   # No execution is released early. Delivery workers recheck after rescue.
   defp movable do
+    file? = not is_nil(Application.get_env(:mondek, :notification_destinations))
+
     from j in Oban.Job,
       where:
         j.worker in @workers and
           (j.state in @waiting or
-             (j.state == "executing" and j.worker == "Mondek.CorrelationDeliveryWorker" and
-                not is_nil(fragment("?->>'case_id'", j.args))))
+             (j.state == "executing" and
+                (^file? or j.queue in @drain_names or
+                   (j.worker == "Mondek.CorrelationDeliveryWorker" and
+                      not is_nil(fragment("?->>'case_id'", j.args))))))
   end
 
   def reassign(cursor \\ 0) do
@@ -127,21 +159,34 @@ defmodule Mondek.NotificationQueues do
   # Oban acknowledges a snooze against the execution timestamp and restores
   # the attempt count. A stale executor must never move its replacement.
   def dispatch(%Oban.Job{state: "executing", id: id} = job, perform) when is_integer(id) do
-    target = Atom.to_string(queue(job.args))
+    if NotificationActivation.current?() do
+      target = Atom.to_string(queue(job.args))
 
-    if target == job.queue do
-      perform.()
+      if target == job.queue, do: perform.(), else: move(job, target)
     else
-      Repo.update_all(
-        from(j in Oban.Job,
-          where: j.id == ^id and j.state == "executing" and j.attempted_at == ^job.attempted_at
-        ),
-        set: [queue: target]
-      )
-
-      {:snooze, 0}
+      {:snooze, 1}
     end
   end
 
   def dispatch(_job, perform), do: perform.()
+
+  defp move(job, target) do
+    result =
+      Repo.transaction(fn ->
+        NotificationActivation.lock!()
+
+        Repo.update_all(
+          from(j in Oban.Job,
+            where:
+              j.id == ^job.id and j.state == "executing" and j.attempted_at == ^job.attempted_at
+          ),
+          set: [queue: target]
+        )
+      end)
+
+    case result do
+      {:ok, _} -> {:snooze, 0}
+      {:error, :stale_notification_config} -> {:snooze, 1}
+    end
+  end
 end

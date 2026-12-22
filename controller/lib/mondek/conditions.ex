@@ -778,6 +778,7 @@ defmodule Mondek.Conditions do
          {:ok, mode, until, revisions} <- Monitoring.acknowledgement_options(options, at) do
       result =
         Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
           existing = Repo.get(ConditionIncident, id) || Repo.rollback(:not_found)
           lock_keys!([existing])
 

@@ -59,6 +59,7 @@ defmodule Mondek.MonitoringLoss do
 
   def reconcile(at \\ Monitoring.now()) do
     Repo.transaction(fn ->
+      Mondek.NotificationActivation.lock!()
       Maintenance.lock!(:shared)
       lock!()
       runners = Repo.all(Runner)
@@ -979,6 +980,7 @@ defmodule Mondek.MonitoringLoss do
            ) do
       result =
         Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
           incident = lock_incident!(id)
 
           if revisions &&

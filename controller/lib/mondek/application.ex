@@ -4,6 +4,10 @@ defmodule Mondek.Application do
   use Application
 
   def start(_type, _args) do
+    # Reject admission until every child, including the HTTP listener, has
+    # started. A failed replacement must leave the previous generation live.
+    Application.put_env(:mondek, :notification_generation, {-1, nil})
+
     children =
       [
         Mondek.Repo,
@@ -19,8 +23,9 @@ defmodule Mondek.Application do
           else: []
         ) ++
         [
-          Mondek.NotificationQueues,
-          {Oban, Application.fetch_env!(:mondek, Oban)},
+          Supervisor.child_spec({Oban, Application.fetch_env!(:mondek, Oban)},
+            start: {__MODULE__, :start_oban, []}
+          ),
           MondekWeb.Endpoint
         ] ++
         if(Application.get_env(:mondek, :sweep_enabled, true),
@@ -28,7 +33,17 @@ defmodule Mondek.Application do
           else: []
         )
 
-    Supervisor.start_link(children, strategy: :one_for_one, name: Mondek.Supervisor)
+    Supervisor.start_link(children ++ [Mondek.NotificationActivation],
+      strategy: :one_for_one,
+      name: Mondek.Supervisor
+    )
+  end
+
+  @doc false
+  def start_oban do
+    Application.fetch_env!(:mondek, Oban)
+    |> Mondek.NotificationQueues.oban_options()
+    |> Oban.start_link()
   end
 
   def config_change(changed, _new, removed),

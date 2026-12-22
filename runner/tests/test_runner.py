@@ -485,6 +485,32 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
+    async def test_stale_controller_503_retries_original_observation(self):
+        service = LocalService(stale_controller=True)
+        self.addAsyncCleanup(asyncio.to_thread, service.close)
+        runner = Runner(self.state, service.url, consumer="demo_checks.app:app")
+        runner.registered.set()
+        report = outcome(self.state.allocate(assignment(), 0, timestamp()))
+        self.state.complete(report)
+        envelope = {
+            "version": 1,
+            "installation_id": self.state.installation_id,
+            "session_id": self.state.session_id,
+            "reports": [report],
+        }
+        pending = []
+
+        async def after_attempt(_seconds):
+            pending.append(self.state.batch())
+            if len(pending) == 2:
+                runner.stopped.set()
+
+        with patch.object(runner, "pause", after_attempt):
+            await runner.upload()
+
+        self.assertEqual(pending, [[report], []])
+        self.assertEqual(service.received, [envelope, envelope])
+
     async def test_slow_check_and_blocked_control_do_not_block_upload(self):
         worker_started, worker_release = asyncio.Event(), asyncio.Event()
         control_started, control_release, uploaded = (
@@ -570,10 +596,10 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LocalService:
-    def __init__(self):
+    def __init__(self, *, stale_controller=False):
         self.status = 200
         self.data = {"backlog": 2}
-        self.accepted = []
+        self.received = []
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -586,10 +612,19 @@ class LocalService:
                 payload = json.loads(
                     self.rfile.read(int(self.headers["Content-Length"]))
                 )
-                owner.accepted.append(payload)
-                if len(owner.accepted) == 1:
+                owner.received.append(payload)
+                if stale_controller and self.path != "/api/v1/runner/observations":
+                    self.send_error(404)
+                    return
+                if len(owner.received) == 1:
+                    if stale_controller:
+                        self.send_response(503)
+                        self.end_headers()
+                        self.wfile.write(b'{"error":"stale_controller"}')
+                        return
                     self.close_connection = True  # Commit then lose the reply.
                     return
+                disposition = "current" if stale_controller else "duplicate"
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(
@@ -597,7 +632,7 @@ class LocalService:
                         {
                             "version": 1,
                             "dispositions": [
-                                {"id": report["id"], "disposition": "duplicate"}
+                                {"id": report["id"], "disposition": disposition}
                                 for report in payload["reports"]
                             ],
                         }
@@ -703,7 +738,7 @@ class ProcessTransportTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(post_json, self.service.url, envelope, 1)
         response = await asyncio.to_thread(post_json, self.service.url, envelope, 1)
         self.assertEqual(response["dispositions"][0]["disposition"], "duplicate")
-        self.assertEqual(self.service.accepted, [envelope, envelope])
+        self.assertEqual(self.service.received, [envelope, envelope])
 
     async def test_preparation_imports_real_consumer_without_collecting_datasource(
         self,

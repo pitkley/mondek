@@ -107,6 +107,69 @@ defmodule Mondek.CorrelationDeliveryTest do
     assert id == x.id
   end
 
+  test "adopted mail and its case batch drain on the same slot and bind the terminal to the listed ID" do
+    for key <- [:smtp, :notification_destinations] do
+      old = Application.fetch_env(:mondek, key)
+
+      on_exit(fn ->
+        case old do
+          {:ok, value} -> Application.put_env(:mondek, key, value)
+          :error -> Application.delete_env(:mondek, key)
+        end
+      end)
+    end
+
+    set_notification_adapter(:smtp)
+    mailbox = "to@example.invalid"
+    mail = [from: "from@example.invalid", to: mailbox]
+    Application.put_env(:mondek, :smtp, mail)
+    a = incident("A")
+    b = incident("B")
+    id = create_case([a, b])
+    control(id, "enable")
+    original = occurrence(a)
+    assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(original.id, at())
+    batch = Repo.one!(CorrelationBatch)
+    refute batch.payload["email"]["destination_id"]
+    assert {:ok, {:send, _, attempt, _}} = CorrelationDelivery.begin_attempt(batch.id, at())
+    assert {:ok, _} = CorrelationDelivery.finish(batch.id, attempt.id, {:ok, :smtp}, at())
+    sample(a, "OK", 2)
+    sample(b, "OK", 2)
+
+    next = [from: "from@example.invalid", to: "other@example.invalid", destination_id: "new"]
+    Application.put_env(:mondek, :smtp, next)
+
+    config = %{
+      revision: 1,
+      active: "new",
+      destinations: %{"new" => %{type: :smtp, to: next[:to], label: "New"}},
+      smtp: %{next[:to] => next},
+      webhook: nil
+    }
+
+    Application.put_env(:mondek, :notification_destinations, config)
+    assert {:ok, {:blocked, _}} = CorrelationDelivery.begin_attempt(batch.id, at())
+    assert Repo.reload!(batch).terminal_attempts == 0
+
+    restored = %{
+      config
+      | revision: 2,
+        destinations:
+          Map.put(config.destinations, "old", %{type: :smtp, to: mailbox, label: "Old"}),
+        smtp: Map.put(config.smtp, mailbox, Keyword.put(mail, :destination_id, "old"))
+    }
+
+    Application.put_env(:mondek, :notification_destinations, restored)
+
+    assert Mondek.NotificationQueues.queue(%{"occurrence_id" => original.id}) ==
+             :notification_drain_1
+
+    assert Mondek.NotificationQueues.queue(%{"batch_id" => batch.id}) == :notification_drain_1
+    assert {:ok, {:send, _, _, payload}} = CorrelationDelivery.begin_attempt(batch.id, at())
+    assert payload["email"]["destination_id"] == "old"
+    assert payload["email"]["message"] =~ "To: #{mailbox}\r\n"
+  end
+
   test "an unavailable case closure starts its expiry clock only after all members close" do
     old = Application.get_env(:mondek, :smtp)
 

@@ -381,6 +381,7 @@ defmodule Mondek.Maintenance do
     with {:ok, review} <- verify(token) do
       result =
         Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
           lock!()
           p = validate!(proposal)
 
@@ -439,6 +440,7 @@ defmodule Mondek.Maintenance do
     with :ok <- note(reason) do
       result =
         Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
           lock!()
           window = find(id) || Repo.rollback(:not_found)
           lock_scope!(scope(window))

@@ -1,0 +1,270 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationActivationTest do
+  use Mondek.DataCase, async: false
+  import Phoenix.ConnTest
+  import Plug.Conn
+  import ExUnit.CaptureLog
+  alias Mondek.{NotificationActivation, NotificationDestinations, NotificationWorker}
+
+  @endpoint MondekWeb.Endpoint
+  @moduletag :tmp_dir
+  @keys [
+    :notification_generation,
+    :notification_adapter,
+    :notification_destinations,
+    :smtp,
+    :webhook
+  ]
+  @mail %{
+    "id" => "mail",
+    "label" => "Inbox",
+    "type" => "smtp",
+    "host" => "relay",
+    "to" => "ops@example.invalid",
+    "from" => "monitor@example.invalid"
+  }
+  @hook %{
+    "id" => "pager",
+    "label" => "Pager",
+    "type" => "webhook",
+    "url" => "https://example.invalid/hooks/private-path",
+    "headers" => %{"Authorization" => "private-credential"}
+  }
+
+  setup do
+    original = Map.new(@keys, &{&1, Application.fetch_env(:mondek, &1)})
+
+    [[generation, revision, routing, owners]] =
+      Repo.query!(
+        "SELECT generation,file_revision,routing,mailboxes FROM notification_activation"
+      ).rows
+
+    on_exit(fn ->
+      Repo.query!(
+        "UPDATE notification_activation SET generation=$1,file_revision=$2,routing=$3,mailboxes=$4",
+        [generation, revision, routing, owners]
+      )
+
+      for {key, value} <- original do
+        case value do
+          :error -> Application.delete_env(:mondek, key)
+          {:ok, x} -> Application.put_env(:mondek, key, x)
+        end
+      end
+    end)
+
+    Repo.query!(
+      "UPDATE notification_activation SET file_revision=NULL,routing='{}',mailboxes='{}'"
+    )
+
+    Application.put_env(:mondek, :notification_generation, {generation, nil})
+    Application.delete_env(:mondek, :notification_destinations)
+    :ok
+  end
+
+  defp configure(dir, revision, active \\ "mail", entries \\ [@mail, @hook]) do
+    path = Path.join(dir, "notifications.json")
+    on_exit(fn -> File.rm(path) end)
+
+    File.write!(
+      path,
+      Jason.encode!(%{revision: revision, active: [active], destinations: entries})
+    )
+
+    File.chmod!(path, 0o600)
+    config = NotificationDestinations.load!(path)
+    selected = config.destinations[active]
+    Application.put_env(:mondek, :notification_destinations, config)
+    Application.put_env(:mondek, :notification_adapter, selected.type)
+    Application.put_env(:mondek, :smtp, config.smtp[selected[:to]])
+    Application.put_env(:mondek, :webhook, config.webhook)
+  end
+
+  defp restart do
+    assert :ignore = NotificationActivation.start_link([])
+    assert NotificationActivation.current?()
+    Application.fetch_env!(:mondek, :notification_generation)
+  end
+
+  test "legacy mode activates on every restart, including pause and SMTP edits" do
+    connect()
+
+    for {adapter, n} <- Enum.with_index([:smtp, :off, :smtp], 1) do
+      Application.put_env(:mondek, :notification_adapter, adapter)
+
+      Application.put_env(:mondek, :smtp,
+        to: "dest#{n}@example.invalid",
+        from: "monitor@example.invalid"
+      )
+
+      assert {_, nil} = restart()
+      assert disposition(ingest(measurement("OK", n))) == "current"
+    end
+  end
+
+  test "routing revisions fence rollback but ignore credentials, labels and delivery pause", %{
+    tmp_dir: dir
+  } do
+    configure(dir, 4)
+    {first, 4} = restart()
+    renamed = %{@mail | "label" => "Renamed"}
+    rotated = put_in(@hook, ["headers", "Authorization"], "rotated")
+    configure(dir, 4, "mail", [rotated, renamed])
+    {second, 4} = restart()
+    assert second > first
+    Application.put_env(:mondek, :notification_adapter, :off)
+    {_, 4} = restart()
+    configure(dir, 4)
+    {_, 4} = restart()
+    [[stored]] = Repo.query!("SELECT to_jsonb(a)::text FROM notification_activation a").rows
+
+    for secret <- [
+          "private-path",
+          "private-credential",
+          "rotated",
+          "ops@example.invalid",
+          "Inbox"
+        ],
+        do: refute(stored =~ secret)
+
+    for {revision, active, entries} <- [
+          {3, "mail", [@mail, @hook]},
+          {4, "pager", [@mail, @hook]},
+          {4, "mail", [@mail, %{@hook | "url" => "https://example.invalid/new"}]}
+        ] do
+      configure(dir, revision, active, entries)
+      assert {:error, reason} = NotificationActivation.activate()
+      assert reason =~ "revision"
+      assert NotificationActivation.current?()
+    end
+
+    configure(dir, 5, "pager")
+    {_, 5} = restart()
+    configure(dir, 6)
+    {_, 6} = restart()
+    configure(dir, 5, "pager")
+    assert {:error, _} = NotificationActivation.activate()
+    assert NotificationActivation.current?()
+  end
+
+  test "missing or invalid file fails closed but pause keeps ingesting with last accepted routing",
+       %{tmp_dir: dir} do
+    configure(dir, 2)
+    restart()
+    connect()
+    Application.delete_env(:mondek, :notification_destinations)
+    assert {:error, _} = NotificationActivation.activate()
+    Application.put_env(:mondek, :notification_adapter, :off)
+    assert capture_log(fn -> assert {_, 2} = restart() end) =~ "paused"
+    assert Application.fetch_env!(:mondek, :notification_destinations) == :invalid
+    assert disposition(ingest(measurement("CRIT"))) == "current"
+    assert Repo.aggregate(Occurrence, :count) == 0
+    configure(dir, 2)
+    restart()
+    assert disposition(ingest(measurement("OK", 2))) == "current"
+  end
+
+  test "historical SMTP identity cannot be inherited by a new ID after removal", %{tmp_dir: dir} do
+    configure(dir, 1)
+    restart()
+    connect()
+    ingest(measurement("CRIT"))
+    notice = Repo.one!(Occurrence)
+    assert notice.payload["email"]["destination_id"] == "mail"
+
+    for revision <- [2, 3] do
+      configure(dir, revision, "new", [%{@mail | "id" => "new"}, @hook])
+      assert {:error, reason} = NotificationActivation.activate()
+      assert reason =~ "destination mail"
+
+      if revision == 2 do
+        configure(dir, 2, "pager", [@hook])
+        restart()
+        assert Repo.one!(Oban.Job).queue == "notification_control"
+      end
+    end
+
+    configure(dir, 3, "pager")
+    restart()
+    assert Repo.one!(Oban.Job).queue == "notification_drain_1"
+  end
+
+  test "stale ingestion gets 503, identical retry creates exactly one delivery to the new selection",
+       %{tmp_dir: dir} do
+    configure(dir, 1)
+    old = restart()
+    connect()
+    body = Jason.encode!(envelope([measurement("CRIT")]))
+
+    post_report = fn ->
+      build_conn()
+      |> put_req_header("content-type", "application/json")
+      |> post("/api/v1/runner/observations", body)
+    end
+
+    configure(dir, 2, "pager")
+    current = restart()
+    Application.put_env(:mondek, :notification_generation, old)
+    assert json_response(get(build_conn(), "/health"), 503)
+    assert json_response(post_report.(), 503)["error"]["code"] == "stale_notification_config"
+    refute Repo.exists?(Observation)
+    refute Repo.exists?(Occurrence)
+    Application.put_env(:mondek, :notification_generation, current)
+
+    for expected <- ["current", "duplicate"] do
+      assert hd(json_response(post_report.(), 200)["dispositions"])["disposition"] == expected
+    end
+
+    notice = Repo.one!(Occurrence)
+    assert notice.destination == "webhook:pager"
+    assert Repo.aggregate(Oban.Job, :count) == 1
+    Application.put_env(:mondek, :notification_generation, old)
+
+    assert {:error, :stale_notification_config} =
+             NotificationWorker.begin_attempt(notice.id, at())
+
+    assert {:snooze, 1} = NotificationWorker.perform(Repo.one!(Oban.Job))
+    assert {:error, :stale_notification_config} = Mondek.MonitoringLoss.reconcile(at())
+
+    assert {:snooze, 1} =
+             Mondek.CorrelationProviderWorker.perform(%Oban.Job{
+               args: %{"request_id" => Ecto.UUID.generate()}
+             })
+
+    assert {:snooze, 1} =
+             Mondek.CorrelationGroupingWorker.perform(%Oban.Job{
+               args: %{"resume_condition" => Ecto.UUID.generate()}
+             })
+
+    assert {:error, :stale_notification_config} =
+             Mondek.CorrelationDelivery.begin_attempt(Ecto.UUID.generate())
+
+    refute Repo.exists?(Attempt)
+    assert is_nil(Repo.reload!(notice).transport_expires_at)
+    assert Repo.one!(Mondek.CorrelationCredit).spent == 0
+  end
+
+  test "a waiting admission sees the new generation after the activation lock is released" do
+    restart()
+    parent = self()
+
+    pending =
+      Repo.transaction(fn ->
+        Repo.query!("UPDATE notification_activation SET generation=generation+1")
+
+        task =
+          Task.async(fn ->
+            send(parent, :started)
+            NotificationWorker.begin_attempt(Ecto.UUID.generate(), at())
+          end)
+
+        assert_receive :started
+        assert Task.yield(task, 50) == nil
+        task
+      end)
+
+    assert {:ok, task} = pending
+    assert Task.await(task) == {:error, :stale_notification_config}
+  end
+end

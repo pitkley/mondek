@@ -37,7 +37,7 @@ defmodule Mondek.WebhookNotificationTest do
   }
 
   setup do
-    keys = [:notification_adapter, :webhook, :public_url]
+    keys = [:notification_adapter, :notification_destinations, :webhook, :public_url]
     old = Map.new(keys, &{&1, Application.fetch_env(:mondek, &1)})
 
     directory =
@@ -94,6 +94,75 @@ defmodule Mondek.WebhookNotificationTest do
     connect()
     ingest(measurement("CRIT"))
     Repo.one!(Occurrence)
+  end
+
+  defp file_config(directory, url, active, token) do
+    path = Path.join(directory, "notifications.json")
+
+    File.write!(
+      path,
+      Jason.encode!(%{
+        "revision" => 1,
+        "active" => [active],
+        "destinations" => [
+          %{
+            "type" => "webhook",
+            "id" => "ops",
+            "url" => url,
+            "label" => "Ops #{token}",
+            "headers" => %{"Authorization" => "Bearer #{token}"}
+          },
+          %{"type" => "webhook", "id" => "new", "url" => url <> "-new", "label" => "New"}
+        ]
+      })
+    )
+
+    File.chmod!(path, 0o600)
+    config = Mondek.NotificationDestinations.load!(path)
+    Application.put_env(:mondek, :notification_destinations, config)
+    Application.put_env(:mondek, :webhook, config.webhook)
+  end
+
+  test "file webhooks use the frozen URL identity and current headers when draining", %{
+    directory: directory
+  } do
+    url = receiver()
+    file_config(directory, url, "ops", "initial")
+    notice = fire()
+    body = notice.payload["webhook_delivery"]["body"]
+    job = Repo.one!(Oban.Job)
+    assert job.queue == "notifications"
+    file_config(directory, url <> "-repointed", "new", "changed")
+    assert :ok = Mondek.NotificationQueues.reassign()
+    assert Repo.reload!(job).queue == "notification_control"
+    assert {:error, :webhook_configuration_unavailable} = NotificationDelivery.deliver(notice)
+    refute_receive {:received, _, _, _}, 50
+
+    file_config(directory, url, "new", "rotated")
+    assert :ok = Mondek.NotificationQueues.reassign()
+    assert Repo.reload!(job).queue == "notification_drain_1"
+    assert %{success: 1} = Oban.drain_queue(queue: :notification_drain_1)
+    assert_receive {:received, ^body, headers, true}
+    assert {"authorization", "Bearer rotated"} in headers
+    assert Repo.one!(Attempt).status == "accepted"
+  end
+
+  test "file mode has no local HTTP fallback for legacy jobs", %{directory: directory} do
+    url = receiver()
+    notice = fire()
+    assert String.starts_with?(notice.destination, "http:")
+    file_config(directory, url, "ops", "initial")
+    refute NotificationDelivery.available?(notice)
+
+    assert {:error, :webhook_configuration_unavailable} =
+             NotificationDelivery.deliver(%{notice | destination: url})
+
+    assert :ok = Mondek.NotificationQueues.reassign()
+    job = Repo.one!(Oban.Job)
+    assert job.queue == "notification_control"
+    assert {:snooze, _} = NotificationWorker.perform(job)
+    refute Repo.exists?(Attempt)
+    refute_receive {:received, _, _, _}, 50
   end
 
   test "default JSON is frozen, secret-free, and delivered only after attempt commit", %{

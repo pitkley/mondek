@@ -277,6 +277,7 @@ defmodule Mondek.Monitoring do
     with :ok <- validate_reason(reason), :ok <- validate_notification_id(id) do
       result =
         Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
           existing = Repo.get(Occurrence, id) || Repo.rollback(:not_found)
           unless Mondek.NotificationDelivery.enabled?(), do: Repo.rollback(:delivery_disabled)
           Mondek.CorrelationDelivery.lock_native!(existing)
@@ -586,6 +587,7 @@ defmodule Mondek.Monitoring do
     with :ok <- Mondek.Protocol.control(params) do
       result =
         Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
           runner = register_runner(params, at)
 
           assignments =
@@ -665,6 +667,7 @@ defmodule Mondek.Monitoring do
     with :ok <- Mondek.Protocol.envelope(params) do
       result =
         Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
           Mondek.Correlations.lock!(:shared)
 
           runner =
@@ -1331,6 +1334,7 @@ defmodule Mondek.Monitoring do
          {:ok, mode, until, revisions} <- acknowledgement_options(options, at) do
       result =
         Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
           existing = Repo.get(Incident, id) || Repo.rollback(:not_found)
           lock_assignment(existing.assignment_id)
           if existing.condition_incident_id, do: Conditions.lock!(existing.condition_incident_id)
