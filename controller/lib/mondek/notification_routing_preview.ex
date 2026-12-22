@@ -6,7 +6,8 @@ defmodule Mondek.NotificationRoutingPreview do
   outside the recipient projections. Never copy a stream, payload, incident
   title or shared condition summary into an action.
   """
-  alias Mondek.NotificationProject
+  import Mondek.NotificationRoute, only: [matches?: 2]
+  alias Mondek.{NotificationProject, NotificationRoute}
   alias Mondek.NotificationUrgency, as: Urgency
 
   @dynamic ~w(impact_key severity urgency)
@@ -236,64 +237,27 @@ defmodule Mondek.NotificationRoutingPreview do
   end
 
   defp select_action(owner, {selector, choice, future}, rules, available, seen) do
-    candidates =
-      if choice.urgency == "unspecified",
-        do: [],
-        else: Enum.filter(rules, &matches?(selector, &1["match"]))
+    {action, candidates} = NotificationRoute.select(owner, [{selector, choice}], rules, available)
+    seen = Enum.reduce(candidates, seen, &MapSet.put(&2, {&1, :candidate}))
 
-    seen = Enum.reduce(candidates, seen, &MapSet.put(&2, {&1["id"], :candidate}))
-    priority = candidates |> Enum.map(& &1["priority"]) |> Enum.max(fn -> nil end)
-    winners = Enum.filter(candidates, &(&1["priority"] == priority))
-
-    base = %{
-      recipient: owner["id"],
-      preference: choice,
-      severity: selector["severity"],
-      impact_key: selector["impact_key"],
-      hypothetical_impact: future
-    }
-
-    case winners do
-      [] ->
-        {dispatch(base, owner, [owner["fallback"]], nil, available), seen}
-
-      [rule] ->
-        {dispatch(base, owner, rule["destinations"], rule, available),
-         MapSet.put(seen, {rule["id"], :winner})}
-
-      tied ->
-        ids = Enum.map(tied, & &1["id"]) |> Enum.sort()
-        marks = Enum.reduce(ids, seen, &MapSet.put(&2, {&1, :tie}))
-        {Map.merge(base, %{status: "blocked", reason: "route_tie", conflicts: ids}), marks}
-    end
-  end
-
-  defp dispatch(base, owner, ids, rule, available) do
-    protected = rule != nil and rule["protected"] == true
-    immediate = base.preference.urgency == "immediate"
-
-    reason =
-      cond do
-        immediate and is_nil(rule) -> "missing_immediate_route"
-        immediate and not Enum.any?(ids, &(&1 in owner["interrupting"])) -> "not_interrupting"
-        not Enum.all?(ids, &MapSet.member?(available, &1)) -> "unavailable_destination"
-        true -> nil
+    marks =
+      case action do
+        %{conflicts: ids} -> Enum.reduce(ids, seen, &MapSet.put(&2, {&1, :tie}))
+        %{rule_id: nil} -> seen
+        %{rule_id: id} -> MapSet.put(seen, {id, :winner})
       end
 
-    Map.merge(base, %{
-      status: if(reason, do: "blocked", else: "direct"),
-      reason: reason,
-      destinations: if(reason, do: [], else: ids),
-      rule_id: rule && rule["id"],
-      protected: protected,
-      exact_case_eligible:
-        is_nil(reason) and not protected and not immediate and not is_nil(base.severity),
-      held_destinations: [],
-      recovery_if_attempted: if(reason, do: [], else: ids)
-    })
-  end
+    report =
+      action
+      |> Map.delete(:intended_destinations)
+      |> Map.merge(%{
+        hypothetical_impact: future,
+        held_destinations: [],
+        recovery_if_attempted: action.destinations
+      })
 
-  defp matches?(fact, match), do: Enum.all?(match, fn {k, v} -> fact[k] == v end)
+    {report, marks}
+  end
 
   # Even a currently absent output can appear later. Exact selectors overlap
   # when their common fields agree. Only a higher rule that covers the
