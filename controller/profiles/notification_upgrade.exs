@@ -44,6 +44,8 @@ defmodule NotificationUpgrade do
       {:ok, _, _} =
         Ecto.Migrator.with_repo(Repo, fn _ ->
           assert history() == saved
+          # A migrated receipt does not establish a historical intended set.
+          assert [[0]] == Repo.query!("SELECT count(*) FROM notification_events").rows
           verify_monitoring_members()
 
           assert [[held, held]] =
@@ -141,9 +143,42 @@ defmodule NotificationUpgrade do
 
     before = history.()
 
+    # First adoption of a second endpoint must not infer missing intent
+    # from old obligations, including the original open closure debt.
+    path = Path.join(System.tmp_dir!(), Ecto.UUID.generate() <> ".json")
+
+    entries =
+      for id <- ~w(test new),
+          do: %{
+            type: "smtp",
+            id: id,
+            label: id,
+            host: "relay",
+            from: "sender@example.invalid",
+            to: id <> "@example.invalid"
+          }
+
+    try do
+      File.write!(
+        path,
+        Jason.encode!(%{active: ~w(test new), revision: 1, destinations: entries})
+      )
+
+      File.chmod!(path, 0o600)
+      config = Mondek.NotificationDestinations.load!(path, nil, :qualification)
+      Application.put_env(:mondek, :notification_destinations, config)
+      Application.put_env(:mondek, :notification_adapter, :smtp)
+    after
+      File.rm(path)
+    end
+
+    saved = history()
+
     for _ <- 1..2 do
-      :ok = Mondek.NotificationQueues.reassign()
+      :ignore = Mondek.NotificationActivation.start_link([])
       assert history.() == before
+      assert Enum.drop(history(), -1) == Enum.drop(saved, -1)
+      assert [[0]] == Repo.query!("SELECT count(*) FROM notification_events").rows
 
       assert [[205]] ==
                Repo.query!("""
