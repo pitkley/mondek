@@ -400,6 +400,36 @@ defmodule Mondek.AcknowledgementsTest do
     assert first == DateTime.to_naive(due)
   end
 
+  test "ending a hold signals the scheduler through the PostgreSQL notifier" do
+    incident = fire()
+    reviewed_acknowledgement_fixture(incident.id, options(incident), "Investigating", at())
+    job = Repo.one!(Oban.Job)
+
+    assert {:ok, {:gated, 86_400}} =
+             NotificationWorker.begin_attempt(Repo.one!(Occurrence).id, at(), job)
+
+    Monitoring.change(Repo.reload!(job), %{
+      state: "scheduled",
+      scheduled_at: DateTime.add(Monitoring.now(), 86_400)
+    })
+
+    assert {Oban.Notifiers.Postgres, _} = Oban.config().notifier
+    pid = start_supervised!(Mondek.NotificationScheduler)
+    assert %{listening: true} = :sys.get_state(pid)
+    assert 1 = :erlang.trace(pid, true, [:receive])
+
+    try do
+      assert {:ok, _} =
+               reviewed_acknowledgement_fixture(incident.id, 0, "Resume notifications", at())
+
+      assert_receive {:trace, ^pid, :receive, {:notification, :mondek_due, %{}}}, 5000
+      :sys.get_state(pid)
+      assert Repo.reload!(job).state == "available"
+    after
+      :erlang.trace(pid, false, [:receive])
+    end
+  end
+
   test "scheduler startup recovers a missed release and skips a locked job" do
     incident = fire()
     reviewed_acknowledgement_fixture(incident.id, options(incident), "Investigating", at())
