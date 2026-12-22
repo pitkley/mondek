@@ -49,8 +49,8 @@ defmodule Mondek.NotificationProject do
     )
 
     blocks = list!(Map.get(manifest, "intentional_blocks", []), 0..5000, "intentional_blocks")
+    blocks = Enum.map(blocks, &block!/1)
     distinct!(blocks, "intentional block")
-    Enum.each(blocks, &value!/1)
 
     selected =
       Enum.flat_map(routes, & &1["destinations"]) ++
@@ -68,6 +68,22 @@ defmodule Mondek.NotificationProject do
       losses: Enum.map(losses, &normalize_runner!/1),
       blocks: MapSet.new(blocks)
     }
+  end
+
+  def block_selector(%{selector: %{"kind" => "health"} = fact}), do: Map.take(fact, @health)
+  def block_selector(scope), do: scope.id
+
+  defp block!("runner:" <> runner), do: "runner:" <> Urgency.runner_id!(runner)
+
+  defp block!("coverage:" <> source = id) do
+    value!(source)
+    id
+  end
+
+  defp block!(output) do
+    fields!(output, @health)
+    Enum.each(@health, &value!(output[&1]))
+    normalize_runner!(output)
   end
 
   defp recipient!(row) do

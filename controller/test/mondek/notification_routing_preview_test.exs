@@ -212,6 +212,24 @@ defmodule Mondek.NotificationRoutingPreviewTest do
     end
   end
 
+  test "an intentional exclusion follows only its exact publisher and output across stream replacement" do
+    selector = hd(review(%{}).rows).block_selector
+    policy = %{"intentional_blocks" => [selector]}
+
+    replacement = %{
+      @scope
+      | id: "output:replacement",
+        selector: %{@selector | "environment" => "new", "target_key" => "new"}
+    }
+
+    assert [%{status: "intentionally_blocked", actions: []}] = review(policy, [replacement]).rows
+
+    for field <- Map.keys(selector) do
+      other = %{replacement | selector: Map.put(@selector, field, "other")}
+      assert %{excluded: 0, unknown_blocks: [^selector]} = review(policy, [other])
+    end
+  end
+
   test "winning ties block, including future overlap, but fully shadowed ties do not" do
     tied = %{@page | "id" => "tied", "match" => Map.put(@page["match"], "environment", "prod")}
     conflict = review(%{"routes" => [tied, @page]})

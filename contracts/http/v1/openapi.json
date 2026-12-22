@@ -12038,7 +12038,35 @@
                       },
                       "intentional_blocks": {
                         "items": {
-                          "type": "string"
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "check_key": {
+                                  "type": "string"
+                                },
+                                "output_key": {
+                                  "type": "string"
+                                },
+                                "runner_id": {
+                                  "type": "string"
+                                },
+                                "source_id": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "runner_id",
+                                "source_id",
+                                "check_key",
+                                "output_key"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "type": "array"
                       },
@@ -12386,6 +12414,37 @@
                             },
                             "type": "array"
                           },
+                          "block_selector": {
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "check_key": {
+                                    "type": "string"
+                                  },
+                                  "output_key": {
+                                    "type": "string"
+                                  },
+                                  "runner_id": {
+                                    "type": "string"
+                                  },
+                                  "source_id": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "runner_id",
+                                  "source_id",
+                                  "check_key",
+                                  "output_key"
+                                ],
+                                "type": "object"
+                              },
+                              {
+                                "type": "string"
+                              }
+                            ]
+                          },
                           "excluded_recipients": {
                             "items": {
                               "type": "string"
@@ -12476,7 +12535,35 @@
                     },
                     "unknown_blocks": {
                       "items": {
-                        "type": "string"
+                        "oneOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "check_key": {
+                                "type": "string"
+                              },
+                              "output_key": {
+                                "type": "string"
+                              },
+                              "runner_id": {
+                                "type": "string"
+                              },
+                              "source_id": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "runner_id",
+                              "source_id",
+                              "check_key",
+                              "output_key"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ]
                       },
                       "type": "array"
                     },

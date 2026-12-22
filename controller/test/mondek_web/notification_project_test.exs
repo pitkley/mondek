@@ -224,11 +224,24 @@ defmodule MondekWeb.NotificationProjectTest do
     blocked = Enum.filter(preview["rows"], &(&1["reason"] == "unmapped"))
     assert length(blocked) == 3
     assert Enum.all?(blocked, &(&1["actions"] == []))
-    ids = Enum.map(blocked, & &1["scope"])
+    ids = Enum.map(blocked, & &1["block_selector"])
     excluded = request(Map.put(project, "intentional_blocks", ids))
     assert excluded["valid"]
     assert excluded["excluded"] == 3
-    refute request(Map.put(project, "intentional_blocks", ["typo" | ids]))["valid"]
+    stale = Map.put(hd(ids), "output_key", "typo")
+    invalid = request(Map.put(project, "intentional_blocks", [stale | ids]))
+    refute invalid["valid"]
+    assert invalid["unknown_blocks"] == [stale]
+    runner = "runner:" <> control()["installation_id"]
+    assert request(Map.put(project, "intentional_blocks", [runner | ids]))["excluded"] == 4
+
+    for bad <- [
+          hd(blocked)["scope"],
+          Map.delete(hd(ids), "check_key"),
+          Map.put(hd(ids), "environment", "prod")
+        ] do
+      request(Map.put(project, "intentional_blocks", [bad]), %{}, 422)
+    end
   end
 
   test "file mode and the operator receiver are required even when delivery is paused" do
