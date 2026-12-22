@@ -43,10 +43,14 @@ defmodule NotificationIngestion do
   def checkout(
         _,
         times,
-        %{query: "SELECT generation,file_revision FROM notification_activation FOR SHARE"},
+        %{query: query},
         pid
       )
-      when pid == self() do
+      when pid == self() and
+             query in [
+               "SELECT generation,file_revision FROM notification_activation FOR SHARE",
+               "SELECT pg_advisory_xact_lock_shared(774022)"
+             ] do
     Process.put(
       :activation_ns,
       Process.get(:activation_ns, 0) +
