@@ -34,15 +34,17 @@ defmodule Mondek.NotificationBehavior do
         get_in(List.first(inspection["incidents"]) || %{}, ["condition_incident_id"])
 
     shared = not is_nil(group || stream.condition)
-    # Resolve once so the latest shared message and accepted receipt
+    # Resolve once so the latest message and accepted receipt
     # describe the same frozen destination across configuration changes.
+    destination = Mondek.NotificationOwnership.current()
+
     query =
-      case Mondek.NotificationOwnership.current() do
+      case destination do
         nil -> Occurrence
         key -> Mondek.NotificationOwnership.for_recipient(Occurrence, key)
       end
 
-    notices = notices(inspection, group, at, query)
+    notices = notices(inspection, group, at, {destination, query})
     latest = List.first(notices)
     # A previous incident's delivery history cannot explain a new open
     # incident that never created delivery work (e.g. delivery was off).
@@ -55,7 +57,7 @@ defmodule Mondek.NotificationBehavior do
 
     flap =
       if !shared && stream.flapping["active"] && !result["retired"],
-        do: flapping(stream, notices, enabled, controls)
+        do: flapping(stream, notices, enabled, controls, destination)
 
     pending = get_in(result, ["qualification", "pending"]) || []
     batch = batch_status(current)
@@ -100,13 +102,44 @@ defmodule Mondek.NotificationBehavior do
     end
   end
 
+  # Reuse the inspected rows unless the all-destination page may have
+  # hidden earlier work for this address.
+  defp individual_notices(inspection, _, nil, _), do: inspection["occurrences"]
+
+  defp individual_notices(inspection, at, key, query) do
+    rows = inspection["occurrences"]
+
+    local =
+      Enum.filter(rows, fn row ->
+        Mondek.NotificationOwnership.key(%{
+          destination: row["destination"],
+          payload: row["payload"]
+        }) == key
+      end)
+
+    if length(rows) == 100 and length(local) < 100 do
+      ids = Enum.map(inspection["incidents"], & &1["id"])
+
+      Repo.all(
+        from o in query,
+          where: o.incident_id in ^ids,
+          order_by: [desc: o.inserted_at, desc: o.id],
+          limit: 100
+      )
+      |> Monitoring.inspect_occurrences(at)
+    else
+      local
+    end
+  end
+
   # Use inspected delivery decisions. Reports in one upload share a receipt
   # time, so compare source sequence before the per-incident revision.
-  defp notices(inspection, nil, _, _) do
+  defp notices(inspection, nil, at, {key, query}) do
+    notices = individual_notices(inspection, at, key, query)
     seq = Map.new(inspection["evidence"], &{&1["id"], &1["sequence"]})
 
     missing =
-      inspection["occurrences"]
+      notices
       |> Enum.map(&get_in(&1, ["payload", "observation_id"]))
       |> Enum.reject(&(is_nil(&1) or Map.has_key?(seq, &1)))
 
@@ -121,7 +154,7 @@ defmodule Mondek.NotificationBehavior do
       end
 
     Enum.sort_by(
-      inspection["occurrences"],
+      notices,
       fn o ->
         {o["inserted_at"], Map.get(seq, o["payload"]["observation_id"], 0),
          o["attention_revision"]}
@@ -130,7 +163,7 @@ defmodule Mondek.NotificationBehavior do
     )
   end
 
-  defp notices(_, group, at, query) do
+  defp notices(_, group, at, {_, query}) do
     Repo.all(
       from o in query,
         where: o.condition_incident_id == ^group,
@@ -211,14 +244,14 @@ defmodule Mondek.NotificationBehavior do
     end
   end
 
-  defp flapping(stream, notices, enabled, controls) do
+  defp flapping(stream, notices, enabled, controls, destination) do
     episode = stream.flapping["episode_id"]
     state = if stream.flap_delivery["episode_id"] == episode, do: stream.flap_delivery, else: %{}
-    coverage = Mondek.FlapDelivery.coverage(state)
+    coverage = Mondek.FlapDelivery.coverage(state, destination)
     mode = FlappingPolicy.mode()
 
     covered =
-      mode == "suppress_repeats" and is_nil(state["pending_start"]) and
+      mode == "suppress_repeats" and is_nil(coverage["pending_start"]) and
         NotificationEligibility.repeat?(coverage, "CRIT", [])
 
     critical =
@@ -246,8 +279,8 @@ defmodule Mondek.NotificationBehavior do
     %{
       mode: mode,
       since: stream.flapping["since"],
-      highest: if(!state["pending_start"], do: coverage["highest"]),
-      suppressed: state["suppressed"] || 0,
+      highest: if(!coverage["pending_start"], do: coverage["highest"]),
+      suppressed: coverage["suppressed"] || 0,
       critical: critical,
       suppressed_id: suppressed && suppressed["id"]
     }
