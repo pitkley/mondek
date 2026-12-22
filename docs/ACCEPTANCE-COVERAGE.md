@@ -110,4 +110,6 @@ The focused manual `python3 tests/e2e/consumer_state_packaged.py --image LOCAL_C
 
 The grouped browser suite includes manual case creation/detachment over real installed condition evidence at desktop and 320/390px, with layout/accessibility checks. Native correlation tests cover concurrent ownership, review/idempotency, recovered parents, topology closure, retention and API/MCP controls.
 
+From the controller directory in devenv with the test PostgreSQL service running, `MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_upgrade.exs` creates a dedicated temporary database. It interrupts a populated notification backfill after one committed chunk, resumes through the release migrator, then checks a second startup, unchanged job and receipt history, temporary recovery and distinct closure. The profile removes only its own database.
+
 Exact batch tests use real PostgreSQL, native worker gates and a local HTTP receiver, checking credit spending, ambiguous recovery/late receipt, ACK witnesses and terminal scope. The grouped browser journey includes review/apply of case acknowledgement at desktop and narrow widths.
