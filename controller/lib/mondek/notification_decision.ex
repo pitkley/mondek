@@ -40,6 +40,9 @@ defmodule Mondek.NotificationDecision do
 
       Map.merge(action, %{
         fact_id: fact["id"],
+        # The worker consumes this private index to filter gate diagnostics.
+        # Held supporters can explain a hold but cannot contribute evidence.
+        gate_supporter_ids: supporters |> Enum.map(& &1["id"]) |> Enum.uniq() |> Enum.sort(),
         supporter_ids: Enum.map(choices, &elem(&1, 0)) |> Enum.uniq()
       })
     end
