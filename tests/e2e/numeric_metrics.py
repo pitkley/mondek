@@ -144,12 +144,20 @@ class NumericMetricsMixin:
                 if not rows:
                     return False
                 current = rows[TARGET]["current"]
+                # Result summaries carry generation and session identity. The
+                # assignment snapshot carries the confirmed parameter values.
+                confirmed = self.assignment(assignment["id"])["current"]
                 return (
                     rows
                     if (
                         current["session_id"] != previous["current"]["session_id"]
                         and current["confirmed_session_id"] == current["session_id"]
-                        and current["confirmed_params"] == changed["params"]
+                        and current["confirmed_generation"]
+                        == changed["desired_generation"]
+                        and confirmed["confirmed_generation"]
+                        == current["confirmed_generation"]
+                        and confirmed["confirmed_session_id"] == current["session_id"]
+                        and confirmed["confirmed_params"] == changed["params"]
                     )
                     else False
                 )
