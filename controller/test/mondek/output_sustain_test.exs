@@ -590,6 +590,54 @@ defmodule Mondek.OutputSustainTest do
   end
 
   @tag :tmp_dir
+  test "qualification leaves the original deferred boundary with its native owner", %{
+    tmp_dir: dir
+  } do
+    Mondek.NotificationFanout.configure(dir)
+    Mondek.NotificationPolicyFixture.reset!()
+    on_exit(&Mondek.NotificationPolicyFixture.reset!/0)
+
+    manifest = %{
+      "version" => 1,
+      "recipients" => [%{"id" => "ops", "destinations" => ["a"], "fallback" => "a"}],
+      "operator" => %{"recipient" => "ops", "destination" => "a"},
+      "mappings" => [
+        %{
+          "id" => "link",
+          "recipient" => "ops",
+          "match" => %{
+            "kind" => "health",
+            "runner_id" => control()["installation_id"],
+            "source_id" => "network"
+          }
+        }
+      ],
+      "routes" => []
+    }
+
+    assert {:ok, preview} = Mondek.NotificationProjectPreview.review(%{"manifest" => manifest})
+
+    assert {:ok, 1} =
+             Mondek.NotificationPolicy.install(manifest, preview.review_token, 0, "operator")
+
+    assignment = defer_start()
+    id = Repo.one!(ResultStream).flap_delivery["deferred_event_id"]
+    assert qualified_notices(assignment, 10) != []
+    assert {:ok, _} = Mondek.NotificationComparison.tick()
+
+    for job <- Repo.all(from j in Oban.Job, where: j.worker == "Mondek.NotificationComparison") do
+      assert :ok = Mondek.NotificationComparison.perform(job)
+    end
+
+    assert %{
+             policy_choices: %{"status" => "not_compared", "reason" => "deferred_flap_boundary"},
+             comparison: [
+               %{actions: [%{"status" => "not_compared", "reason" => "deferred_flap_boundary"}]}
+             ]
+           } = Mondek.NotificationComparison.report(id)
+  end
+
+  @tag :tmp_dir
   test "deferred starts survive a reload and overlap with a newly selected firing only once", %{
     tmp_dir: dir
   } do

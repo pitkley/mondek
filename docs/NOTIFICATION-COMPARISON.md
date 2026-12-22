@@ -18,8 +18,16 @@ The internal flow in an isolated test is as follows.
 
 1. Load a private test destination file. Use `NotificationProjectPreview.review/1` for a complete proposed manifest against that inventory. Pass the manifest, returned token, expected revision and actor to `NotificationPolicy.install/4`. Revalidation prevents applying a stale proposal. Revision zero represents the initial installation. The name `default` belongs to historical delivery.
 2. Submit observations through normal ingestion. Each qualifying event pins the comparison policy under the same activation lock as the native event. If there is no comparison manifest, no comparison work starts. A reviewed removal creates a new revision with no manifest. Existing receipts and immutable obligations retain their original recipient through installation, removal and reinstallation.
-3. With manual Oban, call `NotificationComparison.tick/0` and execute the resulting comparison jobs. Read `NotificationComparison.report(event_id)` in a trusted operator context. Compare `legacy` with `comparison` by native fact ID and destination. The legacy side shows actual message IDs, original outcomes and current status. The comparison side shows the selected and checked revisions, urgency and origin, proposed destinations, holds and next evaluation. A nil recipient is an operator diagnostic and cannot create an intended delivery. An intended action grants no delivery credit.
+3. With manual Oban, call `NotificationComparison.tick/0` and execute the resulting comparison jobs. Read `NotificationComparison.report(event_id)` in a trusted operator context. Join `policy_choices.actions` to `comparison` by fact ID and recipient. Compare the intended destinations with `legacy`, which shows actual message IDs, original outcomes and current status. An intended action grants no delivery credit.
 4. Repeat the input or job to verify idempotence. Change an acknowledgement or maintenance window and compare again. After a later policy edit, older events keep the original policy's urgency and paths. Newer grants cannot add recipients. Recheck ownership, current permission, pending or effective restrictions and the private endpoint identity before including an action.
+
+## Reading a finished trace
+
+The first evaluation stores the original policy choice from frozen evidence, including urgency, origin, routing rule and intended destinations. An Immediate CRIT still shows its original pager even if acknowledgement or recovery happened before that evaluation. The latest generation shows what the controls and permissions allowed at evaluation time. Look for `direct`, `held`, `blocked` or `ended` and inspect the reason and gates. A hold on one contributor can lower a shared fact's live urgency while leaving the original choice intact.
+
+Only trusted operators may read the report. The `blocked` list names original fact and recipient pairs missing from the current grants, even when another recipient retains access. A nil recipient contains operator diagnostics only. Never forward the original choice or diagnostics to recipients. Current recipient projections use only authorized supporters.
+
+Recoveries, mixed outcomes and flap boundaries carry `not_compared` with a reason. A deferred flap boundary keeps that classification even when native delivery later attaches a message to the event.
 
 ## Evidence and controls
 
