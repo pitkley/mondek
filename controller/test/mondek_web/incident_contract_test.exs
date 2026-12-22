@@ -9,6 +9,25 @@ defmodule MondekWeb.IncidentContractTest do
   @endpoint MondekWeb.Endpoint
   @assignment "10000000-0000-4000-8000-000000000001"
 
+  test "shared condition identity and closure history survive both HTTP projections" do
+    connect()
+    stream = Repo.get_by!(ResultStream, assignment_id: @assignment)
+    condition = %{"namespace" => "fleet", "key" => "disk", "label" => "Storage"}
+    Monitoring.change(stream, %{condition: condition})
+    config = Repo.get_by!(Mondek.Configuration, assignment_id: @assignment, generation: 1)
+    definition = put_in(config.definition, ["outputs", Access.at(0), "condition"], condition)
+    Monitoring.change(config, %{definition: definition})
+    assert disposition(ingest(failure(1, "Disk full"))) == "current"
+    [summary] = read("/api/v1/incidents/health")["data"]
+    assert summary["incident_kind"] == "condition"
+    assert Map.take(summary, ~w(namespace key)) == Map.take(condition, ~w(namespace key))
+    assert disposition(ingest(measurement("OK", 2))) == "current"
+    detail = read("/api/v1/incidents/health/#{summary["id"]}")["data"]["incident"]
+    assert Map.take(detail, ~w(namespace key)) == Map.take(condition, ~w(namespace key))
+    assert detail["closure_reason"] == "measured_recovery"
+    assert detail["closure_reasons"] == []
+  end
+
   test "list and detail carry canonical identity and UI page/panel share the recorded finding" do
     connect()
     stream = Repo.get_by!(ResultStream, assignment_id: @assignment)

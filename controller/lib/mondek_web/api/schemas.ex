@@ -31,7 +31,7 @@ defmodule MondekWeb.API.Schemas do
       record(
         Map.merge(
           fields(
-            "id assignment_id stream_id result_key condition_incident_id environment environment_label check_label result_label runner_label display_title label scope_kind source_id runner_id closure_reason acknowledgement_mode acknowledgement_note acknowledgement_scope kind ui_path incident_kind",
+            "id assignment_id stream_id result_key condition_incident_id environment environment_label check_label result_label runner_label display_title label scope_kind source_id runner_id closure_reason acknowledgement_mode acknowledgement_note acknowledgement_scope kind ui_path incident_kind namespace key",
             nullable(string())
           ),
           Map.merge(
@@ -42,6 +42,7 @@ defmodule MondekWeb.API.Schemas do
                 nullable(uuid())
               ),
               %{
+                closure_reasons: array(string()),
                 impacts: array(record(%{key: string(), label: string()}, [:key, :label])),
                 health: nullable(enum(~w(OK WARN CRIT UNKNOWN))),
                 status: enum(~w(open closed)),

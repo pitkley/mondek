@@ -103,7 +103,7 @@ defmodule MondekWeb.API.WorkflowSchemas do
         ),
       "ConfigurationRule" =>
         obj(
-          "id revision name source_id parameter_contract environment target_kind target_key priority enabled parameter_schema params saved_at managed_project managed_key match_count conflict_count diagnostics"
+          "id revision name source_id parameter_contract environment target_kind target_key priority enabled parameter_schema params saved_at managed_project managed_key match_count conflict_count diagnostics counts"
         ),
       "RuleProposal" =>
         obj(
@@ -121,6 +121,7 @@ defmodule MondekWeb.API.WorkflowSchemas do
                 obj(
                   "key name source_id parameter_contract environment target_kind target_key priority enabled params"
                 )
+                |> with_properties(%{adopt_rule_id: S.uuid()})
             }
           },
           [:version, :project, :rules]
@@ -230,7 +231,7 @@ defmodule MondekWeb.API.WorkflowSchemas do
         ),
       "CoveragePublisher" =>
         obj(
-          "id runner_id runner_label source_id source_revision revision received_at code_revision runtime_revision audit_status lifecycle_status lifecycle_revision retired_at retirement_reason replacement_id resume_after_revision runner_context coverage_revision coverage_received_at coverage_confirmed declaration_count declared_count selected_count excluded_count unresolved_count check_count"
+          "id runner_id runner_label source_id source_revision revision inventory_revision coverage_source_revision received_at code_revision runtime_revision audit_status lifecycle_status lifecycle_revision retired_at retirement_reason replacement_id resume_after_revision runner_context coverage_revision coverage_received_at coverage_confirmed declarations candidates unbound declaration_count declared_count selected_count excluded_count unresolved_count check_count"
         ),
       "SourceMapping" =>
         S.record(
@@ -315,9 +316,11 @@ defmodule MondekWeb.API.WorkflowSchemas do
         ),
       "Notification" =>
         obj(
-          "id assignment_id incident_id monitoring_incident_id condition_incident_id condition_fact_id covered_warn_fact_id gate_revision stream_id result_key kind status health label summary payload destination inserted_at delivered_at updated_at attempts_count transport_expires_at next_retry_at gated_until gates attempt_count latest_attempt waiting_on_gates occurrence_id can_retry check_label incident_status gated_indefinitely maintenance_windows delivery_enabled"
+          "id assignment_id incident_id monitoring_incident_id condition_incident_id condition_fact_id covered_warn_fact_id attention_revision gate_revision stream_id result_key kind status health label summary payload destination inserted_at delivered_at updated_at attempts_count transport_expires_at next_retry_at gated_until gates attempt_count latest_attempt waiting_on_gates occurrence_id can_retry check_label incident_status gated_indefinitely maintenance_windows delivery_enabled"
         )
         |> with_properties(%{
+          obligation_id: n(S.uuid()),
+          message_version: S.integer(),
           delivery_events: S.array(S.ref("NotificationEvent")),
           destination_id: n(S.string()),
           status:
@@ -361,6 +364,7 @@ defmodule MondekWeb.API.WorkflowSchemas do
           %{
             stream_id: S.uuid(),
             coverage_id: S.string(),
+            since_at: S.time(),
             label: S.string(),
             source_at: S.time(),
             generation: S.integer(),
@@ -803,7 +807,7 @@ defmodule MondekWeb.API.WorkflowSchemas do
       key in ~w(can_retry gated_indefinitely waiting_on_gates delivery_enabled enabled changed replayed superseded exception can_apply acknowledged acknowledgement_active retired selected scope_resolved coverage_confirmed) ->
         n(S.boolean())
 
-      key in ~w(id revision series_index open_alert_count target_generation generation sequence http_status gate_revision desired_generation authorized_generation prepared_generation active_generation observed_generation boot lifecycle_revision resume_after_revision coverage_revision publication_count active_publication_count publications_omitted check_count retired_check_count selected_count excluded_count unresolved_count declared_count declaration_count selected_result_count capability_count member_count attention_revision acknowledgement_revision attempt_count attempts_count affected_results matched_checks match_count conflict_count selection_count history_count total page page_size pages total_matching eligible_count selected_result_count changed_count unchanged_count project_revision applied_project_revision current_project_revision expires_in_seconds original_result_count omitted_result_count version priority occurrence_count inventory_revision code_variants runtime_variants definition_variants) ->
+      key in ~w(id revision series_index open_alert_count target_generation generation sequence http_status gate_revision desired_generation authorized_generation prepared_generation active_generation observed_generation boot lifecycle_revision resume_after_revision coverage_revision publication_count active_publication_count publications_omitted check_count retired_check_count selected_count excluded_count unresolved_count declared_count declaration_count selected_result_count capability_count member_count attention_revision acknowledgement_revision attempt_count attempts_count affected_results matched_checks match_count conflict_count selection_count history_count total page page_size pages total_matching eligible_count selected_result_count changed_count unchanged_count project_revision applied_project_revision current_project_revision expires_in_seconds original_result_count omitted_result_count version priority occurrence_count inventory_revision code_variants runtime_variants definition_variants declarations candidates unbound) ->
         if(key == "id", do: n(%Schema{anyOf: [S.string(), S.integer()]}), else: n(S.integer()))
 
       key in ~w(contact_seconds interval_seconds timeout_seconds freshness_seconds duration_seconds) ->

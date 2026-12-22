@@ -201,7 +201,7 @@ defmodule Mondek.Investigation do
     Map.take(
       row,
       @incident ++
-        ~w(impacts display_title check_label result_label environment_label runner_label incident_type acknowledgement_active acknowledgement_scope acknowledgement_note acknowledged_at attention_revision acknowledgement_revision target member_count open_contributions contribution_count open_contribution_count result_count observer_count matching_result_count scope_filtered)
+        ~w(namespace key closure_reasons impacts display_title check_label result_label environment_label runner_label incident_type acknowledgement_active acknowledgement_scope acknowledgement_note acknowledged_at attention_revision acknowledgement_revision target member_count open_contributions contribution_count open_contribution_count result_count observer_count matching_result_count scope_filtered)
     )
   end
 

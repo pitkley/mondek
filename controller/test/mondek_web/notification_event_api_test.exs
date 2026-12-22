@@ -22,6 +22,9 @@ defmodule MondekWeb.NotificationEventAPITest do
     Enum.each(Repo.all(Oban.Job), &Mondek.NotificationWorker.perform/1)
     [first, second] = Repo.all(from o in Occurrence, order_by: o.destination)
     occurrence = read("/notifications/#{second.id}")["occurrence"]
+    assert occurrence["obligation_id"] == second.obligation_id
+    assert occurrence["message_version"] == second.message_version
+    assert Map.fetch!(occurrence, "attention_revision") == second.attention_revision
     assert occurrence["destination_id"] == "b"
     assert [event] = occurrence["delivery_events"]
     assert %{"total" => 2, "delivered" => 1, "summary" => "1 of 2 delivered · 1 retrying"} = event
