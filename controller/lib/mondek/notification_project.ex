@@ -34,10 +34,12 @@ defmodule Mondek.NotificationProject do
     mappings = list!(manifest["mappings"], 0..256, "mappings") |> Enum.map(&mapping!(&1, owners))
     routes = list!(manifest["routes"], 0..256, "routes") |> Enum.map(&route!(&1, owners))
 
-    if Enum.count(routes, & &1["match"]["impact_key"]) > 32,
-      do: fail!("Preview supports at most 32 impact routes")
-
     overrides = Map.get(manifest, "overrides", [])
+
+    if Enum.count(routes, & &1["match"]["impact_key"]) + Enum.count(overrides, & &1["impact_key"]) >
+         32,
+       do: fail!("Preview supports at most 32 impact routes and overrides")
+
     losses = Map.get(manifest, "loss_overrides", [])
     for rule <- losses, Map.has_key?(rule, "recipient"), do: owner!(owners, rule["recipient"])
 

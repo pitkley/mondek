@@ -77,7 +77,7 @@ defmodule Mondek.NotificationRoutingPreview do
     routes = Enum.filter(project.routes, &matches?(fact, Map.drop(&1["match"], @dynamic)))
     recipients = mappings |> Enum.map(& &1["recipient"]) |> Enum.uniq() |> Enum.sort()
     excluded = MapSet.member?(project.blocks, scope.id)
-    {choices, marks, warnings} = preferences(project, fact, recipients)
+    {choices, marks, warnings} = preferences(project, fact, recipients, scope.impacts)
     marks = Enum.reduce(mappings, marks, &MapSet.put(&2, {&1["id"], :winner}))
 
     marks =
@@ -103,7 +103,7 @@ defmodule Mondek.NotificationRoutingPreview do
         for recipient <- recipients, reduce: {[], marks} do
           acc ->
             rules = Enum.filter(routes, &(&1["recipient"] == recipient))
-            scenarios = scenarios(fact, choices[recipient], rules, scope.impacts)
+            scenarios = scenarios(fact, choices, recipient, rules, scope.impacts)
 
             Enum.reduce(scenarios, acc, fn scenario, {actions, seen} ->
               {action, seen} =
@@ -119,7 +119,7 @@ defmodule Mondek.NotificationRoutingPreview do
 
     missed =
       if recipients == [] and !excluded do
-        unassigned_immediate(project, fact)
+        unassigned_immediate(project, fact, choices, scope.impacts)
       else
         Enum.count(
           failures,
@@ -153,29 +153,43 @@ defmodule Mondek.NotificationRoutingPreview do
     {row, marks}
   end
 
-  defp unassigned_immediate(project, %{"kind" => "health"} = fact) do
-    Enum.count(Urgency.health(project.urgency, fact), fn {_, preference} ->
-      preference.urgency == "immediate"
+  defp unassigned_immediate(_, %{"kind" => "health"}, choices, observed) do
+    Enum.count(~w(warn crit), fn field ->
+      Enum.any?([nil | observed], fn key -> choices[key][field].urgency == "immediate" end)
     end)
   end
 
-  defp unassigned_immediate(project, fact),
+  defp unassigned_immediate(project, fact, _, _),
     do: count(Urgency.loss(project.urgency, fact, nil).urgency == "immediate")
 
-  defp preferences(project, %{"kind" => "health"} = fact, recipients) do
-    fields = Urgency.health(project.urgency, fact)
+  defp preferences(project, %{"kind" => "health"} = fact, _, observed) do
+    matching =
+      Enum.filter(
+        project.overrides,
+        &matches?(fact, Map.take(&1, ~w(source_id check_key output_key)))
+      )
 
     seen =
-      for rule <- project.overrides,
-          matches?(fact, Map.take(rule, ~w(source_id check_key output_key))),
-          into: MapSet.new(),
-          do: {rule["id"], :inventory}
+      Enum.reduce(matching, MapSet.new(), fn rule, seen ->
+        seen = MapSet.put(seen, {rule["id"], :inventory})
 
-    marks = Enum.reduce(Map.values(fields), seen, &winner/2)
-    {Map.new(recipients, &{&1, fields}), marks, Urgency.warnings(fields)}
+        if rule["impact_key"] in observed,
+          do: MapSet.put(seen, {rule["id"], :observed}),
+          else: seen
+      end)
+
+    choices =
+      Map.new([nil | observed ++ Enum.map(matching, & &1["impact_key"])] |> Enum.uniq(), fn
+        nil -> {nil, Urgency.health(project.urgency, fact)}
+        impact -> {impact, Urgency.health(project.urgency, Map.put(fact, "impact_key", impact))}
+      end)
+
+    fields = Map.values(choices)
+    marks = fields |> Enum.flat_map(&Map.values/1) |> Enum.reduce(seen, &winner/2)
+    {choices, marks, fields |> Enum.flat_map(&Urgency.warnings/1) |> Enum.uniq()}
   end
 
-  defp preferences(project, fact, recipients) do
+  defp preferences(project, fact, recipients, _) do
     seen =
       for rule <- project.losses,
           matches?(fact, Map.take(rule, ~w(runner_id coverage_source_id))),
@@ -195,11 +209,12 @@ defmodule Mondek.NotificationRoutingPreview do
   defp winner(%{rule_id: id}, seen), do: MapSet.put(seen, {id, :winner})
   defp winner(_, seen), do: seen
 
-  defp scenarios(%{"kind" => "health"} = fact, fields, rules, observed) do
+  defp scenarios(%{"kind" => "health"} = fact, choices, _, rules, observed) do
     keys = for rule <- rules, key = rule["match"]["impact_key"], key, do: key
 
-    for severity <- ~w(WARN CRIT), impact <- [nil | Enum.sort(Enum.uniq(keys ++ observed))] do
-      choice = fields[String.downcase(severity)]
+    for severity <- ~w(WARN CRIT),
+        impact <- [nil | Enum.sort(Enum.uniq(keys ++ Map.keys(choices)) -- [nil])] do
+      choice = Map.get(choices, impact, choices[nil])[String.downcase(severity)]
 
       selector =
         Map.merge(fact, %{
@@ -212,8 +227,10 @@ defmodule Mondek.NotificationRoutingPreview do
     end
   end
 
-  defp scenarios(fact, choice, _, _),
-    do: [{Map.put(fact, "urgency", choice.urgency), choice, false}]
+  defp scenarios(fact, choices, recipient, _, _) do
+    choice = choices[recipient]
+    [{Map.put(fact, "urgency", choice.urgency), choice, false}]
+  end
 
   defp select_action(owner, {selector, choice, future}, rules, available, seen) do
     candidates =

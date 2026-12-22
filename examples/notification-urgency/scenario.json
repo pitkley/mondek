@@ -10,13 +10,7 @@
       "id": "on-call",
       "fallback": {"destination": "duty-inbox"},
       "routine": {"destination": "duty-mail"},
-      "immediate": {"destination": "duty-page", "interrupting": true, "protected": true},
-      "page_on": [
-        {
-          "source_id": "database", "check_key": "backup.production",
-          "output_key": "age", "impact_key": "no-restore-point"
-        }
-      ]
+      "immediate": {"destination": "duty-page", "interrupting": true, "protected": true}
     }
   ],
   "facts": [

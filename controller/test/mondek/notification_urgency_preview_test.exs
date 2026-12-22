@@ -67,7 +67,7 @@ defmodule Mondek.NotificationUrgencyPreviewTest do
           {"backup-overdue", ~w(db-mail duty-mail)},
           {"restore-warning", ~w(db-page duty-page)},
           {"restore-critical", ~w(db-mail duty-mail)},
-          {"lost-last-backup", ~w(db-mail duty-page)},
+          {"lost-last-backup", ~w(db-page duty-page)},
           {"network-down", ["duty-page"]},
           {"network-warning", ["duty-mail"]},
           {"east-missing", ["duty-page"]},
@@ -87,7 +87,9 @@ defmodule Mondek.NotificationUrgencyPreviewTest do
     assert [%{"loss" => %{"rule_id" => "east-offline"}, "protected" => true}] =
              facts["east-missing"]["routes"]
 
-    assert [_, %{"basis" => "qualified_impact", "urgency" => "routine", "interrupting" => true}] =
+    assert facts["lost-last-backup"]["fields"]["crit"]["rule_id"] == "last-backup"
+
+    assert [_, %{"urgency" => "immediate", "interrupting" => true}] =
              facts["lost-last-backup"]["routes"]
 
     assert facts["network-down"]["fields"]["crit"]["origin"] == "installation_default"

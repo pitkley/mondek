@@ -26,13 +26,24 @@ defmodule Mondek.NotificationUrgency do
 
     entries = Enum.flat_map(health, &health_entries!/1) ++ Enum.map(loss, &loss_entry!/1)
 
-    # Each selector has at most one optional dimension. Check every exact
-    # value against its wildcard, including selectors absent from the sample.
+    # Check every exact selector against all broader matches, even for future inventory.
     groups = Enum.group_by(entries, &elem(&1, 0), &elem(&1, 1))
 
     rules =
       Map.new(groups, fn {{scope, field, qualifier} = key, candidates} ->
-        general = if qualifier, do: Map.get(groups, {scope, field, nil}, []), else: []
+        general =
+          case qualifier do
+            nil ->
+              []
+
+            {output, _impact} ->
+              Map.get(groups, {scope, field, output}, []) ++
+                Map.get(groups, {scope, field, nil}, [])
+
+            _ ->
+              Map.get(groups, {scope, field, nil}, [])
+          end
+
         {key, winner!(candidates ++ general, field)}
       end)
 
@@ -50,10 +61,11 @@ defmodule Mondek.NotificationUrgency do
     preferences!(output, @health, false)
     scope = {identity!(fact, "source_id"), identity!(fact, "check_key")}
     key = identity!(fact, "output_key")
+    impact = optional!(fact, "impact_key")
 
     Map.new(@health, fn field ->
       choice =
-        override(project, scope, field, key) ||
+        project.rules[{scope, field, {key, impact}}] || override(project, scope, field, key) ||
           preference(output, field, "source_output") ||
           preference(check, field, "source_check") ||
           default(project, field)
@@ -105,13 +117,16 @@ defmodule Mondek.NotificationUrgency do
   defp rule_id!(_), do: invalid!("Each urgency rule needs an ID and integer priority")
 
   defp health_entries!(rule) do
-    keys!(rule, ~w(id priority source_id check_key output_key warn crit))
+    keys!(rule, ~w(id priority source_id check_key output_key impact_key warn crit))
     scope = {identity!(rule, "source_id"), identity!(rule, "check_key")}
     output = optional!(rule, "output_key")
+    impact = optional!(rule, "impact_key")
+    if impact && !output, do: invalid!("Impact override requires output_key")
+    qualifier = if impact, do: {output, impact}, else: output
     values = Map.take(rule, @health)
     preferences!(values, @health, true)
     if values == %{}, do: invalid!("Health override needs warn or crit")
-    for field <- Map.keys(values), do: {{scope, field, output}, rule}
+    for field <- Map.keys(values), do: {{scope, field, qualifier}, rule}
   end
 
   defp loss_entry!(rule) do

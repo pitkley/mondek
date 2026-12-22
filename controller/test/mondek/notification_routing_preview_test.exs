@@ -162,6 +162,56 @@ defmodule Mondek.NotificationRoutingPreviewTest do
     assert warning =~ "CRIT is unspecified"
   end
 
+  test "qualified impact changes urgency before route selection and counts actual missed pages" do
+    rule = %{
+      "id" => "risk",
+      "source_id" => "database",
+      "check_key" => "backup.prod",
+      "output_key" => "restore",
+      "impact_key" => "last-copy",
+      "priority" => 2,
+      "crit" => "immediate"
+    }
+
+    broad =
+      Map.delete(rule, "impact_key")
+      |> Map.merge(%{"id" => "normal", "priority" => 1, "crit" => "routine"})
+
+    policy = %{"overrides" => [broad, rule]}
+    forecast = review(policy)
+    assert List.last(forecast.rules).status == "pending_impact"
+
+    assert [
+             _,
+             _,
+             %{destinations: ["mail"], preference: %{urgency: "routine"}},
+             %{
+               destinations: ["pager"],
+               preference: %{urgency: "immediate"},
+               hypothetical_impact: true,
+               exact_case_eligible: false
+             }
+           ] = hd(forecast.rows).actions
+
+    scope = %{@scope | impacts: ["last-copy"]}
+    assert List.last(review(policy, [scope]).rules).status == "matched"
+    bad = Map.put(policy, "routes", [%{@page | "destinations" => ["mail"]}])
+    assert List.last(hd(review(bad, [scope]).rows).actions).reason == "not_interrupting"
+    project = NotificationProject.compile!(Map.merge(@manifest, policy))
+    missing = NotificationRoutingPreview.evaluate(project, [scope], MapSet.new(["mail"]), 1)
+    assert missing.missed_immediate == 1
+    assert List.last(hd(missing.rows).actions).reason == "unavailable_destination"
+    assert review(Map.put(policy, "mappings", []), [scope]).missed_immediate == 1
+
+    assert_raise ArgumentError, ~r/Tied/, fn ->
+      review(%{"overrides" => [rule, %{broad | "priority" => 2}]})
+    end
+
+    assert_raise ArgumentError, ~r/output_key/, fn ->
+      review(%{"overrides" => [Map.delete(rule, "output_key")]})
+    end
+  end
+
   test "winning ties block, including future overlap, but fully shadowed ties do not" do
     tied = %{@page | "id" => "tied", "match" => Map.put(@page["match"], "environment", "prod")}
     conflict = review(%{"routes" => [tied, @page]})

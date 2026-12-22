@@ -63,18 +63,17 @@ defmodule Mondek.NotificationUrgencyPreview do
       routes =
         for id <- ids do
           loss = Urgency.loss(policy, fact, id)
-          route(recipients[id], loss.urgency, false) |> Map.put(:loss, loss)
+          route(recipients[id], loss.urgency) |> Map.put(:loss, loss)
         end
 
       Map.put(base, "routes", routes)
     end
   end
 
-  defp health_route!(recipient, choices, %{"severity" => severity} = fact)
+  defp health_route!(recipient, choices, %{"severity" => severity})
        when severity in ~w(WARN CRIT) do
     urgency = choices[String.downcase(severity)].urgency
-    impact = urgency == "routine" and Map.take(fact, @impact) in Map.get(recipient, "page_on", [])
-    route(recipient, urgency, impact)
+    route(recipient, urgency)
   end
 
   defp health_route!(recipient, _, %{"severity" => severity}) when severity in ~w(OK UNKNOWN),
@@ -82,21 +81,15 @@ defmodule Mondek.NotificationUrgencyPreview do
 
   defp health_route!(_, _, _), do: invalid!("Expected WARN, CRIT, UNKNOWN or OK")
 
-  defp route(recipient, urgency, impact) do
-    path =
-      cond do
-        impact -> "immediate"
-        urgency == "unspecified" -> "fallback"
-        true -> urgency
-      end
-
+  defp route(recipient, urgency) do
+    path = if urgency == "unspecified", do: "fallback", else: urgency
     selected = recipient[path]
 
     result = %{
       recipient: recipient["id"],
       urgency: urgency,
       path: path,
-      basis: if(impact, do: "qualified_impact", else: "urgency")
+      basis: "urgency"
     }
 
     cond do
@@ -117,7 +110,7 @@ defmodule Mondek.NotificationUrgencyPreview do
   end
 
   defp validate_paths!(recipient) do
-    fields!(recipient, ~w(id fallback routine immediate page_on))
+    fields!(recipient, ~w(id fallback routine immediate))
     unless Map.has_key?(recipient, "fallback"), do: invalid!("Recipient needs a direct fallback")
 
     for path <- ~w(fallback routine immediate), Map.has_key?(recipient, path) do
@@ -128,14 +121,6 @@ defmodule Mondek.NotificationUrgencyPreview do
       for key <- ~w(interrupting protected) do
         unless is_boolean(Map.get(value, key, false)), do: invalid!("Expected boolean path flags")
       end
-    end
-
-    impacts = Map.get(recipient, "page_on", [])
-    unless is_list(impacts), do: invalid!("Expected page_on array")
-
-    for impact <- impacts do
-      fields!(impact, @impact)
-      Enum.each(@impact, &key!(impact[&1]))
     end
   end
 
