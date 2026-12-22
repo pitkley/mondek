@@ -124,7 +124,9 @@ defmodule Mondek.MonitoringMembership do
         limit: 1,
         select: %{id: o.id, status: o.status}
 
-    Repo.one(from o in subquery(first), where: o.status != "superseded", select: o.id)
+    Repo.one(
+      from o in subquery(first), where: o.status not in ["superseded", "exhausted"], select: o.id
+    )
   end
 
   # A coalesced link can gate a live opening, but it never established
