@@ -1,0 +1,123 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationDecision do
+  @moduledoc """
+  Pure comparison of frozen native facts under a pinned notification project.
+  Live controls restrict supporters. Current policy can restrict recipients
+  and destinations, but cannot supply new routes, grants or preferences.
+  """
+
+  alias Mondek.{NotificationProject, NotificationRoute, NotificationUrgency}
+
+  @rank %{"unspecified" => 0, "routine" => 1, "immediate" => 2}
+
+  @doc """
+  Return one comparison per fact and authorized recipient. The caller supplies
+  destination IDs with unchanged private identities, frozen selector data,
+  live eligibility and any denied recipients for each supporter.
+  """
+  def evaluate(nil, _, _, _), do: []
+  def evaluate(_, nil, _, _), do: []
+
+  def evaluate(pinned, current, facts, available) do
+    for fact <- Enum.sort_by(facts, & &1["id"]),
+        {recipient, supporters} <- authorized(fact, pinned, current) do
+      eligible =
+        supporters
+        |> Enum.filter(&(&1["eligible"] == true))
+        |> Enum.sort_by(&{&1["id"], &1["severity"], &1["impact_key"]})
+
+      choices =
+        for supporter <- eligible,
+            pair = preference(pinned.urgency, recipient, fact, supporter),
+            do: {supporter["id"], pair}
+
+      action =
+        case choices do
+          [] -> held(recipient)
+          _ -> route(pinned, current, recipient, choices, available)
+        end
+
+      Map.merge(action, %{
+        fact_id: fact["id"],
+        supporter_ids: Enum.map(choices, &elem(&1, 0)) |> Enum.uniq()
+      })
+    end
+  end
+
+  defp authorized(fact, pinned, current) do
+    fact["supporters"]
+    |> Enum.flat_map(fn supporter ->
+      selector = supporter["selector"]
+      original = recipients(pinned, selector)
+      allowed = MapSet.intersection(original, recipients(current, selector))
+
+      for id <- allowed, id not in Map.get(supporter, "denied", []), do: {id, supporter}
+    end)
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.sort_by(&elem(&1, 0))
+  end
+
+  defp recipients(project, selector) do
+    if MapSet.member?(project.blocks, block_selector(selector)) do
+      MapSet.new()
+    else
+      for mapping <- project.mappings,
+          NotificationRoute.matches?(selector, mapping["match"]),
+          into: MapSet.new(),
+          do: mapping["recipient"]
+    end
+  end
+
+  defp block_selector(%{"kind" => "runner", "runner_id" => id}), do: "runner:" <> id
+  defp block_selector(%{"kind" => "coverage", "coverage_source_id" => id}), do: "coverage:" <> id
+  defp block_selector(selector), do: NotificationProject.block_selector(%{selector: selector})
+
+  defp preference(policy, recipient, fact, supporter) do
+    selector = supporter["selector"]
+
+    if selector["kind"] == "health" do
+      severity = supporter["severity"] || fact["severity"]
+      impact = supporter["impact_key"] || fact["impact_key"]
+
+      if severity in ~w(WARN CRIT) do
+        selector = Map.put(selector, "severity", severity)
+        selector = if impact, do: Map.put(selector, "impact_key", impact), else: selector
+        choice = NotificationUrgency.health(policy, selector)[String.downcase(severity)]
+        {Map.put(selector, "urgency", choice.urgency), choice}
+      end
+    else
+      choice = NotificationUrgency.loss(policy, selector, recipient)
+      {Map.put(selector, "urgency", choice.urgency), choice}
+    end
+  end
+
+  defp route(pinned, current, recipient, choices, available) do
+    # Keep whole co-winning supporter selectors. A lower-urgency supporter
+    # cannot redirect a page, even through a higher-priority routing rule.
+    groups = Enum.group_by(choices, fn {_, {_, pref}} -> @rank[pref.urgency] end, &elem(&1, 1))
+    {_, strongest} = Enum.max_by(groups, &elem(&1, 0))
+    owned = MapSet.filter(available, &(current.endpoints[&1] == recipient))
+
+    {action, _} =
+      NotificationRoute.select(pinned.recipients[recipient], strongest, pinned.routes, owned)
+
+    action
+  end
+
+  defp held(recipient) do
+    %{
+      recipient: recipient,
+      preference: nil,
+      severity: nil,
+      impact_key: nil,
+      status: "held",
+      reason: "no_eligible_support",
+      destinations: [],
+      intended_destinations: [],
+      rule_id: nil,
+      protected: false,
+      exact_case_eligible: false
+    }
+  end
+end
