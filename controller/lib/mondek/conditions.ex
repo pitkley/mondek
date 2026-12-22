@@ -15,6 +15,9 @@ defmodule Mondek.Conditions do
     Control,
     ConditionIncident,
     ConditionFact,
+    NotificationDelivery,
+    NotificationEvent,
+    NotificationOwnership,
     NotificationObligation,
     OccurrenceEvidence
   }
@@ -253,7 +256,7 @@ defmodule Mondek.Conditions do
         group = Monitoring.change(group, attrs)
 
         if changed? do
-          reconcile_facts!(group, members, at)
+          reconcile_facts!(group, members, at, observation)
           request_gate_wake!(group.id)
         end
 
@@ -357,16 +360,20 @@ defmodule Mondek.Conditions do
     |> Enum.each(&end_fact!(&1, "condition_ended", at))
 
     if Mondek.NotificationDelivery.enabled?() do
-      for original <- Mondek.NotificationOwnership.attempted(:condition_incident_id, group.id) do
-        create_occurrence!(group, nil, closing_member, nil, at, original)
-      end
+      outcomes =
+        for original <- NotificationOwnership.attempted(:condition_incident_id, group.id) do
+          notice = create_occurrence!(group, nil, closing_member, nil, at, original)
+          {original, :created, "attempted_failure", group.id, notice}
+        end
+
+      NotificationEvent.record!("condition", group.id, observation_id || group.id, at, outcomes)
     end
 
     request_gate_wake!(group.id)
     group
   end
 
-  defp reconcile_facts!(group, members, at) do
+  defp reconcile_facts!(group, members, at, observation) do
     severity_facts =
       [{"severity", "WARN", "Warning severity"}] ++
         if(Enum.any?(members, &(&1.health == "CRIT")),
@@ -397,31 +404,85 @@ defmodule Mondek.Conditions do
           create_fact!(group, kind, key, label, Enum.find(members, &supports?(&1, kind, key)), at)
       end)
 
-    if Mondek.NotificationDelivery.enabled?(), do: request_facts!(group, members, facts, at)
+    if NotificationDelivery.enabled?() do
+      outcomes = request_facts!(group, members, facts, at)
+      # Inventory retirement has no observation. A support set may recur
+      # across retirements, so include the IDs of all ended contributions.
+      replay_key =
+        if observation do
+          observation.id
+        else
+          retired =
+            Repo.all(
+              from i in Incident,
+                where: i.condition_incident_id == ^group.id and i.status == "closed",
+                order_by: i.id,
+                select: i.id
+            )
+
+          :crypto.hash(:sha256, [group.support_fingerprint | retired])
+          |> Base.encode16(case: :lower)
+        end
+
+      NotificationEvent.record!("condition", group.id, replay_key, at, outcomes)
+    end
   end
 
   defp request_facts!(group, members, facts, at) do
-    recipient = Mondek.NotificationOwnership.current()
     warn = Enum.find(facts, &(&1.kind == "severity" and &1.key == "WARN"))
+
+    supported =
+      Enum.map(facts, fn fact ->
+        {fact, Enum.find(members, &notification_support?(&1, fact.kind, fact.key))}
+      end)
 
     requested =
       Repo.all(
-        from o in Mondek.NotificationOwnership.for_recipient(Occurrence, recipient),
+        from o in Occurrence,
           join: f in ConditionFact,
           on: f.id == o.condition_fact_id,
           where: o.condition_incident_id == ^group.id and is_nil(f.ended_at),
-          select: o.condition_fact_id
+          distinct: [
+            o.condition_fact_id,
+            fragment("mondek_recipient(?, ?)", o.destination, o.payload)
+          ],
+          order_by: [desc: o.message_version],
+          select:
+            {{fragment("mondek_recipient(?, ?)", o.destination, o.payload), o.condition_fact_id},
+             o.id}
       )
-      |> MapSet.new()
+      |> Map.new()
 
-    Enum.each(facts, fn fact ->
-      member = Enum.find(members, &notification_support?(&1, fact.kind, fact.key))
+    coverage =
+      Repo.all(
+        from o in Occurrence,
+          where: o.condition_incident_id == ^group.id and o.covered_warn_fact_id == ^warn.id,
+          where: fragment("mondek_condition_receipt(?)", o.id),
+          distinct: fragment("mondek_recipient(?, ?)", o.destination, o.payload),
+          order_by: [desc: o.inserted_at, desc: o.id],
+          select: {fragment("mondek_recipient(?, ?)", o.destination, o.payload), o.id}
+      )
+      |> Map.new()
 
-      if member && not MapSet.member?(requested, fact.id) && !covered?(fact, recipient) do
-        covers = if fact.kind == "severity" and fact.key == "CRIT", do: warn.id, else: nil
-        create_occurrence!(group, fact, member, covers, at)
+    for target <- NotificationDelivery.active_targets(),
+        recipient = NotificationOwnership.key(target),
+        {fact, member} <- supported do
+      cond do
+        existing = requested[{recipient, fact.id}] ->
+          {target, :covered, "already_requested", fact.id, existing}
+
+        fact.id == warn.id and Map.has_key?(coverage, recipient) ->
+          {target, :covered, "accepted_critical", fact.id, coverage[recipient]}
+
+        is_nil(member) ->
+          {target, :skipped, "no_direct_evidence", fact.id, nil}
+
+        true ->
+          covers = if fact.kind == "severity" and fact.key == "CRIT", do: warn.id, else: nil
+          notice = create_occurrence!(group, fact, member, covers, at, target)
+          {target, :created, "new_fact", fact.id, notice}
       end
-    end)
+    end
   end
 
   defp create_fact!(group, kind, key, label, member, at) do
@@ -447,7 +508,7 @@ defmodule Mondek.Conditions do
     )
   end
 
-  defp create_occurrence!(group, fact, member, covers, at, original \\ nil) do
+  defp create_occurrence!(group, fact, member, covers, at, original) do
     occurrence = insert_message!(group, fact, member, covers, at, original)
     Monitoring.enqueue_notification!(occurrence)
     occurrence
@@ -465,7 +526,7 @@ defmodule Mondek.Conditions do
   end
 
   defp insert_message!(group, fact, member, covers, at, original) do
-    previous = if fact, do: original
+    previous = if fact && is_struct(original, Occurrence), do: original
     id = Ecto.UUID.generate()
     observation_id = if fact, do: member.latest_observation_id, else: group.closing_observation_id
     observation = if observation_id, do: Repo.get!(Observation, observation_id)

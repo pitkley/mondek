@@ -50,6 +50,113 @@ defmodule Mondek.ConditionDeliveryTest do
     Control
   }
 
+  @tag :tmp_dir
+  test "shared support reevaluations only notify uncovered destinations and preserve attempted ownership",
+       %{tmp_dir: dir} do
+    Mondek.NotificationFanout.configure(dir)
+    Mondek.NotificationFanout.select(["a"])
+
+    events = fn ->
+      Repo.query!("SELECT id::text FROM notification_events WHERE kind='condition'").rows
+      |> List.flatten()
+    end
+
+    [first, peer] = install(check_specs())
+    send_sample(first, "WARN", 1, at())
+    original = occurrence("WARN")
+    assert original.destination == "webhook:a"
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(original.id, at())
+
+    send_sample(peer, "WARN", 1, at())
+    send_sample(peer, "OK", 2, at())
+    send_sample(peer, "WARN", 3, at())
+    assert Repo.aggregate(Occurrence, :count) == 1
+
+    [initial] = events.()
+    Mondek.NotificationFanout.select(~w(a b))
+    # A stable report alone does not backfill the new destination.
+    send_sample(first, "WARN", 2, at())
+    assert Repo.aggregate(Occurrence, :count) == 1
+    send_sample(peer, "OK", 4, at())
+    other = Repo.get_by!(Occurrence, destination: "webhook:b")
+    assert original.condition_fact_id == other.condition_fact_id
+    refute original.obligation_id == other.obligation_id
+    [reevaluation] = events.() -- [initial]
+
+    assert Enum.sort(
+             Enum.map(
+               Mondek.NotificationEvent.details(reevaluation),
+               &{&1["outcome"], &1["occurrence_id"], &1["native_id"]}
+             )
+           ) ==
+             [
+               {"covered", original.id, original.condition_fact_id},
+               {"created", other.id, other.condition_fact_id}
+             ]
+
+    stream = Repo.get_by!(Mondek.ResultStream, assignment_id: first.id)
+
+    rows =
+      Mondek.NotificationBehavior.for_result(Monitoring.stream_inspection(stream.id, at()), at()).recipients
+
+    assert Enum.sort(Enum.map(rows, & &1.latest.id)) == Enum.sort([original.id, other.id])
+
+    send_sample(peer, "WARN", 5, at())
+    send_sample(peer, "OK", 6, at())
+    assert Repo.aggregate(Occurrence, :count) == 2
+
+    # B never attempted, and A is now inactive. Only A is owed a closure.
+    assert length(events.()) == 2
+    Mondek.NotificationFanout.select(["b"])
+    send_sample(first, "OK", 3, at())
+
+    assert Repo.one!(from o in Occurrence, where: o.kind == "resolved").destination ==
+             original.destination
+  end
+
+  @tag :tmp_dir
+  test "a shared CRIT receipt only covers its own WARN during maintenance", %{tmp_dir: dir} do
+    pid =
+      start_supervised!(
+        {Bandit, plug: {Mondek.NotificationFanout, self()}, port: 0, ip: {127, 0, 0, 1}}
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(pid)
+    Mondek.NotificationFanout.configure(dir, "http://127.0.0.1:#{port}")
+    {[warning, critical], group} = fire_pair()
+
+    [accepted, failed] =
+      Repo.all(
+        from o in Occurrence, where: not is_nil(o.covered_warn_fact_id), order_by: o.destination
+      )
+
+    [covered, uncovered] =
+      Repo.all(
+        from o in Occurrence,
+          where: o.condition_fact_id == ^accepted.covered_warn_fact_id,
+          order_by: o.destination
+      )
+
+    assert :ok = NotificationWorker.perform(job(accepted))
+    assert {:error, _} = NotificationWorker.perform(job(failed))
+    assert Repo.reload!(covered).status == "superseded"
+    assert Repo.reload!(uncovered).status == "pending"
+    assert {:ok, _} = reviewed_maintenance_fixture(critical.id, 3600, "Maintenance", at())
+    assert Conditions.delivery_eligibility(uncovered, group, at()) == :eligible
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(uncovered.id, at())
+
+    Mondek.NotificationFanout.select(["c"])
+    send_sample(critical, "OK", 2, at())
+    send_sample(warning, "OK", 2, at())
+
+    assert Repo.all(
+             from o in Occurrence,
+               where: o.kind == "resolved",
+               order_by: o.destination,
+               select: o.destination
+           ) == ["webhook:a", "webhook:b"]
+  end
+
   test "shared facts remain available and changed support can request delivery after off" do
     set_notification_adapter(:off)
     {[_warning, critical], group} = fire_pair()

@@ -67,6 +67,70 @@ defmodule Mondek.CorrelationDeliveryTest do
 
   defp occurrence(i), do: Repo.get_by!(Occurrence, incident_id: i.id, kind: "firing")
 
+  @tag :tmp_dir
+  test "each of sixteen endpoints sees all seven eligible case members before the page limit", %{
+    tmp_dir: dir
+  } do
+    ids = for n <- 1..16, do: "ops#{n}"
+    Mondek.NotificationFanout.configure(dir, "https://example.invalid", ids)
+    Mondek.NotificationFanout.select(ids)
+    members = for n <- 1..7, do: incident("Node #{n}")
+    id = create_case(members)
+    control(id, "enable")
+    originals = Repo.all(Occurrence)
+    assert length(originals) == 112
+
+    # Start with the triggering row that would have fallen outside page one.
+    batches =
+      originals
+      |> Enum.group_by(& &1.destination)
+      |> Enum.sort_by(fn {_, rows} -> Enum.max_by(rows, & &1.id).id end, :desc)
+      |> Enum.map(fn {destination, rows} ->
+        original = Enum.max_by(rows, & &1.id)
+        assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(original.id, at())
+        batch = Repo.get_by!(CorrelationBatch, destination: destination)
+
+        reserved =
+          Repo.all(
+            from r in CorrelationReservation,
+              where: r.batch_id == ^batch.id,
+              select: r.occurrence_id
+          )
+
+        assert Enum.sort(reserved) == Enum.sort(Enum.map(rows, & &1.id))
+        batch
+      end)
+
+    [accepted, failed | _] = batches
+
+    for {batch, outcome} <- [
+          {accepted, {:ok, {{~c"HTTP/1.1", 204, ~c"Success"}, [], ""}}},
+          {failed, {:error, :timeout}}
+        ] do
+      assert {:ok, {:send, _, attempt, _}} = CorrelationDelivery.begin_attempt(batch.id, at())
+      assert {:ok, _} = CorrelationDelivery.finish(batch.id, attempt.id, outcome, at())
+    end
+
+    assert Repo.reload!(accepted).status == "accepted"
+    assert Repo.reload!(failed).status == "released"
+
+    for o <- originals do
+      expected = if o.destination in [accepted.destination, failed.destination], do: 1, else: 0
+      assert Repo.get!(CorrelationCredit, o.id).spent == expected
+    end
+
+    for member <- members, do: sample(member, "OK", 2)
+
+    assert {:ok, {:send, _, _, payload}} =
+             CorrelationDelivery.begin_attempt(accepted.id, DateTime.add(at(), 3))
+
+    assert payload["webhook_delivery"]["destination_id"] ==
+             accepted.payload["webhook_delivery"]["destination_id"]
+
+    assert payload["failure_batch_id"] == accepted.id
+    refute Repo.exists?(from o in Occurrence, where: o.kind == "resolved")
+  end
+
   test "off prevents batch reservation and lets frozen handover expire without spending credit" do
     a = incident("A")
     b = incident("B")

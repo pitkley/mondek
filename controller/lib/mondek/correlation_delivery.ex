@@ -94,7 +94,7 @@ end
 defmodule Mondek.CorrelationDelivery do
   @moduledoc "Immutable exact batches with one aggregate attempt and native fallback."
   import Ecto.Query
-  alias Mondek.{Repo, Monitoring, Conditions, Occurrence, Attempt, CaseControls}
+  alias Mondek.{Repo, Monitoring, Conditions, Occurrence, CaseControls}
 
   alias Mondek.{
     CorrelationCase,
@@ -158,23 +158,50 @@ defmodule Mondek.CorrelationDelivery do
   defp native_eligibility(o, at),
     do: Monitoring.delivery_context_eligibility(o, Monitoring.lock_delivery_context!(o, at), at)
 
-  defp rows(id) do
+  defp rows(id, original) do
     ms = CaseControls.members(id)
     ids = for m <- ms, m.incident_id, do: m.incident_id
     groups = for m <- ms, m.condition_incident_id, do: m.condition_incident_id
 
-    Repo.all(
+    # Apply the frozen transport key before pagination. Otherwise other
+    # destinations (or older templates on the same endpoint) consume the page.
+    fields = [
+      ~w(email from),
+      ~w(email public_url),
+      ~w(email destination_id),
+      ~w(webhook_delivery destination_id),
+      ~w(webhook_delivery destination_hash),
+      ~w(webhook_delivery template),
+      ~w(webhook_delivery public_url)
+    ]
+
+    candidates =
       from o in Occurrence,
+        join: source in Occurrence,
+        on: source.id == ^original.id and source.destination == o.destination,
         join: cr in CorrelationCredit,
         on: cr.occurrence_id == o.id,
         where:
           (o.incident_id in ^ids or o.condition_incident_id in ^groups) and o.status == "pending" and
             o.kind not in ["resolved", "flapping_recovery"] and cr.limit - cr.spent >= 2 and
-            is_nil(cr.handover_until),
+            is_nil(cr.handover_until) and is_nil(o.transport_expires_at),
+        where: fragment("?->>'flapping' IS NULL", o.payload),
         where: fragment("NOT EXISTS (SELECT 1 FROM attempts t WHERE t.occurrence_id=?)", o.id),
         order_by: o.id,
         limit: 100
-    )
+
+    Enum.reduce(fields, candidates, fn path, query ->
+      from [o, source] in query,
+        where:
+          fragment(
+            "(? #> ?::text[]) IS NOT DISTINCT FROM (? #> ?::text[])",
+            o.payload,
+            ^path,
+            source.payload,
+            ^path
+          )
+    end)
+    |> Repo.all()
   end
 
   def gate!(o, id, at) do
@@ -267,25 +294,13 @@ defmodule Mondek.CorrelationDelivery do
   defp maybe_batch!(o, id, at) do
     c = Repo.get!(CorrelationCase, id)
 
-    if c.batching_enabled and Mondek.NotificationDelivery.available?(o) and
+    if c.batching_enabled and compatible?(o) and Mondek.NotificationDelivery.available?(o) and
          is_nil(o.payload["flapping"]) and
          o.kind not in ["resolved", "flapping_recovery"] and
          native_eligibility(o, at) == :eligible do
       eligible =
-        rows(id)
-        |> Enum.filter(fn x ->
-          credit = Repo.get(CorrelationCredit, x.id)
-
-          is_nil(x.payload["flapping"]) and x.kind not in ["resolved", "flapping_recovery"] and
-            x.status == "pending" and is_nil(x.transport_expires_at) and
-            not is_nil(credit) and
-            credit.limit - credit.spent >= 2 and
-            is_nil(credit.handover_until) and transport_key(x) == transport_key(o) and
-            not Repo.exists?(from t in Attempt, where: t.occurrence_id == ^x.id) and
-            compatible?(x) and
-            native_eligibility(x, at) == :eligible
-        end)
-        |> Enum.take(100)
+        rows(id, o)
+        |> Enum.filter(&(native_eligibility(&1, at) == :eligible))
 
       if length(eligible) >= 2 and Enum.any?(eligible, &(&1.id == o.id)) do
         if freeze!(c, eligible, at), do: held(at), else: :eligible
@@ -303,16 +318,6 @@ defmodule Mondek.CorrelationDelivery do
     not String.starts_with?(o.destination, "webhook:") or
       (is_map(d) and Map.has_key?(d, "template") and Map.has_key?(d, "public_url"))
   end
-
-  defp transport_key(o),
-    do:
-      {o.destination,
-       o.payload["email"] && Map.take(o.payload["email"], ~w(from public_url destination_id)),
-       o.payload["webhook_delivery"] &&
-         Map.take(
-           o.payload["webhook_delivery"],
-           ~w(destination_id destination_hash template public_url)
-         )}
 
   defp requested_health(o) do
     case o.payload["requested_fact"] do
@@ -425,7 +430,7 @@ defmodule Mondek.CorrelationDelivery do
   end
 
   def begin_attempt(id, at \\ nil) do
-    Repo.transaction(fn ->
+    Mondek.NotificationTransactions.transaction(fn ->
       Mondek.NotificationActivation.lock!()
       Mondek.Maintenance.lock!(:shared)
       Mondek.Correlations.lock!(:shared)
@@ -629,7 +634,7 @@ defmodule Mondek.CorrelationDelivery do
       match?({:ok, :smtp}, result) or
         match?({:ok, {{_, code, _}, _, _}} when code in 200..299, result)
 
-    Repo.transaction(fn ->
+    Mondek.NotificationTransactions.transaction(fn ->
       Mondek.Correlations.lock!(:shared)
       _b = Repo.get!(CorrelationBatch, id)
       rs = reservations(id)
