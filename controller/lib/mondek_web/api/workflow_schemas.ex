@@ -265,11 +265,13 @@ defmodule MondekWeb.API.WorkflowSchemas do
         ),
       "Notification" =>
         obj(
-          "id assignment_id incident_id monitoring_incident_id condition_incident_id condition_fact_id covered_warn_fact_id gate_revision stream_id result_key kind status health label summary payload destination inserted_at delivered_at updated_at attempts_count next_retry_at gated_until gates attempt_count latest_attempt waiting_on_gates occurrence_id can_retry check_label incident_status gated_indefinitely maintenance_windows delivery_enabled"
+          "id assignment_id incident_id monitoring_incident_id condition_incident_id condition_fact_id covered_warn_fact_id gate_revision stream_id result_key kind status health label summary payload destination inserted_at delivered_at updated_at attempts_count transport_expires_at next_retry_at gated_until gates attempt_count latest_attempt waiting_on_gates occurrence_id can_retry check_label incident_status gated_indefinitely maintenance_windows delivery_enabled"
         )
         |> with_properties(%{
           status:
-            S.enum(~w(pending retrying delivering exhausted delivered suppressed superseded)),
+            S.enum(
+              ~w(pending retrying delivering exhausted delivered suppressed superseded expired)
+            ),
           suppression:
             n(
               S.record(
@@ -758,7 +760,7 @@ defmodule MondekWeb.API.WorkflowSchemas do
       key in ~w(error occurrence_id covered_warn_fact_id assignment_id runner_id installation_id session_id source_id source_key check_key check_label result_key result_label label name reason scope kind status health knowledge environment environment_label target_kind target_key parameter_contract params_owner definition_revision source_revision coverage_source_revision code_revision runtime_revision schema_fingerprint fingerprint head repository_head base_head managed_project managed_key project key actor cancelled_by cancellation_reason retirement_reason closure_reason scope_key scope_kind observation_id opening_observation_id latest_observation_id closing_observation_id acknowledgement_mode acknowledgement_note review_token prepare_token start_mode start_fold end_fold starts_local ends_local timezone tzdata_version cadence starts_on ends_on local_time diagnostic measurement_state contact_status collection_status audit_status lifecycle_status evidence_projection configuration_stage source_mapping) ->
         n(S.string())
 
-      key in ~w(until delivered_at started_at finished_at evaluated_at received_at last_seen_at inserted_at updated_at retired_at opened_at closed_at saved_at cancelled_at starts_at ends_at acknowledged_until acknowledged_at coverage_received_at next_retry_at gated_until latest_source_at source_at since_at ready_at at as_of) ->
+      key in ~w(until delivered_at started_at finished_at evaluated_at received_at last_seen_at inserted_at updated_at retired_at opened_at closed_at saved_at cancelled_at starts_at ends_at acknowledged_until acknowledged_at coverage_received_at transport_expires_at next_retry_at gated_until latest_source_at source_at since_at ready_at at as_of) ->
         S.time()
 
       # These are named heterogeneous domain aggregates, not inferred Ecto data.

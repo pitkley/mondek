@@ -65,6 +65,28 @@ defmodule MondekWeb.NotificationsLiveTest do
       assert has_element?(view, surface <> " td", "Restore its configuration to resume delivery")
       refute has_element?(view, surface <> " td", "Acknowledgement has no scheduled expiry")
     end
+
+    deadline = Repo.reload!(notice).transport_expires_at
+
+    assert {:ok, :expired} =
+             Mondek.NotificationWorker.begin_attempt(notice.id, deadline, Repo.one!(Oban.Job))
+
+    {:ok, outstanding, _} = live(build_conn(), "/notifications")
+    refute has_element?(outstanding, "#notification-row-#{notice.id}")
+    {:ok, history, _} = live(build_conn(), "/notifications?notification_status=expired")
+    assert has_element?(history, "#notification-row-#{notice.id}", "Expired")
+
+    for {suffix, surface} <- [{"", "#overview-panel"}, {"/full", "#notification-page"}] do
+      {:ok, view, _} = live(build_conn(), "/notifications/#{notice.id}#{suffix}")
+
+      assert has_element?(
+               view,
+               surface <> " td",
+               "The original destination was unavailable past the delivery deadline"
+             )
+
+      refute has_element?(view, surface <> " #retry-notification-#{notice.id}")
+    end
   end
 
   test "delivery off keeps history visible and hides retry in both detail routes" do

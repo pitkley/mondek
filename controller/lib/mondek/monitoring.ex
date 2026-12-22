@@ -1562,7 +1562,7 @@ defmodule Mondek.Monitoring do
       unresolved =
         Repo.all(
           from o in all_occurrences,
-            where: o.status not in ["delivered", "superseded", "suppressed"],
+            where: o.status not in ["delivered", "superseded", "suppressed", "expired"],
             order_by: [asc: o.inserted_at, asc: o.id],
             limit: 100
         )
@@ -1734,7 +1734,8 @@ defmodule Mondek.Monitoring do
       )
 
     unresolved =
-      from o in Occurrence, where: o.status not in ["delivered", "superseded", "suppressed"]
+      from o in Occurrence,
+        where: o.status not in ["delivered", "superseded", "suppressed", "expired"]
 
     backlog_total = Repo.aggregate(unresolved, :count)
 
@@ -1744,7 +1745,7 @@ defmodule Mondek.Monitoring do
     terminal =
       Repo.all(
         from o in Occurrence,
-          where: o.status in ["delivered", "superseded", "suppressed"],
+          where: o.status in ["delivered", "superseded", "suppressed", "expired"],
           order_by: [desc: o.inserted_at],
           limit: 100
       )

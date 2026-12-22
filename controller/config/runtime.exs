@@ -249,6 +249,11 @@ config :mondek,
   deployment_mode: deployment?,
   notification_adapter: notification_adapter,
   public_url: if(deployment?, do: URI.to_string(public_uri), else: nil),
+  transport_hold_seconds:
+    (case Integer.parse(env.("MONDEK_TRANSPORT_HOLD_SECONDS", "604800")) do
+       {seconds, ""} when seconds in 1..31_536_000 -> seconds
+       _ -> raise "MONDEK_TRANSPORT_HOLD_SECONDS must be an integer from 1 to 31536000"
+     end),
   notification_max_attempts:
     env.("MONDEK_NOTIFICATION_MAX_ATTEMPTS", "100")
     |> String.to_integer()

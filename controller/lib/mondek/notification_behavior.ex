@@ -423,6 +423,11 @@ defmodule Mondek.NotificationBehavior do
   defp summary(%{batch: "reserved"}),
     do: {"Waiting for case delivery", "The original alert remains available for fallback."}
 
+  defp summary(%{latest: %{"status" => "expired"}}),
+    do:
+      {"Delivery expired",
+       "The original notification destination was unavailable past its deadline."}
+
   defp summary(%{latest: %{"status" => "exhausted"}}),
     do: {"Delivery attempts exhausted", "Review the delivery history before requesting a retry."}
 

@@ -42,6 +42,7 @@ defmodule MondekWeb.InvestigationStack do
     {"exhausted", "Exhausted"},
     {"delivered", "Delivered"},
     {"suppressed", "Suppressed"},
+    {"expired", "Expired"},
     {"superseded", "Superseded"}
   ]
 

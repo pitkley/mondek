@@ -107,6 +107,41 @@ defmodule Mondek.CorrelationDeliveryTest do
     assert id == x.id
   end
 
+  test "an unavailable case closure starts its expiry clock only after all members close" do
+    old = Application.get_env(:mondek, :smtp)
+
+    on_exit(fn ->
+      if old,
+        do: Application.put_env(:mondek, :smtp, old),
+        else: Application.delete_env(:mondek, :smtp)
+    end)
+
+    set_notification_adapter(:smtp)
+    Application.put_env(:mondek, :smtp, from: "from@example.invalid", to: "to@example.invalid")
+    a = incident("A")
+    b = incident("B")
+    id = create_case([a, b])
+    control(id, "enable")
+    assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(occurrence(a).id, at())
+    batch = Repo.one!(CorrelationBatch)
+    assert {:ok, {:send, _, attempt, _}} = CorrelationDelivery.begin_attempt(batch.id, at())
+    assert {:ok, _} = CorrelationDelivery.finish(batch.id, attempt.id, {:ok, :smtp}, at())
+    Application.put_env(:mondek, :notification_adapter, :webhook)
+    Application.delete_env(:mondek, :smtp)
+    sample(a, "OK", 2)
+    assert {:ok, :wait} = CorrelationDelivery.begin_attempt(batch.id, at())
+    refute Repo.reload!(batch).transport_expires_at
+    sample(b, "OK", 2)
+    assert {:ok, {:blocked, 30}} = CorrelationDelivery.begin_attempt(batch.id, at())
+    Application.put_env(:mondek, :notification_adapter, :off)
+
+    assert {:ok, :done} =
+             CorrelationDelivery.begin_attempt(batch.id, Repo.reload!(batch).transport_expires_at)
+
+    assert Repo.reload!(batch).terminal_status == "expired"
+    assert Repo.reload!(batch).terminal_attempts == 0
+  end
+
   test "off preserves admitted completion and pauses case terminal delivery and retry" do
     a = incident("A")
     b = incident("B")

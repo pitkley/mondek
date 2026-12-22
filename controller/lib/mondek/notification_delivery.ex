@@ -132,6 +132,12 @@ defmodule Mondek.NotificationDelivery do
     {put_in(payload, ["email", "message"], frozen), destination}
   end
 
+  def transport_deadline(at),
+    do: DateTime.add(at, Application.fetch_env!(:mondek, :transport_hold_seconds))
+
+  def expired?(%{transport_expires_at: nil}, _at), do: false
+  def expired?(notice, at), do: DateTime.compare(at, notice.transport_expires_at) != :lt
+
   def available?(%{destination: "webhook:" <> _} = occurrence),
     do: Mondek.WebhookNotification.available?(occurrence)
 
