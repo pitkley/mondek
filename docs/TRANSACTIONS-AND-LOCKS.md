@@ -120,3 +120,13 @@ Manual correlation preview/apply takes advisory gate `774021` exclusively, befor
 ## Exact delivery handover
 
 Dispatch and completion acquire topology shared before the complete native owner set, then case/batch/detail and occurrences. Native reducers update only their acknowledgement witness and enqueue durable reconciliation; they never acquire case or sibling owners. Case controls and topology mutations own all members. In-flight batches use the immutable reservation set after moves. See [exact delivery](EXACT-BATCH-DELIVERY.md) for credit and terminal state rules.
+
+## Notification events and transaction capacity
+
+The native owner lock serializes evaluation. A qualifying transition writes one `notification_events` row for its kind, owner and replay key, with the generation observed under the shared activation lock. New work, a durable deferred flap boundary or a new suppression warrants a record. Existing coverage and unchanged skips alone do not. Ingestion replay returns the prior disposition without planning against today's destinations.
+
+Group `notification_event_facts` by destination identity to recover the original set. Each fact carries the permanent ID when available, the native identity, decision and reason. A shared fact can be covered at one endpoint and newly required at another. A coalesced interruption attaches to an existing opening for subsequent splits. The gate-only membership can be discarded once the gap ends. For rendered work, `notification_event_messages` joins each fact to its exact occurrence versions, which already own obligations, attempts and case reservations. A split transfers only matching interruptions. A later message can satisfy both a deferred event and a fresh observation. A deferred fact without a message is still waiting only while the live stream references its event.
+
+Retention protects the initiating observation, including when a later sample or another contributor supplies the message. Compaction discards an old suppression event only after the final linked message is gone. Historical work from before this migration has no inferred event.
+
+In file mode, native and case workers acquire a local slot before entering the admission or completion transaction. The limit is half the configured pool, rounded down, with a minimum of one and a maximum of four. Waiting workers hold no connection or database lock. A process monitor frees capacity if a caller dies. Every slot is returned before external I/O. The database locks and persisted credits remain authoritative across processes and restarts.

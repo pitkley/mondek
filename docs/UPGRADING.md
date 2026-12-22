@@ -14,9 +14,15 @@ After 0.0.17, `/health` checks database access and the controller’s active not
 
 Migration `20261222170000` creates one activation record. Existing installations keep their settings and activate automatically on startup. Stop pre-upgrade controllers before migration because they do not check the generation. To adopt a [private destination file](NOTIFICATION-DESTINATIONS.md), include prior receivers whose work must drain. After first activation an enabled controller requires a valid file. Roll back configuration with a higher file revision. Never clear the activation record to bypass a mismatch.
 
+## Notification event history
+
+Migration `20261222190000` adds delivery events, their destination and fact outcomes, and links to occurrence versions. It creates empty tables. Earlier notifications retain their IDs, message content, retries, case reservations and recovery obligations. Historical recipient intent is unknown. Listing another endpoint never creates a historical alert or transfers an old recovery. Production configuration continues to require one active destination.
+
+Before upgrading, back up PostgreSQL and the private routing file together. Restore both when reverting to a build that cannot maintain event links. Restoring a database cannot undo receiver calls. Reconcile any ambiguous sends before resuming workers.
+
 ## Notification queue handover
 
-Stop the previous controller and its workers before starting the new build. Run one active controller. After migrations and before starting Oban, the controller reassigns waiting notification jobs in pages of 100. This can add startup time for a large backlog. It preserves job IDs, states, schedules, attempt counts and frozen delivery addresses. Restarting repeats the assignment safely. Startup also moves interrupted case reconciliation jobs to the dedicated case queue without releasing them early. Oban still rescues interrupted executions. Workers recheck queue ownership before delivery.
+Stop the previous controller and its workers before starting the new build. Run one active controller. After migrations and before admitting delivery, the controller reassigns waiting notification jobs in pages of 100. This can add startup time for a large backlog. It preserves job IDs, states, schedules, attempt counts and frozen delivery addresses. Restarting repeats the assignment safely. Startup also moves interrupted case reconciliation jobs to the dedicated case queue without releasing them early. Oban still rescues interrupted executions. Workers recheck queue ownership before delivery.
 
 A rollback to a build without the new queues requires restoring the corresponding database backup. That build only consumes the original notification queue.
 
