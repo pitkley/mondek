@@ -314,11 +314,15 @@ defmodule Mondek.NotificationBehavior do
         "maintenance" -> "maintenance"
         "case_acknowledgement" -> "case acknowledgement"
         "exact_batch_delivery" -> "case delivery"
+        "transport_unavailable" -> "the original notification destination to be restored"
       end)
 
     deadline =
       cond do
-        Enum.any?(gates, &(&1 in ["exact_batch_delivery", "higher_severity_delivery"])) ->
+        Enum.any?(
+          gates,
+          &(&1 in ["exact_batch_delivery", "higher_severity_delivery", "transport_unavailable"])
+        ) ->
           ". Delivery will be rechecked"
 
         notice["gated_until"] ->

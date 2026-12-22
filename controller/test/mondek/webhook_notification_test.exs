@@ -152,6 +152,10 @@ defmodule Mondek.WebhookNotificationTest do
     refute_receive {:received, _, _, _}, 50
     job = Repo.one!(Oban.Job)
     assert {:snooze, 30} = Mondek.NotificationWorker.perform(job)
+    [held] = Mondek.Monitoring.inspect_occurrences([occurrence], at())
+    assert held["waiting_on_gates"]
+    assert held["gates"] == ["transport_unavailable"]
+    assert MondekWeb.NotificationComponents.notification_gate_summary(held) =~ "Restore"
     refute Repo.exists?(Attempt)
     assert Repo.get!(Mondek.CorrelationCredit, occurrence.id).spent == 0
 
