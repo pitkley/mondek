@@ -70,6 +70,22 @@ defmodule Mondek.NotificationActivation do
     )
   end
 
+  # The caller reads the private file before entering this transaction.
+  # This is a point-in-time check only. Startup always validates again.
+  def preview(file) do
+    Repo.transaction(fn ->
+      lock!()
+
+      [[previous, routing, owners]] =
+        Repo.query!("SELECT file_revision, routing, mailboxes FROM notification_activation").rows
+
+      case validate(file, previous, routing, owners) do
+        {:ok, _} -> file.revision
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
   defp validate(nil, nil, _, _), do: {:ok, {nil, %{}, %{}}}
 
   defp validate(nil, previous, _, _),
