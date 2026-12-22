@@ -63,6 +63,56 @@ defmodule Mondek.NotificationBehaviorTest do
     assert {:ok, {_, _}} = Mondek.NotificationWorker.begin_attempt(row.latest.id, at())
   end
 
+  test "flap history, suppression link and count follow the active destination", %{stream: stream} do
+    first = Application.fetch_env!(:mondek, :webhook_url)
+    on_exit(fn -> Application.put_env(:mondek, :webhook_url, first) end)
+
+    sample = fn health, second ->
+      time = Monitoring.iso(DateTime.add(at(), second))
+
+      report =
+        measurement(health, second + 1, %{"evaluated_at" => time, "started_at" => time})
+        |> put_in(["results", Access.at(0), "source_at"], time)
+
+      assert disposition(ingest(report, DateTime.add(at(), second))) == "current"
+    end
+
+    for {health, second} <- Enum.with_index(~w(WARN OK WARN OK CRIT)), do: sample.(health, second)
+    start = Repo.one!(from o in Occurrence, where: o.inserted_at == ^DateTime.add(at(), 4))
+
+    assert {:ok, {_, attempt}} =
+             Mondek.NotificationWorker.begin_attempt(start.id, DateTime.add(at(), 4))
+
+    Monitoring.change(attempt, %{status: "accepted", finished_at: DateTime.add(at(), 4)})
+
+    Monitoring.change(Repo.reload!(start), %{
+      status: "delivered",
+      delivered_at: DateTime.add(at(), 4)
+    })
+
+    Mondek.FlapDelivery.accepted!(start)
+    sample.("OK", 5)
+    sample.("CRIT", 6)
+
+    a = behavior(stream)
+    assert a.flap.suppressed == 2
+    assert a.flap.suppressed_id == a.latest.id
+    assert a.flap.highest == "CRIT"
+    assert a.accepted.id == start.id
+
+    Application.put_env(:mondek, :webhook_url, first <> "/second")
+    b = behavior(stream)
+    refute b.latest
+    refute b.accepted
+    refute b.flap.highest
+    refute b.flap.suppressed_id
+    assert b.flap.suppressed == 0
+    assert b.flap.critical =~ "allows"
+
+    Application.put_env(:mondek, :webhook_url, first)
+    assert behavior(stream).flap == a.flap
+  end
+
   test "only an accepted failure establishes coverage even after many transitions", %{
     stream: stream
   } do
