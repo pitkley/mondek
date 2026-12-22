@@ -145,7 +145,7 @@ defmodule Mondek.NotificationComparison do
         # Compute the original choice without consulting live evidence,
         # before taking the loss, native owner or recipient locks.
         choices = if first?, do: frozen_choices(kind, project, evidence)
-        links = fact_links(event)
+        links = if kind == "monitoring", do: :whole_event, else: fact_links(event)
 
         current_snapshot =
           if revision == checked, do: pinned, else: NotificationPolicy.snapshot!(checked)
@@ -387,7 +387,7 @@ defmodule Mondek.NotificationComparison do
 
     groups = if groups == %{} or missing != [], do: Map.put(groups, "", []), else: groups
 
-    episodes = for {"episode:" <> _, ids} <- links, id <- ids, do: id
+    episodes = if is_map(links), do: for({"episode:" <> _, ids} <- links, id <- ids, do: id)
 
     rows =
       for {recipient, proposed} <- groups do
@@ -406,11 +406,21 @@ defmodule Mondek.NotificationComparison do
         %{
           recipient: recipient,
           actions: compress(proposed),
+          whole_event: links == :whole_event,
           links:
-            if(recipient == "",
-              do: Enum.flat_map(links, &elem(&1, 1)),
-              else: episodes ++ Enum.flat_map(proposed, &Map.get(links, &1.fact_id, []))
-            ),
+            cond do
+              links == :whole_event ->
+                # Every interruption has the same scope and recipient grants.
+                # Controls change eligibility, never membership.
+                true = recipient == "" or length(proposed) == length(evidence["facts"])
+                []
+
+              recipient == "" ->
+                Enum.flat_map(links, &elem(&1, 1))
+
+              true ->
+                episodes ++ Enum.flat_map(proposed, &Map.get(links, &1.fact_id, []))
+            end,
           gates: if(recipient == "", do: missing ++ visible, else: visible)
         }
       end
@@ -431,13 +441,13 @@ defmodule Mondek.NotificationComparison do
     Repo.query!(
       """
       WITH input AS MATERIALIZED (
-        SELECT * FROM jsonb_to_recordset($6) AS x(recipient text,actions jsonb,gates jsonb,links bigint[])
+        SELECT * FROM jsonb_to_recordset($6) AS x(recipient text,actions jsonb,gates jsonb,whole_event boolean,links bigint[])
       ), decisions AS (
-        INSERT INTO notification_decisions(event_id,generation,recipient,checked_revision,actions,gates,next_due_at,evaluated_at)
-        SELECT $1,$2,x.recipient,$3,x.actions,x.gates,$4,$5 FROM input x
+        INSERT INTO notification_decisions(event_id,generation,recipient,checked_revision,actions,gates,next_due_at,evaluated_at,whole_event)
+        SELECT $1,$2,x.recipient,$3,x.actions,x.gates,$4,$5,x.whole_event FROM input x
         RETURNING id,recipient
       )
-      INSERT INTO notification_decision_facts(decision_id,fact_id)
+      INSERT INTO notification_decision_fact_links(decision_id,fact_id)
       SELECT d.id,unnest(x.links) FROM decisions d JOIN input x USING(recipient)
       """,
       [event, generation, checked, due, at, rows]

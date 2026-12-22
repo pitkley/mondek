@@ -1,7 +1,7 @@
 # Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 # SPDX-License-Identifier: Apache-2.0
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_comparison.exs
-# Append --outage to race a 5,000-interruption job against three real writers.
+# Append --outage (optionally followed by 16 for full fan-out) to race a 5,000-interruption job against three real writers.
 defmodule NotificationComparisonProfile do
   @moduledoc """
   A fresh individual CRIT per sample, followed by observation and job replay.
@@ -70,7 +70,10 @@ defmodule NotificationComparisonProfile do
             }
 
           ["--outage"] ->
-            outage(path)
+            outage(path, 1)
+
+          ["--outage", "16"] ->
+            outage(path, 16)
         end
 
       false = Repo.exists?(Attempt)
@@ -262,8 +265,8 @@ defmodule NotificationComparisonProfile do
     {job, report}
   end
 
-  defp outage(path) do
-    {_, manifest} = install(path, 1)
+  defp outage(path, count) do
+    {_, manifest} = install(path, count)
     {job, report} = seed_loss()
     proposal = put_in(manifest, ["defaults", "loss"], "routine")
 
@@ -308,10 +311,12 @@ defmodule NotificationComparisonProfile do
     @interruptions = length(actions)
     ids = Enum.sort(Enum.map(actions, & &1["fact_id"]))
 
-    [[^ids]] =
+    witnesses = count * @interruptions
+
+    [[^ids, ^witnesses]] =
       Repo.query!(
         """
-        SELECT array_agg(DISTINCT f.native_id ORDER BY f.native_id) FROM notification_decision_facts l
+        SELECT array_agg(DISTINCT f.native_id ORDER BY f.native_id),count(*) FROM notification_decision_facts l
         JOIN notification_event_facts f ON f.id=l.fact_id
         WHERE f.event_id=$1
         """,
@@ -326,6 +331,7 @@ defmodule NotificationComparisonProfile do
 
     %{
       interruptions: @interruptions,
+      destinations: count,
       action_json_bytes: bytes,
       job_ms: (finished - started) / 1_000,
       decision_insert_ms: Process.get(:insert_us) / 1_000,
