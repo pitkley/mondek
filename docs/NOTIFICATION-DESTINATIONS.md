@@ -54,7 +54,7 @@ Use 1–16 distinct entries, including inactive ones. Each needs an ID of 1–64
 
 ## Diagnose partial delivery
 
-Open a notification from the list, incident or result. **Delivery across destinations** shows the intended receivers for that event. A retry, split or replacement does not add another receiver. A destination counts as delivered once all required pieces have been accepted. Prior coverage is shown separately. For example, **1 of 3 delivered · 1 covered · 1 retrying** means only one receiver has accepted new delivery and one still needs work. Earlier records with unknown intent omit the ratio.
+Open a notification from the list, incident or result. **Delivery across destinations** shows the intended receivers for that event. A retry, split or replacement does not add another receiver. A destination counts as delivered once all required pieces have been accepted. Prior coverage counts toward the intended total and is shown separately. Skipped receivers were owed no message and are excluded from that total. For example, **1 of 1 delivered · 1 skipped** means the only receiver owed a recovery accepted it. For example, **1 of 3 delivered · 1 covered · 1 retrying** means only one receiver has accepted new delivery and one still needs work. Earlier records with unknown intent omit the ratio.
 
 Expand a receiver to see the action, remaining attempts, timing and recent attempts. A paused installation needs delivery resumed. A blocked receiver needs its original settings restored before the deadline. An expired message will not resume. A failed or interrupted attempt may still have reached the receiver, so a later recovery can go there even if the original message expired. Acknowledging an incident does not confirm delivery.
 
