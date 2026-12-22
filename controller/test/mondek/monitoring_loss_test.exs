@@ -451,6 +451,30 @@ defmodule Mondek.MonitoringLossTest do
            ) == 2
   end
 
+  test "a fresh interruption gets its own notice after the opening exhausted its budget" do
+    connect()
+    readiness = "10000000-0000-4000-8000-000000000002"
+
+    assert {:ok, _} =
+             withdraw_source_fixture("10000000-0000-4000-8000-000000000003", "Unused", at())
+
+    sample_other(readiness, "readiness", "OK", 1, 1)
+    sample("UNKNOWN", 1, 1)
+    tick(6)
+    opening = Repo.one!(Occurrence)
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(opening.id, time(6))
+    Monitoring.change(opening, %{status: "exhausted"})
+
+    sample_other(readiness, "readiness", "UNKNOWN", 2, 7)
+    tick(12)
+    fresh = Repo.get_by!(Occurrence, status: "pending")
+    assert fresh.monitoring_incident_id == opening.monitoring_incident_id
+    assert fresh.obligation_id != opening.obligation_id
+    assert Repo.get!(Occurrence, opening.id).status == "exhausted"
+    assert Repo.aggregate(MonitoringNoticeMember, :count) == 2
+    assert {:ok, {_, _}} = NotificationWorker.begin_attempt(fresh.id, time(12))
+  end
+
   for later_destination <- [false, true] do
     @later_destination later_destination
     test "new losses cannot join a split opening, later destination=#{later_destination}" do
