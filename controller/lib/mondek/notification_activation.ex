@@ -93,7 +93,14 @@ defmodule Mondek.NotificationActivation do
            }}
       end)
 
-    content = %{"active" => file.active, "destinations" => endpoints}
+    # Preserve the canonical representation of existing single selections.
+    selection =
+      case file do
+        %{active_ids: [_, _ | _] = ids} -> Enum.sort(ids)
+        _ -> file.active
+      end
+
+    content = %{"active" => selection, "destinations" => endpoints}
 
     cond do
       previous && file.revision < previous ->
@@ -137,9 +144,10 @@ defmodule Mondek.NotificationActivation do
           SELECT key FROM unnest($1::text[]) AS keys(key)
           WHERE EXISTS (SELECT FROM notification_obligations WHERE destination_identity=key)
              OR EXISTS (SELECT FROM correlation_batches WHERE mondek_recipient(destination,payload)=key)
-             OR EXISTS (SELECT FROM result_streams WHERE
+             OR EXISTS (SELECT FROM result_streams WHERE retired_at IS NULL AND (
                   jsonb_exists(flap_delivery->'recipients',key) OR
-                  mondek_recipient(flap_delivery#>>'{deferred_target,destination}', '{}'::jsonb)=key)
+                  jsonb_exists(flap_delivery->'deferred_targets',key) OR
+                  mondek_recipient(flap_delivery#>>'{deferred_target,destination}', '{}'::jsonb)=key))
           """,
           [changed]
         ).rows
