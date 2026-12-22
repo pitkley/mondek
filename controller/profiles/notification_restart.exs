@@ -118,25 +118,8 @@ defmodule NotificationRestart do
       |> put_in(["results", Access.at(0), "key"], "readiness")
 
     write(path, 4, ~w(a b))
-    {_, status} = launch(database, path, ":ok", [])
-    assert status != 0
-
-    code = """
-    file = Mondek.NotificationDestinations.load!(System.fetch_env!("PROBE_PATH"),nil,:qualification)
-    Application.put_env(:mondek,:notification_destinations,file)
-    Application.put_env(:mondek,:webhook,file.webhook)
-    {:ok,_} = Application.ensure_all_started(:mondek)
-    """
-
-    extra = [
-      {"MONDEK_NOTIFICATION_CONFIG_FILE", nil},
-      {"MONDEK_NOTIFICATION_ADAPTER", "webhook"},
-      {"PROBE_PATH", path},
-      {"PROBE_REPORT", Jason.encode!(report)}
-    ]
-
-    {output, status} = launch(database, path, code, extra, ["--no-start"])
-    assert status == 0, output
+    boot(database, path, ":ok")
+    extra = [{"PROBE_REPORT", Jason.encode!(report)}]
     assert {:error, :stale_notification_config} = Fixtures.ingest(report)
 
     retry = """
@@ -145,8 +128,7 @@ defmodule NotificationRestart do
     true = status in ["current","duplicate"]
     """
 
-    {output, status} = launch(database, path, code <> retry, extra, ["--no-start"])
-    assert status == 0, output
+    boot(database, path, retry, extra)
 
     [[id]] =
       Repo.query!("SELECT id::text FROM notification_events WHERE replay_key=$1", [report["id"]]).rows

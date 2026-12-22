@@ -77,7 +77,7 @@ defmodule Mondek.NotificationDestinationsTest do
           %{"revision" => 1.5},
           %{"revision" => 9_223_372_036_854_775_808},
           %{"active" => []},
-          %{"active" => ["email", "previous-hook"]},
+          %{"active" => ["email", "email"]},
           %{"active" => ["unknown"]},
           %{"extra" => "private-value"},
           %{"destinations" => [@mail, %{@hook | "id" => "email"}]},

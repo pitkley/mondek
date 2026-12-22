@@ -165,7 +165,7 @@ defmodule NotificationUpgrade do
       )
 
       File.chmod!(path, 0o600)
-      config = Mondek.NotificationDestinations.load!(path, nil, :qualification)
+      config = Mondek.NotificationDestinations.load!(path)
       Application.put_env(:mondek, :notification_destinations, config)
       Application.put_env(:mondek, :notification_adapter, :smtp)
     after

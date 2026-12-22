@@ -39,8 +39,7 @@ defmodule Mondek.NotificationFanoutTest do
 
     File.write!(path, Jason.encode!(%{active: ~w(mail hook), revision: 1, destinations: entries}))
     File.chmod!(path, 0o600)
-    assert_raise ArgumentError, fn -> NotificationDestinations.load!(path) end
-    config = NotificationDestinations.load!(path, nil, :qualification)
+    config = NotificationDestinations.load!(path)
     original = Application.fetch_env(:mondek, :notification_destinations)
 
     on_exit(fn ->

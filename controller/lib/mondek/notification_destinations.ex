@@ -45,11 +45,7 @@ defmodule Mondek.NotificationDestinations do
       end
   end
 
-  def load!(path, group_id \\ nil), do: load!(path, group_id, :production)
-
-  # Runtime configuration never opts into multi-destination qualification.
-  @doc false
-  def load!(path, group_id, mode) do
+  def load!(path, group_id \\ nil) do
     raw =
       path
       |> WebhookNotification.read_private_file!(group_id)
@@ -58,7 +54,6 @@ defmodule Mondek.NotificationDestinations do
 
     %{"revision" => revision, "active" => selected, "destinations" => entries} = raw
     true = is_list(selected) and length(selected) in 1..16
-    true = mode == :qualification or length(selected) == 1
     [active | _] = ids = Enum.sort(selected)
     true = ids == Enum.uniq(ids)
     true = map_size(raw) == 3 and revision in 1..9_223_372_036_854_775_807
@@ -90,7 +85,7 @@ defmodule Mondek.NotificationDestinations do
   rescue
     _ ->
       raise ArgumentError,
-            "Invalid notification configuration. Check private file permissions, revision, exactly one active ID, unique IDs and endpoints, and transport settings"
+            "Invalid notification configuration. Check private file permissions, revision, one to sixteen distinct active IDs, unique IDs and endpoints, and transport settings"
   end
 
   # Reject duplicate JSON properties before decoding into maps loses the
