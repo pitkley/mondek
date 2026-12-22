@@ -62,6 +62,14 @@ defmodule Mondek.NotificationUrgency do
     end)
   end
 
+  def warnings(%{"warn" => %{urgency: "immediate"}, "crit" => %{urgency: crit}})
+      when crit != "immediate",
+      do: [
+        "WARN is Immediate but CRIT is #{crit}. A failed WARN page may stop retrying on escalation."
+      ]
+
+  def warnings(_), do: []
+
   def loss(nil, _, _), do: :installation
 
   def loss(%__MODULE__{} = project, fact, recipient) do
@@ -113,16 +121,20 @@ defmodule Mondek.NotificationUrgency do
     {{loss_scope!(rule), "loss", recipient}, rule}
   end
 
+  # As in Protocol, exclude raw 16-byte values accepted by Ecto.UUID.cast/1.
+  def runner_id!(value) do
+    with <<_::binary-size(36)>> = id <- value,
+         {:ok, uuid} <- Ecto.UUID.cast(id) do
+      uuid
+    else
+      _ -> invalid!("Expected runner_id to be a runner installation UUID")
+    end
+  end
+
   defp loss_scope!(rule) do
     case Map.keys(Map.take(rule, ~w(runner_id coverage_source_id))) do
       ["runner_id"] ->
-        # As in Protocol, exclude raw 16-byte values accepted by Ecto.UUID.cast/1.
-        with <<_::binary-size(36)>> = id <- rule["runner_id"],
-             {:ok, uuid} <- Ecto.UUID.cast(id) do
-          {:loss, "runner_id", uuid}
-        else
-          _ -> invalid!("Expected runner_id to be a runner installation UUID")
-        end
+        {:loss, "runner_id", runner_id!(rule["runner_id"])}
 
       ["coverage_source_id"] ->
         {:loss, "coverage_source_id", identity!(rule, "coverage_source_id")}

@@ -1,0 +1,209 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationRoutingPreviewTest do
+  use ExUnit.Case, async: true
+  alias Mondek.{NotificationProject, NotificationRoutingPreview}
+
+  @runner "41c9ee22-9179-4ba5-a6c8-d762673b5eda"
+  @pair %{"kind" => "health", "runner_id" => @runner, "source_id" => "database"}
+  @selector Map.merge(@pair, %{
+              "check_key" => "backup.prod",
+              "output_key" => "restore",
+              "condition_namespace" => "infra",
+              "condition_key" => "risk",
+              "environment" => "prod",
+              "target_kind" => "host",
+              "target_key" => "server"
+            })
+  @scope %{id: "output:example", selector: @selector, open: nil, impacts: []}
+  @page %{
+    "id" => "page",
+    "priority" => 1,
+    "recipient" => "ops",
+    "match" => %{"kind" => "health", "urgency" => "immediate"},
+    "destinations" => ["pager"]
+  }
+  @mapping %{"id" => "database", "recipient" => "ops", "match" => @pair}
+  @manifest %{
+    "version" => 1,
+    "defaults" => %{"warn" => "routine", "crit" => "immediate"},
+    "recipients" => [
+      %{
+        "id" => "ops",
+        "fallback" => "mail",
+        "destinations" => ~w(mail pager),
+        "interrupting" => ["pager"]
+      },
+      %{"id" => "other", "fallback" => "other", "destinations" => ["other"]}
+    ],
+    "operator" => %{"recipient" => "ops", "destination" => "mail"},
+    "mappings" => [@mapping],
+    "routes" => [@page]
+  }
+
+  defp review(changes, scopes \\ [@scope], page \\ 1) do
+    project = NotificationProject.compile!(Map.merge(@manifest, changes))
+    NotificationRoutingPreview.evaluate(project, scopes, MapSet.new(~w(mail pager other)), page)
+  end
+
+  test "copying source, target or condition grants no visibility to a new publisher" do
+    other = %{
+      @scope
+      | id: "output:other",
+        selector: %{@selector | "source_id" => "private-source"},
+        impacts: ["private-impact"]
+    }
+
+    impersonator = %{
+      @scope
+      | id: "output:new",
+        selector: %{@selector | "runner_id" => Ecto.UUID.generate()}
+    }
+
+    result = review(%{}, [other, @scope, impersonator])
+    assert result.blocked == 2
+    assert result.missed_immediate == 2
+
+    assert [%{actions: []}, %{actions: allowed, excluded_recipients: ["other"]}, %{actions: []}] =
+             result.rows
+
+    assert allowed == hd(review(%{}).rows).actions
+    assert Enum.all?(allowed, &(&1.evidence_scope == @scope.id))
+    refute Jason.encode!(allowed) =~ "private"
+    assert Enum.all?(allowed, &(&1.recipient == "ops"))
+  end
+
+  test "overlapping mappings select one action per recipient and no global fallback" do
+    second = %{@mapping | "id" => "second", "recipient" => "other"}
+    repeat = %{@mapping | "id" => "narrow", "match" => Map.put(@pair, "check_key", "backup.prod")}
+    route = %{@page | "match" => %{"kind" => "health"}}
+
+    result =
+      review(%{"mappings" => [second, repeat, @mapping], "routes" => [route], "defaults" => %{}})
+
+    assert [row] = result.rows
+    assert length(row.actions) == 4
+
+    for action <- row.actions do
+      assert action.destinations == if(action.recipient == "ops", do: ["mail"], else: ["other"])
+      assert action.held_destinations == []
+      assert action.recovery_if_attempted == action.destinations
+      refute action.exact_case_eligible
+      assert is_nil(action.rule_id)
+    end
+  end
+
+  test "inventory diagnostics separate future, qualified impact, shadowed and winning rules across pages" do
+    future = %{@mapping | "id" => "later", "match" => Map.put(@pair, "check_key", "later")}
+
+    impact = %{
+      @page
+      | "id" => "impact",
+        "priority" => 5,
+        "match" => Map.merge(@selector, %{"impact_key" => "last-copy", "severity" => "WARN"})
+    }
+
+    lower = %{@page | "priority" => 0, "id" => "low"}
+
+    absent = %{
+      @page
+      | "id" => "absent",
+        "priority" => 20,
+        "match" => %{"kind" => "health", "check_key" => "later"}
+    }
+
+    override = %{
+      "id" => "typo",
+      "source_id" => "database",
+      "check_key" => "backup.prod",
+      "output_key" => "restor",
+      "priority" => 1,
+      "crit" => "routine"
+    }
+
+    policy = %{
+      "mappings" => [future, @mapping],
+      "routes" => [impact, lower, @page, absent],
+      "overrides" => [override]
+    }
+
+    result = review(policy)
+
+    assert %{
+             "later" => "no_inventory",
+             "absent" => "no_inventory",
+             "typo" => "no_inventory",
+             "impact" => "pending_impact",
+             "low" => "lower_priority",
+             "page" => "matched"
+           } =
+             Map.new(result.rules, &{&1.id, &1.status})
+
+    assert Enum.any?(
+             hd(result.rows).actions,
+             &(&1.hypothetical_impact and &1.rule_id == "impact" and &1.destinations == ["pager"])
+           )
+
+    later = %{@scope | id: "output:later", selector: %{@selector | "check_key" => "later"}}
+    scopes = for(i <- 1..10, do: %{@scope | id: "output:#{i}", impacts: ["last-copy"]}) ++ [later]
+    second = review(policy, scopes, 2)
+    assert [%{scope: "output:later"}] = second.rows
+
+    assert Enum.all?(
+             Enum.filter(second.rules, &(&1.id in ~w(later absent impact))),
+             &(&1.status == "matched")
+           )
+
+    assert second.rules == review(policy, scopes, 1).rules
+  end
+
+  test "escalation that drops the page warns in inventory review" do
+    assert [%{warnings: [warning]}] = review(%{"defaults" => %{"warn" => "immediate"}}).rows
+    assert warning =~ "CRIT is unspecified"
+  end
+
+  test "winning ties block, including future overlap, but fully shadowed ties do not" do
+    tied = %{@page | "id" => "tied", "match" => Map.put(@page["match"], "environment", "prod")}
+    conflict = review(%{"routes" => [tied, @page]})
+    assert conflict.conflicts == [["page", "tied"]]
+    assert [%{actions: [_, %{status: "blocked", reason: "route_tie"}]}] = conflict.rows
+    assert review(%{"routes" => [tied, @page]}, []).conflicts == conflict.conflicts
+    higher = %{@page | "id" => "first", "priority" => 5}
+    assert review(%{"routes" => [tied, @page, higher]}).conflicts == []
+    disjoint = put_in(tied, ["match", "urgency"], "routine")
+    assert review(%{"routes" => [disjoint, @page]}).conflicts == []
+  end
+
+  test "loss scopes do not inherit health authority or health urgency" do
+    loss = %{"kind" => "coverage", "coverage_source_id" => "database"}
+    scope = %{@scope | selector: loss, id: "coverage:database"}
+    assert [%{reason: "unmapped"}] = review(%{}, [scope]).rows
+
+    override = %{
+      "id" => "coverage-rule",
+      "coverage_source_id" => "database",
+      "priority" => 1,
+      "recipient" => "other",
+      "loss" => "routine"
+    }
+
+    report = review(%{"loss_overrides" => [override]}, [scope])
+    assert List.last(report.rules).status == "no_authorized_match"
+    mapping = %{@mapping | "match" => loss}
+
+    assert [%{actions: [%{preference: %{urgency: "unspecified"}, destinations: ["mail"]}]}] =
+             review(%{"mappings" => [mapping]}, [scope]).rows
+  end
+
+  test "missing interrupt paths block and bounded destination ownership prevents expansion" do
+    for routes <- [[], [%{@page | "destinations" => ["mail"]}]] do
+      result = review(%{"routes" => routes})
+      assert result.missed_immediate == 1
+      assert [%{actions: [_, %{destinations: [], status: "blocked"}]}] = result.rows
+    end
+
+    destinations = ["mail", "pager" | Enum.map(1..14, &to_string/1)]
+    oversized = put_in(@manifest, ["recipients", Access.at(0), "destinations"], destinations)
+    assert_raise ArgumentError, ~r/exceeds 16/, fn -> review(oversized) end
+  end
+end
