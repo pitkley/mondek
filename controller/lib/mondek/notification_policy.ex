@@ -60,7 +60,6 @@ defmodule Mondek.NotificationPolicy do
 
       exclusive(fn ->
         NotificationProjectPreview.verify!(manifest, review_token, mounted)
-        if Map.has_key?(project.recipients, "default"), do: Repo.rollback(:reserved_recipient)
 
         case snapshot!(expected_revision) do
           %{manifest: ^manifest, endpoints: ^endpoints} ->

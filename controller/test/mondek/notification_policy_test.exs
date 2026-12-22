@@ -63,6 +63,13 @@ defmodule Mondek.NotificationPolicyTest do
     NotificationPolicy.install(project, preview.review_token, preview.revision, "operator")
   end
 
+  test "preview rejects the reserved native recipient before installation" do
+    assert {:error, {:invalid, message}} =
+             NotificationProjectPreview.review(%{"manifest" => manifest("default")})
+
+    assert message =~ "reserved"
+  end
+
   test "concurrent installs pin one immutable revision without changing activation or sending" do
     generation = Application.fetch_env!(:mondek, :notification_generation)
     policy = manifest()
