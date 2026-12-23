@@ -112,6 +112,58 @@ defmodule Mondek.SMTPNotificationTest do
     Application.put_env(:mondek, :smtp, mailboxes[definitions[active].to])
   end
 
+  test "named SMTP sends only the admitted document with stable identity" do
+    relay = receiver()
+    destinations("ops", [{"ops", config(relay.smtp_port)}])
+    target = Delivery.named_target("ops")
+
+    selector = %{
+      "kind" => "health",
+      "runner_id" => Ecto.UUID.generate(),
+      "source_id" => "source",
+      "check_key" => "disk",
+      "output_key" => "free"
+    }
+
+    id = "output:" <> Ecto.UUID.generate()
+
+    fact = %{
+      "id" => "fact",
+      "severity" => "WARN",
+      "supporters" => [%{"id" => id, "selector" => selector}]
+    }
+
+    action = %{
+      "fact_id" => "fact",
+      "recipient" => "ops",
+      "status" => "direct",
+      "supporter_ids" => [id]
+    }
+
+    assert {:ok, body, manifest} =
+             Mondek.NotificationProjection.project(
+               %{"purpose" => "firing", "facts" => [fact]},
+               action
+             )
+
+    bytes = Mondek.NotificationProjection.body(body)
+
+    row =
+      Map.merge(target, %{
+        id: Ecto.UUID.generate(),
+        inserted_at: at(),
+        projection: %{"body" => body, "manifest" => manifest}
+      })
+
+    assert {:error, :unsafe_projection} = Delivery.deliver_projection(row, bytes <> " ")
+    for _ <- 1..2, do: assert({:ok, :smtp} = Delivery.deliver_projection(row, bytes))
+    assert [a, b] = request(relay, "/records")
+    assert a["occurrence_id"] == row.id
+    assert a["subject"] == "[Mondek] firing WARN"
+    assert a["body"] == b["body"]
+    assert Jason.decode!(a["body"]) == body
+  end
+
   test "synthetic receiver test uses only the chosen relay and carries no incident data" do
     Repo.delete_all(Mondek.NotificationTests)
     on_exit(fn -> Repo.delete_all(Mondek.NotificationTests) end)

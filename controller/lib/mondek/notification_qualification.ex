@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationQualification do
   @moduledoc """
-  Manual receiver qualification on isolated installations. No scheduler,
-  public apply operation or live transport calls this module. The only
+  Recipient qualification for manual exercises and reviewed delivery jobs.
+  Only work pinned to a live policy can enqueue transport. The only
   deliverable bytes are returned after the admission transaction commits.
   """
   import Ecto.Query
@@ -19,6 +19,7 @@ defmodule Mondek.NotificationQualification do
     NotificationDecision,
     NotificationDecisionControls,
     NotificationDelivery,
+    NotificationMisses,
     NotificationObligation,
     NotificationOwnership,
     NotificationPolicy,
@@ -44,6 +45,110 @@ defmodule Mondek.NotificationQualification do
     do: Mondek.MonitoringQualification.stage(event_id, &transaction/4, &stage_locked/1)
 
   def admit(id), do: message(id, &admission/1)
+
+  def admit_routed(id) do
+    message(id, fn c ->
+      p = c.row.projection
+
+      unless NotificationPolicy.live?(p["revision"]) and NotificationPolicy.live?(),
+        do: Repo.rollback(:inactive_route)
+
+      # A reviewed replacement may win the owner lock after the worker
+      # looked up the latest version. Keep its only job alive in that case.
+      if NotificationObligation.current?(c.row), do: admission(c), else: :replaced
+    end)
+  end
+
+  @doc "Review or release one missed fact at a single currently authorized receiver."
+  def release(item, actor) do
+    NotificationPolicy.validate_actor!(actor)
+
+    transaction(item["id"], nil, fn c ->
+      unless c.live, do: Repo.rollback(:inactive_route)
+      fact = item["fact"]
+      recipient = item["recipient"]
+      destination = item["destination"]
+
+      unless NotificationMisses.pending?(c.id, fact, recipient, destination),
+        do: Repo.rollback(:not_pending)
+
+      available =
+        for {id, key} <- c.current.endpoints, c.endpoints[id] == key, into: MapSet.new(), do: id
+
+      current =
+        %{
+          c
+          | project: c.active,
+            pinned: c.current,
+            revision: c.current.revision,
+            available: available
+        }
+        |> Map.delete(:actions)
+
+      choices = actions(current)
+
+      action =
+        Enum.find(choices, &(&1["recipient"] == recipient and &1["fact_id"] == fact))
+
+      status =
+        cond do
+          c.done or c.terminal or fact in c.restored ->
+            "ended"
+
+          is_nil(action) or action["status"] != "direct" or
+              destination not in action["destinations"] ->
+            "ineligible"
+
+          true ->
+            "eligible"
+        end
+
+      revisions = if status == "eligible", do: review_revisions(c)
+
+      claim =
+        :crypto.hash(
+          :sha256,
+          :erlang.term_to_binary(
+            {c.id, fact, recipient, destination, c.current.revision, revisions, status, action},
+            [:deterministic]
+          )
+        )
+
+      case item["review_token"] do
+        nil ->
+          %{
+            status: status,
+            review_token: Phoenix.Token.sign(MondekWeb.Endpoint, "route-release", claim)
+          }
+
+        token ->
+          if Phoenix.Token.verify(MondekWeb.Endpoint, "route-release", token, max_age: 300) !=
+               {:ok, claim} do
+            NotificationMisses.record(c, item, actor, "stale", nil, choices)
+          else
+            row =
+              if status == "eligible" do
+                current = with_restored_support(current)
+
+                case opening(current, action, destination) do
+                  {p, target} -> reserve(current, {Map.put(p, "released_by", actor), target})
+                  nil -> nil
+                end
+              end
+
+            outcome =
+              cond do
+                row -> "reserved"
+                status == "eligible" -> "covered"
+                true -> status
+              end
+
+            NotificationMisses.record(c, item, actor, outcome, row, choices)
+          end
+      end
+    end)
+  end
+
   def review(id), do: message(id, fn c -> Map.take(preview(c), [:token, :warning]) end)
 
   def replace(id, token, actor) do
@@ -127,6 +232,9 @@ defmodule Mondek.NotificationQualification do
                  do: name
 
            state = %{
+             live:
+               not is_nil(current) and NotificationPolicy.live?(revision) and
+                 NotificationPolicy.live?(current.revision),
              id: event,
              kind: kind,
              owner: owner,
@@ -161,7 +269,7 @@ defmodule Mondek.NotificationQualification do
   # its fact and endpoint, not the set of members present on its first attempt.
   defp refresh_support(
          %Mondek.ConditionIncident{status: "open", id: owner},
-         %Occurrence{projection: %{"purpose" => "failure"}},
+         %Occurrence{projection: %{"purpose" => "failure"} = p},
          original
        ) do
     case Repo.query!(
@@ -172,8 +280,12 @@ defmodule Mondek.NotificationQualification do
            """,
            [Ecto.UUID.dump!(owner)]
          ).rows do
-      [[event, evidence, revision]] -> {event, evidence, revision}
-      [] -> original
+      [[event, evidence, revision]] ->
+        revision = if p["released_by"] && event == p["event"], do: p["revision"], else: revision
+        {event, evidence, revision}
+
+      [] ->
+        original
     end
   end
 
@@ -198,6 +310,7 @@ defmodule Mondek.NotificationQualification do
 
   defp stage_locked(c) do
     boundary = c.evidence["boundary"] || %{}
+    if c.live, do: NotificationMisses.close(c)
 
     if c.kind != "monitoring" do
       Repo.query!("DELETE FROM notification_projection_issues WHERE event_id=$1", [
@@ -231,7 +344,21 @@ defmodule Mondek.NotificationQualification do
             true -> []
           end
 
-        direct = openings(c) |> Enum.reject(&is_nil/1) |> Enum.map(&reserve(c, &1))
+        c = if c.live, do: Map.put(c, :actions, actions(c)), else: c
+
+        misses =
+          if c.live and not c.done, do: NotificationMisses.track(c, c.actions), else: MapSet.new()
+
+        candidates =
+          for {p, target} <- openings(c),
+              [p["fact"], p["recipient"]] not in misses,
+              [p["fact"], "*"] not in misses,
+              do: {p, target}
+
+        direct =
+          if c.live and c.kind == "monitoring",
+            do: Mondek.MonitoringQualification.reserve_page(c, candidates),
+            else: Enum.map(candidates, &reserve(c, &1))
 
         Enum.reject(closed ++ direct, &is_nil/1) |> Enum.uniq_by(& &1.id)
     end
@@ -453,6 +580,7 @@ defmodule Mondek.NotificationQualification do
           "episode" => episode,
           "manifest" => manifest,
           "body" => body,
+          "delivery_class" => if(level == "immediate", do: "immediate", else: "routine"),
           "protected" => a["protected"],
           "exact_case_eligible" => a["exact_case_eligible"]
         }
@@ -626,7 +754,8 @@ defmodule Mondek.NotificationQualification do
 
   defp covered?(_, _), do: false
 
-  defp insert(c, p, target, prior) do
+  @doc false
+  def build(c, p, target, prior) do
     id = Ecto.UUID.generate()
 
     kind =
@@ -643,7 +772,7 @@ defmodule Mondek.NotificationQualification do
             else: "firing"
       end
 
-    attrs = %Occurrence{
+    %Occurrence{
       id: id,
       projection: p,
       destination: target.destination,
@@ -659,8 +788,15 @@ defmodule Mondek.NotificationQualification do
       message_version: if(prior, do: prior.message_version + 1, else: 1),
       transport_expires_at: prior && prior.transport_expires_at
     }
+  end
 
-    row = Repo.insert!(attrs)
+  defp insert(c, p, target, prior) do
+    row = Repo.insert!(build(c, p, target, prior))
+
+    if is_nil(prior) and c.live and
+         (p["revision"] == c.revision or NotificationPolicy.live?(p["revision"])) do
+      Mondek.RoutedNotificationWorker.enqueue!(row)
+    end
 
     if c.kind == "monitoring" and p["purpose"] == "failure",
       do: Mondek.MonitoringMembership.link!(row.id, [p["fact"]])
@@ -774,6 +910,11 @@ defmodule Mondek.NotificationQualification do
           "resolved_ids" => if(ids != :all, do: ids),
           "incident" => o.incident_id,
           "temporary_revision" => c.evidence["revision"],
+          "delivery_class" =>
+            if(Enum.any?(versions, &(&1.projection["delivery_class"] == "immediate")),
+              do: "immediate",
+              else: "routine"
+            ),
           "exact_case_eligible" => false
         })
 

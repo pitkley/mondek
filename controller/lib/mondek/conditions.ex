@@ -409,7 +409,9 @@ defmodule Mondek.Conditions do
     # A pause stops legacy requests. Comparison still needs the transition
     # to distinguish a recovery and recurrence between two admissions.
     outcomes =
-      if NotificationDelivery.enabled?(), do: request_facts!(group, members, facts, at), else: []
+      if NotificationDelivery.enabled?() and not Mondek.NotificationPolicy.live?(),
+        do: request_facts!(group, members, facts, at),
+        else: []
 
     # Inventory retirement has no observation. A support set may recur
     # across retirements, so include the IDs of all ended contributions.

@@ -1058,6 +1058,16 @@ defmodule Mondek.Monitoring do
           mode
         )
 
+      routed = (not is_nil(native_kind) or is_map(deferred)) and Mondek.NotificationPolicy.live?()
+      # Legacy attempts keep their own terminal debt across adoption.
+      plans =
+        if routed,
+          do:
+            Enum.filter(plans, fn {_, notice, _, _} ->
+              notice in ["resolved", "flapping_recovery"]
+            end),
+          else: plans
+
       work =
         for {owner, notice, flap, target} <- plans do
           message = occurrence(owner, notice, o, at, flap, target)
@@ -1090,6 +1100,18 @@ defmodule Mondek.Monitoring do
       }
 
       cond do
+        routed and current == [] ->
+          target = Mondek.NotificationDelivery.active_target()
+
+          Mondek.NotificationEvent.record!(
+            "individual",
+            stream.id,
+            o.id,
+            at,
+            [{target, :skipped, "routed", "observation:" <> o.id, nil}],
+            transition
+          )
+
         current != [] or native_kind == "flapping_recovery" ->
           record_delivery_event(stream.id, o.id, at, current, originals, transition)
 

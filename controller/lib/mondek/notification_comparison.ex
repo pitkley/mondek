@@ -209,6 +209,11 @@ defmodule Mondek.NotificationComparison do
                 Enum.min([DateTime.add(at, 300) | deadlines], DateTime)
               end
 
+            if signature != prior and NotificationPolicy.live?(revision) and
+                 NotificationPolicy.live?(checked) do
+              Mondek.NotificationStagingWorker.enqueue!(Ecto.UUID.load!(event))
+            end
+
             if signature == prior and not first? do
               Repo.query!(
                 "UPDATE notification_decision_work SET lease=NULL,job_id=NULL,due_at=$2,evaluated_at=$3 WHERE event_id=$1",

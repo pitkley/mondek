@@ -1,0 +1,330 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.RoutedNotificationWorkerTest do
+  use Mondek.DataCase, async: false
+
+  alias Mondek.{
+    NotificationFanout,
+    NotificationComparisonFixture,
+    NotificationPolicy,
+    NotificationProjectPreview,
+    NotificationStagingWorker,
+    NotificationRestrictions,
+    NotificationTransactions,
+    RoutedNotificationWorker
+  }
+
+  @moduletag :tmp_dir
+
+  def init(owner), do: owner
+
+  def call(conn, owner) do
+    {:ok, bytes, conn} = Plug.Conn.read_body(conn)
+    [id] = Plug.Conn.get_req_header(conn, "x-mondek-occurrence")
+    attempt = Repo.get_by(Attempt, occurrence_id: id, status: "started") || %{id: nil}
+
+    send(
+      owner,
+      {:request, id, conn.request_path, Jason.decode!(bytes), attempt.id,
+       NotificationTransactions.status()}
+    )
+
+    Plug.Conn.send_resp(conn, if(conn.request_path == "/b", do: 503, else: 204), "")
+  end
+
+  setup %{tmp_dir: dir} do
+    pid = start_supervised!({Bandit, plug: {__MODULE__, self()}, port: 0, ip: {127, 0, 0, 1}})
+    {:ok, {_, port}} = ThousandIsland.listener_info(pid)
+    NotificationFanout.configure(dir, "http://127.0.0.1:#{port}")
+    connect()
+    NotificationComparisonFixture.install!()
+    original = Application.fetch_env(:mondek, :routed_notifications)
+
+    on_exit(fn ->
+      case original do
+        :error -> Application.delete_env(:mondek, :routed_notifications)
+        {:ok, value} -> Application.put_env(:mondek, :routed_notifications, value)
+      end
+
+      NotificationTransactions.reserve(false)
+    end)
+
+    manifest = NotificationPolicy.snapshot!(1).manifest
+    {:ok, preview} = NotificationProjectPreview.review(%{"manifest" => manifest})
+    %{manifest: manifest, token: preview.review_token}
+  end
+
+  defp activate(ctx) do
+    Application.put_env(:mondek, :routed_notifications, true)
+
+    assert {:ok, 2} =
+             NotificationPolicy.install(ctx.manifest, ctx.token, 1, "operator", live: true)
+
+    assert NotificationPolicy.live?()
+  end
+
+  defp jobs(worker) do
+    Repo.all(from j in Oban.Job, where: j.worker == ^inspect(worker), order_by: j.id)
+  end
+
+  defp stage do
+    job = List.last(jobs(NotificationStagingWorker))
+    assert :ok = NotificationStagingWorker.perform(job)
+    assert :ok = NotificationStagingWorker.perform(job)
+    jobs(RoutedNotificationWorker)
+  end
+
+  test "operator summary coalesces changes and discloses only count and path", ctx do
+    activate(ctx)
+    file = Application.fetch_env!(:mondek, :notification_destinations)
+
+    Application.put_env(:mondek, :notification_destinations, %{
+      file
+      | destinations: Map.delete(file.destinations, "b")
+    })
+
+    alias Mondek.NotificationRoutingHealth
+    Repo.query!("UPDATE notification_routing_health SET state='{}'")
+    on_exit(fn -> Repo.query!("UPDATE notification_routing_health SET state='{}'") end)
+    assert :ok = NotificationRoutingHealth.perform(nil)
+    assert %{count: count, status: "pending"} = NotificationRoutingHealth.status()
+    assert count > 0
+    refute_receive {:request, _, _, _, _, _}
+    Repo.query!("UPDATE notification_routing_health SET state=jsonb_set(state,'{due}','0')")
+    assert :ok = NotificationRoutingHealth.perform(nil)
+    assert_receive {:request, _, "/a", body, nil, _}
+    assert body == %{"count" => count, "kind" => "routing_issues", "path" => "/notifications"}
+    assert :ok = NotificationRoutingHealth.perform(nil)
+    assert NotificationRoutingHealth.status().status == "accepted"
+    refute_receive {:request, _, _, _, _, _}
+    Application.put_env(:mondek, :notification_destinations, file)
+    assert :ok = NotificationRoutingHealth.perform(nil)
+    assert NotificationRoutingHealth.status().status == "clear"
+  end
+
+  test "urgent exceptions reset only after fifteen clear minutes" do
+    alias Mondek.NotificationRoutingHealth, as: H
+    current = %{"last_sent" => 100, "sent" => %{"a" => true}, "seen" => ["a"]}
+    assert H.reconcile(current, %{"a" => true, "b" => false}, 110)["due"] == 3700
+    assert H.reconcile(current, %{"b" => true}, 110)["due"] == 140
+    cleared = H.reconcile(current, %{}, 120)
+    assert H.reconcile(cleared, %{"a" => true}, 1019)["due"] == nil
+    assert H.reconcile(cleared, %{"a" => true}, 1020)["due"] == 1050
+    assert H.reconcile(H.reconcile(current, %{"b" => true}, 110), %{}, 125)["due"] == nil
+  end
+
+  test "validate file checks operator and recipient identities even for inactive destinations",
+       ctx do
+    activate(ctx)
+    file = Application.fetch_env!(:mondek, :notification_destinations)
+    assert {:ok, _} = Mondek.NotificationActivation.preview(file)
+
+    for id <- ["a", "b"] do
+      candidate = %{
+        file
+        | revision: file.revision + 1,
+          destinations: Map.delete(file.destinations, id),
+          active_ids: ["c"]
+      }
+
+      assert {:error, reason} = Mondek.NotificationActivation.preview(candidate)
+      assert reason =~ "reviewed route"
+    end
+  end
+
+  test "a missed fact can be released independently to each reviewed endpoint", ctx do
+    manifest =
+      ctx.manifest
+      |> update_in(
+        ["recipients", Access.at(1)],
+        &Map.merge(&1, %{"destinations" => ["b", "c"], "interrupting" => ["b", "c"]})
+      )
+      |> put_in(["routes", Access.at(1), "destinations"], ["b", "c"])
+
+    {:ok, %{valid: true} = review} = NotificationProjectPreview.review(%{"manifest" => manifest})
+    activate(%{ctx | manifest: manifest, token: review.review_token})
+    file = Application.fetch_env!(:mondek, :notification_destinations)
+    ingest(measurement("CRIT"))
+
+    Application.put_env(:mondek, :notification_destinations, %{
+      file
+      | destinations: Map.drop(file.destinations, ["b", "c"])
+    })
+
+    assert [_] = stage()
+    Application.put_env(:mondek, :notification_destinations, file)
+    alias Mondek.NotificationQualification, as: Q
+
+    for dest <- ["b", "c"] do
+      assert [miss] = Mondek.NotificationMisses.list(1)
+
+      item = %{
+        "id" => miss.event,
+        "fact" => miss.fact,
+        "recipient" => miss.recipient,
+        "destination" => dest
+      }
+
+      assert {:ok, %{status: "eligible", review_token: token}} = Q.release(item, "operator")
+
+      assert {:ok, %{status: "reserved"}} =
+               Q.release(Map.put(item, "review_token", token), "operator")
+
+      assert {:error, :not_pending} = Q.release(item, "operator")
+    end
+
+    assert [] = Mondek.NotificationMisses.list(1)
+    assert [_, _, _] = jobs(RoutedNotificationWorker)
+  end
+
+  test "an unqueued miss needs explicit release after the destination returns", ctx do
+    activate(ctx)
+    file = Application.fetch_env!(:mondek, :notification_destinations)
+    ingest(measurement("CRIT"))
+
+    Application.put_env(:mondek, :notification_destinations, %{
+      file
+      | destinations: Map.delete(file.destinations, "b")
+    })
+
+    assert [_] = stage()
+    Application.put_env(:mondek, :notification_destinations, file)
+    assert [_] = stage()
+    assert [miss] = Mondek.NotificationMisses.list(1)
+    assert miss.immediate
+
+    item = %{
+      "id" => miss.event,
+      "fact" => miss.fact,
+      "recipient" => miss.recipient,
+      "destination" => "b"
+    }
+
+    alias Mondek.NotificationQualification, as: Q
+    assert {:ok, %{status: "eligible", review_token: token}} = Q.release(item, "operator")
+    i = Repo.one!(Incident)
+
+    for mode <- ["until_incident_ends", "end"] do
+      current = Repo.reload!(i)
+
+      assert {:ok, _} =
+               Monitoring.acknowledge(
+                 i.id,
+                 %{
+                   "mode" => mode,
+                   "revision" => current.acknowledgement_revision,
+                   "attention_revision" => current.attention_revision
+                 },
+                 "Investigating",
+                 at()
+               )
+    end
+
+    assert {:ok, %{status: "stale"}} = Q.release(Map.put(item, "review_token", token), "operator")
+    assert [_] = jobs(RoutedNotificationWorker)
+    assert {:ok, %{review_token: fresh}} = Q.release(item, "operator")
+    selected = Map.put(item, "review_token", fresh)
+    assert {:ok, %{status: "reserved", id: id}} = Q.release(selected, "operator")
+    assert {:error, :not_pending} = Q.release(selected, "operator")
+    assert [_, job] = jobs(RoutedNotificationWorker)
+    assert job.args["occurrence_id"] == id
+    assert {:snooze, _} = RoutedNotificationWorker.perform(job)
+    assert_receive {:request, ^id, "/b", _, _, _}
+  end
+
+  test "a comparison revision alone never selects the new worker", ctx do
+    assert {:error, :live_disabled} =
+             NotificationPolicy.install(ctx.manifest, ctx.token, 1, "operator", live: true)
+
+    ingest(measurement("CRIT"))
+    assert length(jobs(Mondek.NotificationWorker)) == 2
+    assert jobs(NotificationStagingWorker) == []
+    assert jobs(RoutedNotificationWorker) == []
+  end
+
+  test "a live revision selects only routed deliveries and closes each attempted endpoint once",
+       ctx do
+    activate(ctx)
+    assert disposition(ingest(measurement("CRIT"))) == "current"
+    assert jobs(Mondek.NotificationWorker) == []
+    assert [a, b] = stage()
+    assert a.queue =~ "notification_immediate"
+    assert b.queue =~ "notification_immediate"
+    id = a.args["occurrence_id"]
+    assert :ok = RoutedNotificationWorker.perform(a)
+
+    assert_receive {:request, ^id, "/a", %{"health" => "CRIT", "count" => 1} = body, attempt,
+                    %{routine: 0}}
+
+    assert Repo.get!(Attempt, attempt).status == "accepted"
+    assert Repo.get!(Occurrence, id).projection["body"] == body
+    assert :ok = RoutedNotificationWorker.perform(a)
+    refute_receive {:request, ^id, _, _, _, _}
+    assert {:snooze, _} = RoutedNotificationWorker.perform(b)
+    assert_receive {:request, _, "/b", _, failed, _}
+    assert Repo.get!(Attempt, failed).status == "failed_or_ambiguous"
+    ingest(measurement("OK", 2))
+    assert [_, _, close_a, close_b] = stage()
+    assert close_a.queue =~ "notification_immediate"
+    assert close_b.queue =~ "notification_immediate"
+
+    for job <- [close_a, close_b] do
+      RoutedNotificationWorker.perform(job)
+      assert_receive {:request, _, _, %{"kind" => "resolved"}, _, _}
+    end
+
+    assert Repo.aggregate(Attempt, :count) == 4
+    assert jobs(Mondek.NotificationWorker) == []
+  end
+
+  test "transport backoff follows spent credits across Oban snoozes", ctx do
+    activate(ctx)
+    ingest(measurement("CRIT"))
+    [_, job] = stage()
+    assert {:snooze, 30} = RoutedNotificationWorker.perform(job)
+    assert {:snooze, 60} = RoutedNotificationWorker.perform(job)
+  end
+
+  test "first comparison catches eligibility restored after initial staging", ctx do
+    activate(ctx)
+    ingest(measurement("CRIT"))
+    i = Repo.one!(Incident)
+
+    for mode <- ["until_incident_ends", "end"] do
+      current = Repo.reload!(i)
+
+      assert {:ok, _} =
+               Monitoring.acknowledge(
+                 i.id,
+                 %{
+                   "mode" => mode,
+                   "revision" => current.acknowledgement_revision,
+                   "attention_revision" => current.attention_revision
+                 },
+                 "Investigating",
+                 at()
+               )
+
+      if mode == "until_incident_ends", do: assert(stage() == [])
+    end
+
+    NotificationComparisonFixture.compare!()
+    assert length(jobs(NotificationStagingWorker)) >= 2
+    assert [_, _] = stage()
+  end
+
+  test "denial after scheduling blocks the intended receiver before I/O", ctx do
+    activate(ctx)
+    ingest(measurement("CRIT"))
+    assert [a, b] = stage()
+
+    assert {:ok, "pending"} =
+             NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "operator")
+
+    assert {:snooze, _} = RoutedNotificationWorker.perform(a)
+    assert Repo.aggregate(Attempt, :count) == 0
+    assert {:snooze, _} = RoutedNotificationWorker.perform(b)
+    assert_receive {:request, _, "/b", _, _, _}
+    refute_receive {:request, _, "/a", _, _, _}
+  end
+end

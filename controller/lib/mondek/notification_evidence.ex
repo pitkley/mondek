@@ -49,6 +49,9 @@ defmodule Mondek.NotificationEvidence do
       )
     end
 
+    if NotificationPolicy.live?(revision),
+      do: Mondek.NotificationStagingWorker.enqueue!(evidence.event_id)
+
     Repo.query!("SELECT pg_notify('public.oban_mondek_due','{}')")
   end
 

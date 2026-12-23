@@ -1,0 +1,136 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.RoutedNotificationWorker do
+  @moduledoc """
+  One durable job per named obligation. Resolve successors under the same
+  budget. Wait for the admission commit before sending and release the
+  transaction permit for the entire network call.
+  """
+  use Oban.Worker, queue: :notifications, max_attempts: 100
+  import Ecto.Query
+
+  alias Mondek.{
+    NotificationDelivery,
+    NotificationQualification,
+    NotificationQueues,
+    NotificationTransactions,
+    Occurrence,
+    Repo
+  }
+
+  def job(row), do: new(%{occurrence_id: row.id}, queue: NotificationQueues.classify(row))
+  def enqueue!(row), do: Oban.insert!(job(row))
+
+  @impl true
+  def timeout(_), do: :timer.minutes(1)
+
+  @impl true
+  def perform(job), do: NotificationQueues.dispatch(job, fn -> execute(job) end)
+
+  defp execute(%{args: %{"receipt" => receipt}} = job) do
+    finish(job, receipt)
+  end
+
+  defp execute(%{args: %{"occurrence_id" => id}} = job) do
+    case Repo.get(Occurrence, id) do
+      %Occurrence{projection: %{}} = row ->
+        class = NotificationQueues.delivery_class(row)
+
+        case NotificationTransactions.transaction(class, fn ->
+               current =
+                 Repo.one!(
+                   from o in Occurrence,
+                     where: o.obligation_id == ^row.obligation_id,
+                     order_by: [desc: o.message_version],
+                     limit: 1
+                 )
+
+               NotificationQualification.admit_routed(current.id)
+             end) do
+          {:ok, {:ok, {message, attempt, bytes}}} ->
+            result = NotificationDelivery.deliver_projection(message, bytes)
+
+            receipt = %{
+              "attempt" => attempt.id,
+              "class" => Atom.to_string(class),
+              "accepted" => accepted?(result),
+              "wait" => retry_after(result),
+              "message" => message.id
+            }
+
+            finish(job, receipt)
+
+          {:ok, {:ok, result}} when result in [:held, :busy, :blocked, :replaced] ->
+            {:snooze, if(result == :blocked, do: 30, else: 1)}
+
+          {:ok, {:ok, result}} when result in [:ended, :exhausted, :delivered, :expired] ->
+            :ok
+
+          {:error, reason}
+          when reason in [
+                 :notification_lock_timeout,
+                 :stale_notification_config,
+                 :inactive_route,
+                 :rollback
+               ] ->
+            {:snooze, 1}
+
+          _ ->
+            {:error, :admission_failed}
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  # A receipt timeout must retry recording, never dispatch. Persist only
+  # bounded local metadata, never a receiver response or credentials.
+  defp finish(job, receipt) do
+    class = if receipt["class"] == "immediate", do: :immediate, else: :routine
+    status = if receipt["accepted"], do: :accepted, else: :failed
+
+    case NotificationTransactions.transaction(class, fn ->
+           NotificationQualification.finish(receipt["attempt"], status)
+         end) do
+      {:ok, {:ok, :ok}} ->
+        if status == :accepted do
+          :ok
+        else
+          if job.args["receipt"], do: update_args(job, Map.delete(job.args, "receipt"))
+          {:snooze, max(receipt["wait"] || 0, backoff_for_message(receipt["message"]))}
+        end
+
+      _ ->
+        update_args(job, Map.put(job.args, "receipt", receipt))
+        {:snooze, 1}
+    end
+  end
+
+  defp update_args(job, args) do
+    {1, _} =
+      Repo.update_all(
+        from(j in Oban.Job,
+          where:
+            j.id == ^job.id and j.args == ^job.args and
+              fragment("? IS NOT DISTINCT FROM ?", j.attempted_at, ^job.attempted_at)
+        ),
+        set: [args: args]
+      )
+  end
+
+  defp accepted?({:ok, :smtp}), do: true
+  defp accepted?({:ok, {{_, code, _}, _, _}}), do: code in 200..299
+  defp accepted?(_), do: false
+  defp retry_after({:error, {:webhook_retry_after, _, seconds}}), do: seconds
+  defp retry_after(_), do: nil
+
+  # Snoozes restore the Oban attempt counter. Only actual sends should
+  # lengthen the wait, including after a delayed receipt.
+  defp backoff_for_message(id) do
+    case Repo.get(Mondek.CorrelationCredit, id) do
+      nil -> 30
+      credit -> min(900, 30 * max(credit.spent, 1))
+    end
+  end
+end

@@ -25,6 +25,7 @@ defmodule Mondek.NotificationScheduler do
   defp scan_delay do
     wake(now())
     Mondek.NotificationComparison.tick()
+    Mondek.NotificationRoutingHealth.tick()
     # Ignore overdue jobs still executing while Oban commits its snooze.
     # The next repair tick picks them up even if the revision signal was lost.
     [[delay]] =
