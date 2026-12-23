@@ -38,6 +38,22 @@ defmodule NotificationUpgrade do
           {saved, expected}
         end)
 
+      # Stop at the last published 0.0.18 migration first. Force a mismatch
+      # on the very last row to prove the first verified page survives.
+      {:ok, _, _} =
+        Ecto.Migrator.with_repo(Repo, fn _ ->
+          Ecto.Migrator.run(Repo, :up, to: 20_261_222_210_000, log: false)
+
+          damage_or_restore_endpoint("mailto:incorrect@example.invalid")
+
+          assert_raise RuntimeError, ~r/endpoint ownership mismatch/, &Release.migrate/0
+
+          assert [[500, 500]] ==
+                   Repo.query!("SELECT messages,roots FROM notification_ownership_check").rows
+
+          damage_or_restore_endpoint("mailto:test@example.invalid")
+        end)
+
       Release.migrate()
       Release.migrate()
 
@@ -118,6 +134,23 @@ defmodule NotificationUpgrade do
     after
       :ok = Repo.__adapter__().storage_down(config)
     end
+  end
+
+  # Simulate damaged historical data in this disposable database only.
+  defp damage_or_restore_endpoint(address) do
+    Repo.transaction(fn ->
+      Repo.query!("ALTER TABLE notification_obligations DISABLE TRIGGER immutable_obligation")
+
+      Repo.query!(
+        """
+        UPDATE notification_obligations SET destination_identity=mondek_recipient($1,'{}')
+        WHERE id='ffffffff-ffff-ffff-ffff-ffffffffffff'
+        """,
+        [address]
+      )
+
+      Repo.query!("ALTER TABLE notification_obligations ENABLE TRIGGER immutable_obligation")
+    end)
   end
 
   # Cross two page boundaries and simulate an interrupted queue handover.
