@@ -70,6 +70,32 @@ defmodule Mondek.NotificationRoutingPreview do
     }
   end
 
+  @doc false
+  def issues(project, scopes, available) do
+    for scope <- scopes,
+        {row, _} = review_scope(project, scope, available),
+        row.status == "blocked",
+        {reason, urgent} <- failures(row),
+        into: %{} do
+      key =
+        :crypto.hash(
+          :sha256,
+          :erlang.term_to_binary({row.block_selector, reason}, [:deterministic])
+        )
+
+      {Base.encode16(key, case: :lower), urgent}
+    end
+  end
+
+  defp failures(%{reason: "unmapped"} = row), do: [{"unmapped", row.missed_immediate > 0}]
+
+  defp failures(row) do
+    for action <- row.actions, action.status == "blocked", not action.hypothetical_impact do
+      {{action.recipient, action.reason, action.rule_id, action.severity, action.impact_key,
+        action.preference.urgency}, action.preference.urgency == "immediate"}
+    end
+  end
+
   defp count(true), do: 1
   defp count(false), do: 0
 

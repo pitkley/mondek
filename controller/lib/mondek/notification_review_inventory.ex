@@ -31,6 +31,21 @@ defmodule Mondek.NotificationReviewInventory do
     end)
   end
 
+  def routing_health do
+    Mondek.Investigation.read(fn ->
+      unless Mondek.NotificationActivation.current?(),
+        do: Repo.rollback(:stale_notification_config)
+
+      outputs = health(true)
+      scopes = outputs ++ losses(outputs, true)
+
+      %{
+        revision: Mondek.NotificationPolicy.active_revision!(),
+        scopes: if(length(scopes) > @limit, do: :overflow, else: scopes)
+      }
+    end)
+  end
+
   # Under exclusive activation only read the bounded published selectors.
   # Constant false joins eliminate all live owner, case and impact reads.
   def boundary(live \\ false) do

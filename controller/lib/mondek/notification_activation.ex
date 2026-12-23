@@ -85,8 +85,24 @@ defmodule Mondek.NotificationActivation do
         Repo.query!("SELECT file_revision, routing, mailboxes FROM notification_activation").rows
 
       case validate(file, previous, routing, owners) do
-        {:ok, _} -> file.revision
-        {:error, reason} -> Repo.rollback(reason)
+        {:ok, _} ->
+          if Mondek.NotificationPolicy.live?() do
+            snapshot =
+              Mondek.NotificationPolicy.snapshot!(Mondek.NotificationPolicy.active_revision!())
+
+            if is_nil(file) or
+                 Map.take(endpoint_identities(file), Map.keys(snapshot.endpoints)) !=
+                   snapshot.endpoints do
+              Repo.rollback(
+                "The mounted file is missing or changes a reviewed route or operator endpoint. Review the project before restarting."
+              )
+            end
+          end
+
+          file.revision
+
+        {:error, reason} ->
+          Repo.rollback(reason)
       end
     end)
   end

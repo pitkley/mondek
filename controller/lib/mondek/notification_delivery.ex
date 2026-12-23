@@ -228,6 +228,60 @@ defmodule Mondek.NotificationDelivery do
     end
   end
 
+  @doc "Send only the authorized document returned by committed named admission."
+  def deliver_projection(%{projection: %{"manifest" => manifest}} = row, bytes) do
+    if Mondek.NotificationProjection.matches?(manifest, bytes) do
+      case route(row) do
+        {:destination, _} -> deliver(encode_projection(row, bytes))
+        _ -> {:error, :configuration_unavailable}
+      end
+    else
+      {:error, :unsafe_projection}
+    end
+  end
+
+  @doc false
+  def deliver_routing_summary(target, id, at, count) when is_integer(count) and count > 0 do
+    body = %{"kind" => "routing_issues", "count" => count, "path" => "/notifications"}
+    row = Map.merge(target, %{id: id, inserted_at: at, projection: %{"body" => body}})
+    deliver(encode_projection(row, Jason.encode!(body)))
+  end
+
+  defp encode_projection(%{destination: "webhook:" <> _} = row, bytes),
+    do: put_in(row.payload["webhook_delivery"]["body"], bytes)
+
+  defp encode_projection(%{destination: "mailto:" <> recipient} = row, bytes) do
+    address = row.payload["email"]
+    # Preserve the reviewed JSON as the MIME part. No installation template,
+    # subject labels, links or incident-wide context cross this boundary.
+    encoded =
+      Base.encode64(bytes)
+      |> String.codepoints()
+      |> Enum.chunk_every(76)
+      |> Enum.map_join("\r\n", &Enum.join/1)
+
+    message =
+      Enum.join(
+        [
+          "From: #{address["from"]}",
+          "To: #{recipient}",
+          "Date: #{mail_date(row.inserted_at)}",
+          "Subject: [Mondek] #{row.projection["body"]["kind"]} #{row.projection["body"]["health"]}",
+          "Message-ID: <#{row.id}@mondek.invalid>",
+          "X-Mondek-Occurrence: #{row.id}",
+          "MIME-Version: 1.0",
+          "Content-Type: text/plain; charset=UTF-8",
+          "Content-Transfer-Encoding: base64",
+          "",
+          encoded,
+          ""
+        ],
+        "\r\n"
+      )
+
+    put_in(row.payload["email"]["message"], message)
+  end
+
   def deliver(%{destination: "mailto:" <> recipient} = occurrence) do
     metadata = occurrence.payload["email"] || %{}
 

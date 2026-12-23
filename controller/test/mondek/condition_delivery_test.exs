@@ -1350,6 +1350,40 @@ defmodule Mondek.ConditionDeliveryTest do
              )
   end
 
+  @tag :tmp_dir
+  test "an old admission lookup cannot retire the reviewed successor job", %{tmp_dir: dir} do
+    [a, b] = routed_checks(dir, "routine")
+    Application.put_env(:mondek, :routed_notifications, true)
+
+    on_exit(fn ->
+      Application.delete_env(:mondek, :routed_notifications)
+      Mondek.NotificationTransactions.reserve(false)
+    end)
+
+    project = Mondek.NotificationPolicy.snapshot!(1).manifest
+    assert {:ok, preview} = Mondek.NotificationProjectPreview.review(%{"manifest" => project})
+
+    assert {:ok, 2} =
+             Mondek.NotificationPolicy.install(project, preview.review_token, 1, "operator",
+               live: true
+             )
+
+    send_sample(a, "WARN", 1, at())
+    event = shared_sample(b, "WARN", 1)
+    assert {:ok, rows} = NotificationQualification.stage(event)
+    old = Enum.find(rows, &(&1.projection["recipient"] == "ops"))
+    assert {:ok, {_, attempt, _}} = NotificationQualification.admit_routed(old.id)
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :failed)
+    revoke(a)
+    assert {:ok, :blocked} = NotificationQualification.admit_routed(old.id)
+    assert {:ok, review} = NotificationQualification.review(old.id)
+    assert {:ok, next} = NotificationQualification.replace(old.id, review.token, "operator")
+    assert {:ok, :replaced} = NotificationQualification.admit_routed(old.id)
+    assert Repo.get!(CorrelationCredit, next.id).spent == 1
+    assert {:ok, {_, _, body}} = NotificationQualification.admit_routed(next.id)
+    refute body =~ a.source_key
+  end
+
   defp shared_stage(dir) do
     [first, peer] = routed_checks(dir)
     send_sample(first, "WARN", 1, at())

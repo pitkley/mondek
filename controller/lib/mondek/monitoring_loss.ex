@@ -528,6 +528,16 @@ defmodule Mondek.MonitoringLoss do
   end
 
   defp plan_notices!(incident, ids, at, opening?) do
+    if Mondek.NotificationPolicy.live?() do
+      target = Mondek.NotificationDelivery.active_target()
+      outcomes = for id <- ids, do: {target, :skipped, "routed", id, nil}
+      NotificationEvent.record!("monitoring", incident.id, "loss:" <> Enum.min(ids), at, outcomes)
+    else
+      plan_installation_notices!(incident, ids, at, opening?)
+    end
+  end
+
+  defp plan_installation_notices!(incident, ids, at, opening?) do
     # The saved scope remains useful for audit after a hold ends.
     group? =
       incident.acknowledgement_scope == "episode" or
