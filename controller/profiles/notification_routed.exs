@@ -42,10 +42,17 @@ defmodule NotificationRoutedProfile do
   def call(conn, owner) do
     {:ok, body, conn} = Plug.Conn.read_body(conn)
     [id] = Plug.Conn.get_req_header(conn, "x-mondek-occurrence")
-    %{"urgency" => urgency} = Jason.decode!(body)
+    doc = Jason.decode!(body)
+
+    if System.argv() == ["--groups"] do
+      members = Map.get(doc, "members", [doc])
+      send(owner, {:group, conn.request_path, id, Enum.map(members, & &1["kind"])})
+    end
+
+    urgency = doc["urgency"]
     send(owner, {urgency, self(), conn.request_path, id, now()})
 
-    if urgency == "routine" do
+    if urgency == "routine" and System.argv() != ["--groups"] do
       receive do
         :release -> :ok
       after
@@ -98,6 +105,9 @@ defmodule NotificationRoutedProfile do
 
           ["--locks"] ->
             locks()
+
+          ["--groups"] ->
+            groups()
 
           ["--stage"] ->
             stage(1)
@@ -223,7 +233,7 @@ defmodule NotificationRoutedProfile do
 
     # Disabling plugins also disables Oban's leader and scheduled-job staging.
     opts =
-      if hd(System.argv()) in ["--locks", "--held", "--stage"],
+      if hd(System.argv()) in ["--locks", "--held", "--stage", "--groups"],
         do: Keyword.merge(opts, plugins: [], peer: {Oban.Peers.Isolated, leader?: true}),
         else: opts
 
@@ -451,7 +461,7 @@ defmodule NotificationRoutedProfile do
     end
   end
 
-  defp stage(events) do
+  defp seed_outage(events, gaps) do
     for wave <- 1..events do
       Repo.query!(
         """
@@ -460,7 +470,7 @@ defmodule NotificationRoutedProfile do
         SELECT gen_random_uuid(),assignment_id,'extra-' || $2::text || '-' || n,label,target,environment
         FROM sample CROSS JOIN generate_series(1, $1::integer) n
         """,
-        [if(wave == 1, do: @gaps - 1, else: @gaps), Integer.to_string(wave)]
+        [if(wave == 1, do: gaps - 1, else: gaps), Integer.to_string(wave)]
       )
 
       # Restrict the outage to the backlog assignment. The urgent report
@@ -481,7 +491,59 @@ defmodule NotificationRoutedProfile do
           end)
       end
     end
+  end
 
+  defp groups do
+    count = 128
+    seed_outage(1, count)
+    {:ok, 1} = Mondek.NotificationComparison.tick()
+
+    workers(2, fn ->
+      opening = group_wave(count, 2 * count, "interruption")
+      at = DateTime.add(Fixtures.at(), 86401)
+      Repo.update_all(Mondek.ResultStream, set: [retired_at: at])
+      {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at, 1))
+      {:ok, _} = Mondek.NotificationComparison.tick()
+      closing = group_wave(count, 4 * count, "withdrawal")
+      %{interruptions: count, opening: opening, closing: closing}
+    end)
+  end
+
+  defp group_wave(count, expected, kind) do
+    wait(
+      fn ->
+        Repo.aggregate(from(o in Occurrence, where: o.status == "delivered"), :count) == expected
+      end,
+      60_000
+    )
+
+    ^expected = Repo.aggregate(Attempt, :count)
+    calls = drain([])
+    true = length(calls) == MapSet.size(MapSet.new(calls, &elem(&1, 1)))
+
+    for path <- ["/peer", "/sink"], into: %{} do
+      sizes =
+        for {^path, _, kinds} <- calls do
+          true = Enum.all?(kinds, &(&1 == kind))
+          length(kinds)
+        end
+
+      ^count = Enum.sum(sizes)
+      true = length(sizes) < div(count, 2)
+      {path, %{calls: length(sizes), largest: Enum.max(sizes)}}
+    end
+  end
+
+  defp drain(acc) do
+    receive do
+      {:group, path, id, kinds} -> drain([{path, id, kinds} | acc])
+    after
+      0 -> acc
+    end
+  end
+
+  defp stage(events) do
+    seed_outage(events, @gaps)
     total = events * @gaps
     [[^total]] = Repo.query!("SELECT count(*) FROM monitoring_interruptions").rows
 

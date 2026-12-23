@@ -21,12 +21,27 @@ Use authenticated POSTs under `/api/v1/notification-project`. All operators reta
 | `review-restore` → `restore` | Review a denial by ID, then supply that ID and token to cancel it. |
 | `review-replacement` → `replace` | Review the occurrence ID and warning before confirming with a token. Both versions may arrive. |
 | `review-release` → `release` | Select a missed event ID, fact, recipient and destination. Submit those fields again with the returned token within five minutes. Check the outcome. A reservation still requires admission. |
+| `review-exhausted` → `resolve-exhausted` | Select an exhausted routed occurrence by ID and choose `retry` or `abandon`. Confirm with that ID, action and token. Review the old and new budgets and the warning first. |
 | `review-removal` → `remove` | Review with an empty object, then confirm the revision and token. |
 
 An unqueued miss survives a new grant or restored destination. Review each desired endpoint separately from the preview's missed list. A changed acknowledgement can invalidate confirmation. Held work with an existing obligation follows its own eligibility checks. A delivery pause preserves the obligation.
 
 The routing health scan coalesces inventory issues for 30 seconds. Changed sets normally wait at least an hour between accepted summaries. A previously unseen Immediate issue can shorten the wait. Fifteen clear minutes reset the episode. The summary contains a count and the fixed operator path `/notifications`. Check the controller directly if the operator path is unavailable. An inventory over the 5,000-scope review limit produces a capacity issue. This scan does not diagnose every individual transport or rendering failure.
 
+## Work already open at activation
+
+Inspect `legacy_work.by_destination` in the preview. It counts distinct open owners and unsettled messages per original destination. Use `work_page` to page through `legacy_work.items` in groups of 50. Delivered failures on an open owner can still require a recovery. Legacy disclosure also appears in routing health and the first page of qualification issues while a policy is live. Recheck this live inventory after application because work can change during review.
+
+For an unsent individual firing or update, use `review-release` with the legacy occurrence ID, `fact` set to `legacy`, and the intended current recipient and destination. Confirm through `release`. Review reserves nothing. Sibling releases share a single decision per incident attention revision. The controller checks current authorization and controls and renders fresh content. Only a matching unsent legacy endpoint is superseded. There is no automatic broadcast.
+
+Old attempted messages keep their original debt. The controller cannot prove that their historical payloads are suitable for the new audience. Legacy recoveries remain visible and blocked while the policy is live. Plan for reviewed policy removal to resume authorized installation delivery. Reserved, attempted, shared-condition and monitoring messages cannot use the individual adoption action.
+
+## Exhausted routed messages
+
+A reviewed retry keeps message identity and starts a fresh bounded credit epoch. An earlier attempt may have arrived. Abandonment ends that version and records the operator, action, policy revision, spent credits and budget. Abandoning an opening preserves any owed recovery. Abandoning a closure can leave the receiver showing an open alert. Settle each endpoint separately before reviewing removal. An executing job or pending receipt can require waiting and reviewing again.
+
 ## Verification boundary
 
-The automatic worker sends individual authorized projections. The [exact group admission path](NOTIFICATION-COMPARISON.md#isolated-receiver-qualification) is still exercised separately. Verify automatic exact-case and monitoring grouping before exposing a production switch. Routine time-window batching is later work. Review [capacity measurements](NOTIFICATION-CAPACITY.md#routed-delivery-rehearsal), disclosure and credit ownership, contention, populated upgrades and receiver evidence before cutover.
+The automatic worker can combine 2–32 eligible Routine messages from one enabled exact case or one monitoring event at the same recipient and endpoint. Compatible monitoring recoveries group separately. Immediate and protected messages bypass grouping. Each member keeps its own credit and receipt. After a failed group, members fall back to individual delivery following a shared minimum delay. Routine time-window batching is later work.
+
+Review [capacity measurements](NOTIFICATION-CAPACITY.md#routed-delivery-rehearsal), disclosure and credit ownership, contention, populated upgrades and receiver evidence before cutover. The [manual admission path](NOTIFICATION-COMPARISON.md#isolated-receiver-qualification) remains available for isolated qualification.

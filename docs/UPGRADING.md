@@ -28,6 +28,8 @@ Stop older controllers and back up PostgreSQL and the matching destination and a
 
 Migrations `20261224010000` through `20261224040000` add the live policy marker, routing health, removal fence and missed notification and release records. Upgrading alone leaves installation delivery selected. A [reviewed policy removal](NOTIFICATION-CUTOVER.md) preserves the new history. Returning to an older binary after new writes requires restoring the matching backup. The disposable upgrade profile exercises policy rollback and two application restarts with loopback transport, without testing a packaged binary downgrade.
 
+Migrations `20261225020000`, `20261225040000` and `20261225060000` track a single staging job and change counter per decision, audited operator actions on exhausted routed messages and group receipt ownership and retry deadlines. These are additive. Keep earlier controllers stopped throughout migration. For existing open messages, review [work already open at activation](NOTIFICATION-CUTOVER.md#work-already-open-at-activation) before attempting a live policy in a disposable environment.
+
 ## Notification destination activation
 
 Migration `20261222170000` creates one activation record. Existing installations keep their settings and activate automatically on startup. Stop pre-upgrade controllers before migration because they do not check the generation. To adopt a [private destination file](NOTIFICATION-DESTINATIONS.md), include prior receivers whose work must drain. After first activation an enabled controller requires a valid file. Roll back configuration with a higher file revision. Never clear the activation record to bypass a mismatch.
