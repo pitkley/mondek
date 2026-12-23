@@ -285,6 +285,21 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     assert {:snooze, 60} = RoutedNotificationWorker.perform(job)
   end
 
+  test "comparison coalesces queued staging and a replay cannot stage a successor job", ctx do
+    activate(ctx)
+    ingest(measurement("CRIT"))
+    [job] = jobs(NotificationStagingWorker)
+    NotificationComparisonFixture.compare!()
+    assert [^job] = jobs(NotificationStagingWorker)
+    assert [_, _] = stage()
+    Repo.transaction(fn -> NotificationStagingWorker.enqueue!(job.args["event_id"]) end)
+    assert [_, next] = jobs(NotificationStagingWorker)
+    assert :ok = NotificationStagingWorker.perform(job)
+    assert [[id]] = Repo.query!("SELECT staging_job FROM notification_decision_work").rows
+    assert id == next.id
+    assert [_, _] = stage()
+  end
+
   test "first comparison catches eligibility restored after initial staging", ctx do
     activate(ctx)
     ingest(measurement("CRIT"))
