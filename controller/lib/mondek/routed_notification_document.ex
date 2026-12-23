@@ -44,7 +44,24 @@ defmodule Mondek.RoutedNotificationDocument do
   end
 
   defp describe(%{"kind" => kind, "members" => members, "count" => count}) do
-    title = if kind == "exact_case", do: "Related alerts", else: "Monitoring interruptions"
+    title =
+      cond do
+        kind == "exact_case" ->
+          "Related alerts"
+
+        Enum.all?(members, &(&1["kind"] == "withdrawal")) ->
+          "Monitoring withdrawn"
+
+        Enum.all?(
+          members,
+          &(&1["kind"] in ["resolved", "monitoring_restored", "measured_recovery"])
+        ) ->
+          "Monitoring restored"
+
+        true ->
+          "Monitoring interruptions"
+      end
+
     scope = if count > 20, do: "#{count} notifications (20 shown)", else: "#{count} notifications"
     lines = members |> Enum.take(20) |> Enum.map_join("\n", &clean(heading(&1), 180))
     {title, lines, scope}

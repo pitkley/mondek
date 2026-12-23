@@ -38,6 +38,51 @@ defmodule Mondek.NotificationQualification do
     end)
   end
 
+  def admit_routed_group(ids) do
+    Mondek.NotificationEnvelope.admit(
+      ids,
+      fn rows ->
+        unless NotificationPolicy.live?(), do: Repo.rollback(:inactive_route)
+        # Monitoring groups share one frozen event. Decode it once and
+        # evaluate each interruption against only its own live controls.
+        snapshots =
+          case hd(rows) do
+            %Occurrence{monitoring_incident_id: nil} ->
+              %{}
+
+            first ->
+              event = first.projection["event"]
+
+              [[owner, revision, evidence]] =
+                Repo.query!(
+                  "SELECT owner_id::text,policy_revision,evidence FROM notification_decision_work WHERE event_id=$1 AND kind='monitoring'",
+                  [Ecto.UUID.dump!(event)]
+                ).rows
+
+              facts = Map.new(evidence["facts"], &{&1["id"], &1})
+
+              Map.new(rows, fn row ->
+                if row.projection["event"] != event, do: Repo.rollback(:incompatible)
+                fact = Map.fetch!(facts, row.projection["fact"])
+                {row.id, [["monitoring", owner, revision, %{evidence | "facts" => [fact]}]]}
+              end)
+          end
+
+        for row <- rows do
+          {_, evaluate} = prepare(row.projection["event"], row.id, snapshots[row.id])
+
+          fn at ->
+            evaluate.(at, fn c ->
+              unless c.live, do: Repo.rollback(:inactive_route)
+              admission(c)
+            end)
+          end
+        end
+      end,
+      true
+    )
+  end
+
   def finish_group(id, result),
     do: Mondek.NotificationEnvelope.finish(id, result, &finish_locked/3)
 
@@ -55,7 +100,13 @@ defmodule Mondek.NotificationQualification do
 
       # A reviewed replacement may win the owner lock after the worker
       # looked up the latest version. Keep its only job alive in that case.
-      result = if NotificationObligation.current?(c.row), do: admission(c), else: :replaced
+      result =
+        cond do
+          not NotificationObligation.current?(c.row) -> :replaced
+          (seconds = Mondek.NotificationEnvelope.wait(c.row, c.at)) > 0 -> {:wait, seconds}
+          true -> admission(c)
+        end
+
       NotificationScheduler.routed_result(c, job, result)
     end)
   end
