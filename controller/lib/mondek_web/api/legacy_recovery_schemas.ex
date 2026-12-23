@@ -27,7 +27,7 @@ defmodule MondekWeb.API.LegacyRecoverySchemas do
       review_token: S.string()
     }
 
-    S.record(fields, Map.keys(fields))
+    S.record(fields, Enum.sort(Map.keys(fields)))
   end
 
   def response(:notification_project_resolve_legacy_recovery) do
