@@ -77,7 +77,8 @@ defmodule Mondek.MonitoringQualification do
            """
            WITH page AS (
              SELECT w.*, j.queue, (j.args->>'terminal')::boolean AS prior_terminal,
-               greatest(1,$3::int / greatest(1,(SELECT count(*)::int FROM jsonb_object_keys(s.endpoints)))) AS page_size
+               CASE WHEN j.queue='monitoring_staging_immediate' AND w.staging_offset=0 AND jsonb_array_length(evidence->'facts')>$3::int
+               THEN 1 ELSE greatest(1,$3::int / greatest(1,(SELECT count(*)::int FROM jsonb_object_keys(s.endpoints)))) END AS page_size
              FROM notification_decision_work w
              JOIN notification_policy_snapshots s ON s.revision=w.policy_revision
              JOIN oban_jobs j ON j.id=w.staging_job
@@ -112,21 +113,37 @@ defmodule Mondek.MonitoringQualification do
               :obsolete
 
             [[current]] when c.live ->
-              stage_locked.(c)
+              rows = stage_locked.(c)
               next = offset + length(facts)
 
               cond do
-                current != version or (offset > 0 and prior_terminal != c.terminal) ->
-                  # An outage may have ended partway through this pass.
-                  # Revisit the prefix before dispatching any partial recovery.
+                offset > 0 and prior_terminal != true and c.terminal ->
+                  # Only the one-way open -> closed transition can rewind.
+                  # Revisit the prefix so all terminal members leave together.
                   NotificationStagingWorker.schedule!(event, queue, 0, nil)
 
                 next < total ->
-                  NotificationStagingWorker.schedule!(event, queue, next, version, c.terminal)
+                  early =
+                    queue == "monitoring_staging_immediate" and not c.terminal and
+                      MonitoringDispatch.early!(event, rows, offset, next)
+
+                  NotificationStagingWorker.schedule!(
+                    event,
+                    queue,
+                    next,
+                    version,
+                    c.terminal,
+                    early
+                  )
 
                 true ->
+                  # Never make eligibility depend on a quiet period. Admission
+                  # rechecks every staged member before transport.
                   MonitoringDispatch.ready!(event)
-                  complete!(id)
+
+                  if current != version,
+                    do: NotificationStagingWorker.schedule!(event, queue, 0, nil),
+                    else: complete!(id)
               end
 
             [[_]] ->

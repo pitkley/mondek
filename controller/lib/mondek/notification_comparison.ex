@@ -44,12 +44,23 @@ defmodule Mondek.NotificationComparison do
             LIMIT 64 FOR UPDATE SKIP LOCKED
           )
           UPDATE notification_decision_work w SET lease=$1, due_at=statement_timestamp()+interval '2 minutes'
-          FROM due WHERE w.event_id=due.event_id RETURNING w.event_id::text
+          FROM due WHERE w.event_id=due.event_id RETURNING w.event_id::text,
+            w.kind='monitoring' AND w.policy_choices IS NULL AND EXISTS(
+              SELECT FROM oban_jobs j WHERE j.id=w.staging_job AND j.queue='monitoring_staging_immediate'
+            )
           """,
           [lease]
         ).rows
 
-      jobs = for [id] <- rows, do: new(%{event_id: id, lease: Ecto.UUID.load!(lease)})
+      # The first full comparison also takes the loss lock. Give an
+      # Immediate page one turn before competing for that same lock.
+      jobs =
+        for [id, urgent] <- rows do
+          new(
+            %{event_id: id, lease: Ecto.UUID.load!(lease)},
+            if(urgent, do: [schedule_in: 1], else: [])
+          )
+        end
 
       if jobs != [] do
         inserted = Oban.insert_all(jobs)
