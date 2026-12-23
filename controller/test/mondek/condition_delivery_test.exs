@@ -45,6 +45,8 @@ defmodule Mondek.ConditionDeliveryTest do
     Maintenance,
     MaintenanceSelection,
     OccurrenceEvidence,
+    NotificationQualification,
+    CorrelationCredit,
     NotificationWorker,
     Sweeper,
     Control
@@ -678,8 +680,273 @@ defmodule Mondek.ConditionDeliveryTest do
   @tag :tmp_dir
   test "comparison reevaluates covered support without adding delivery and does not revive old severity facts",
        %{tmp_dir: dir} do
+    alias Mondek.NotificationComparison
+    [first, peer] = routed_checks(dir)
+    send_sample(first, "WARN", 1, at())
+    initial = Repo.aggregate(Occurrence, :count)
+    send_sample(peer, "WARN", 1, at())
+    assert Repo.aggregate(Occurrence, :count) == initial
+
+    run = fn ->
+      assert {:ok, n} = NotificationComparison.tick()
+
+      for job <-
+            Repo.all(
+              from j in Oban.Job,
+                where: j.worker == "Mondek.NotificationComparison",
+                order_by: [desc: j.id],
+                limit: ^n
+            ),
+          do: assert(:ok == NotificationComparison.perform(job))
+    end
+
+    run.()
+
+    choices = fn ->
+      Repo.query!("""
+      SELECT recipient,actions->0->'preference'->>'urgency',gates
+      FROM notification_decisions WHERE active AND actions->0->>'status'='direct' ORDER BY recipient
+      """).rows
+    end
+
+    assert [["limited", "routine", []], ["ops", "immediate", []]] = choices.()
+    assert {:ok, _} = reviewed_maintenance_fixture(peer.id, 3600, "Hold urgent supporter")
+    run.()
+
+    assert [["limited", "routine", []], ["ops", "routine", [%{"reason" => "maintenance"}]]] =
+             choices.()
+
+    assert {:ok, _} = reviewed_maintenance_fixture(peer.id, 0, "End hold")
+    run.()
+    assert [["limited", "routine", []], ["ops", "immediate", []]] = choices.()
+
+    send_sample(peer, "CRIT", 2, at())
+    send_sample(peer, "WARN", 3, at())
+    send_sample(peer, "CRIT", 4, at())
+    run.()
+
+    assert [[1]] =
+             Repo.query!(
+               "SELECT count(*) FROM notification_decisions d, jsonb_array_elements(d.actions) a WHERE active AND a->>'status'='direct' AND a->>'severity'='CRIT'"
+             ).rows
+  end
+
+  @tag :tmp_dir
+  test "a preattempt denial replaces the shared count under the original obligation",
+       %{tmp_dir: dir} do
+    {event, first, peer, message, limited} = shared_stage(dir)
+    assert {:ok, {_, limited_attempt, bytes}} = NotificationQualification.admit(limited.id)
+    assert %{"count" => 1} = Jason.decode!(bytes)
+    refute bytes =~ peer.source_key
+    assert {:ok, _} = NotificationQualification.finish(limited_attempt.id, :accepted)
+    original_credit = Repo.get!(CorrelationCredit, message.id)
+    revoke(first)
+
+    assert {:ok, rows} = NotificationQualification.stage(event)
+    staged = Enum.find(rows, &(&1.destination == message.destination))
+    assert {:ok, {next, _, body}} = NotificationQualification.admit(staged.id)
+    assert next.id != message.id
+    assert next.obligation_id == message.obligation_id
+    assert next.message_version == 2
+    assert Repo.reload!(message).status == "superseded"
+    refute Repo.get(CorrelationCredit, message.id)
+    assert Repo.get!(CorrelationCredit, next.id).spent == original_credit.spent + 1
+    assert %{"count" => 1, "summary" => "1 contributor"} = Jason.decode!(body)
+    refute body =~ first.source_key
+    assert body =~ peer.source_key
+  end
+
+  @tag :tmp_dir
+  test "a denied attempted version stays frozen until reviewed replacement transfers the remaining budget",
+       %{tmp_dir: dir} do
+    {event, first, peer, message, _} = shared_stage(dir)
+    assert {:ok, {_, attempt, bytes}} = NotificationQualification.admit(message.id)
+    assert %{"count" => 2} = Jason.decode!(bytes)
+    assert bytes =~ first.source_key
+    assert bytes =~ peer.source_key
+    assert {:ok, _} = NotificationQualification.finish(attempt.id, :failed)
+    revoke(first)
+    assert {:ok, :blocked} = NotificationQualification.admit(message.id)
+    denied = Repo.reload!(message)
+    assert denied.projection == message.projection
+    assert denied.transport_expires_at
+    assert {:ok, _} = NotificationQualification.stage(event)
+
+    assert Repo.aggregate(
+             from(o in Occurrence, where: o.obligation_id == ^message.obligation_id),
+             :count
+           ) == 1
+
+    assert {:ok, %{token: token, warning: warning}} = NotificationQualification.review(message.id)
+    assert is_binary(warning) and warning != ""
+    assert {:ok, replacement} = NotificationQualification.replace(message.id, token, "operator")
+    assert replacement.obligation_id == message.obligation_id
+    assert replacement.message_version == 2
+    assert replacement.transport_expires_at == denied.transport_expires_at
+    assert Repo.reload!(message).status == "superseded"
+    assert Repo.reload!(message).projection == message.projection
+    refute Repo.get(CorrelationCredit, message.id)
+    assert Repo.get!(CorrelationCredit, replacement.id).spent == 1
+    assert {:ok, {_, _, body}} = NotificationQualification.admit(replacement.id)
+    assert Repo.get!(CorrelationCredit, replacement.id).spent == 2
+    assert %{"count" => 1} = Jason.decode!(body)
+    refute body =~ first.source_key
+    assert body =~ peer.source_key
+  end
+
+  @tag :tmp_dir
+  test "closure invalidates a reviewed replacement and filters attempted evidence independently",
+       %{tmp_dir: dir} do
+    {event, first, peer, message, _} = shared_stage(dir)
+    assert {:ok, {_, attempt, _}} = NotificationQualification.admit(message.id)
+    assert {:ok, _} = NotificationQualification.finish(attempt.id, :failed)
+    revoke(first)
+    assert {:ok, :blocked} = NotificationQualification.admit(message.id)
+    assert {:ok, %{token: token}} = NotificationQualification.review(message.id)
+    send_sample(first, "OK", 2, at())
+    send_sample(peer, "OK", 2, at())
+
+    refute match?(
+             {:ok, %Occurrence{}},
+             NotificationQualification.replace(message.id, token, "operator")
+           )
+
+    assert {:ok, [terminal]} = NotificationQualification.stage(event)
+    assert terminal.destination == message.destination
+    assert {:ok, {_, _, body}} = NotificationQualification.admit(terminal.id)
+    assert %{"count" => 1} = Jason.decode!(body)
+    refute body =~ first.source_key
+    assert body =~ peer.source_key
+  end
+
+  @tag :tmp_dir
+  test "revoking the Immediate contributor starts the attempted page deadline despite Routine support",
+       %{tmp_dir: dir} do
+    {_, _, urgent, page, _} = shared_stage(dir)
+    assert {:ok, {_, attempt, _}} = NotificationQualification.admit(page.id)
+    assert {:ok, _} = NotificationQualification.finish(attempt.id, :failed)
+    revoke(urgent)
+    assert {:ok, :blocked} = NotificationQualification.admit(page.id)
+    deadline = Repo.reload!(page).transport_expires_at
+    assert deadline
+
+    assert Enum.any?(
+             NotificationQualification.issues(),
+             &(&1.id == page.id and &1.deadline == deadline)
+           )
+
+    assert {:ok, :blocked} = NotificationQualification.admit(page.id)
+    assert Repo.reload!(page).transport_expires_at == deadline
+    assert Repo.get!(CorrelationCredit, page.id).spent == 1
+  end
+
+  @tag :tmp_dir
+  test "a late acceptance fences reviewed replacement before another debit", %{tmp_dir: dir} do
+    {_, first, _, message, _} = shared_stage(dir)
+    assert {:ok, {_, attempt, _}} = NotificationQualification.admit(message.id)
+    revoke(first)
+    assert {:ok, :blocked} = NotificationQualification.admit(message.id)
+    assert {:ok, %{token: token}} = NotificationQualification.review(message.id)
+    finish = Task.async(fn -> NotificationQualification.finish(attempt.id, :accepted) end)
+
+    replacement =
+      Task.async(fn -> NotificationQualification.replace(message.id, token, "operator") end)
+
+    assert [{:ok, _}, result] = Task.await_many([finish, replacement])
+
+    current =
+      case result do
+        {:ok, row} -> row
+        {:error, :not_replaceable} -> message
+      end
+
+    assert {:ok, :delivered} = NotificationQualification.admit(current.id)
+    assert Repo.get!(CorrelationCredit, current.id).spent == 1
+  end
+
+  @tag :tmp_dir
+  test "a returning Immediate supporter shares the failed page's lifetime and budget", %{
+    tmp_dir: dir
+  } do
+    {event, _, peer, message, _} = shared_stage(dir)
+    assert {:ok, {_, attempt, bytes}} = NotificationQualification.admit(message.id)
+    assert {:ok, _} = NotificationQualification.finish(attempt.id, :failed)
+    send_sample(peer, "OK", 2, at())
+    send_sample(peer, "WARN", 3, at())
+
+    [[new_event]] =
+      Repo.query!(
+        """
+        SELECT event_id::text FROM notification_decision_work
+        WHERE kind='condition' AND jsonb_array_length(evidence->'facts'->0->'supporters')=2
+        AND event_id != $1
+        """,
+        [Ecto.UUID.dump!(event)]
+      ).rows
+
+    assert {:ok, rows} = NotificationQualification.stage(new_event)
+    page = Enum.find(rows, &(&1.destination == message.destination))
+    assert page.obligation_id == message.obligation_id
+    assert Repo.get!(CorrelationCredit, page.id).spent == 1
+    assert {:ok, {_, _, ^bytes}} = NotificationQualification.admit(page.id)
+    assert Repo.get!(CorrelationCredit, page.id).spent == 2
+  end
+
+  @tag :tmp_dir
+  test "a held shared CRIT leaves independently supported WARN deliverable", %{tmp_dir: dir} do
+    [warning, critical] = routed_checks(dir)
+    send_sample(warning, "WARN", 1, at())
+    send_sample(critical, "CRIT", 1, at())
+    assert {:ok, _} = reviewed_maintenance_fixture(critical.id, 3600, "Held critical")
+
+    [[id]] =
+      Repo.query!("""
+      SELECT event_id::text FROM notification_decision_work
+      WHERE kind='condition' AND jsonb_array_length(evidence->'facts')=2
+      """).rows
+
+    assert {:ok, rows} = NotificationQualification.stage(id)
+    assert length(rows) == 2
+
+    for row <- rows do
+      assert {:ok, {_, _, body}} = NotificationQualification.admit(row.id)
+      assert %{"count" => 1, "health" => "WARN"} = Jason.decode!(body)
+      refute body =~ critical.source_key
+    end
+  end
+
+  defp revoke(assignment) do
+    stream = Repo.get_by!(Mondek.ResultStream, assignment_id: assignment.id)
+
+    assert {:ok, "pending"} =
+             Mondek.NotificationRestrictions.deny(
+               Ecto.UUID.generate(),
+               "ops",
+               "output:" <> stream.id,
+               "operator"
+             )
+  end
+
+  defp shared_stage(dir) do
+    [first, peer] = routed_checks(dir)
+    send_sample(first, "WARN", 1, at())
+    send_sample(peer, "WARN", 1, at())
+
+    [[event]] =
+      Repo.query!("""
+      SELECT event_id::text FROM notification_decision_work
+      WHERE kind='condition' AND jsonb_array_length(evidence->'facts'->0->'supporters')=2
+      """).rows
+
+    assert {:ok, rows} = NotificationQualification.stage(event)
+    assert [ops, limited] = Enum.sort_by(rows, & &1.destination)
+    assert ops.destination == "webhook:b"
+    assert limited.destination == "webhook:c"
+    {event, first, peer, ops, limited}
+  end
+
+  defp routed_checks(dir) do
     alias Mondek.{
-      NotificationComparison,
       NotificationPolicy,
       NotificationPolicyFixture,
       NotificationProjectPreview
@@ -754,53 +1021,7 @@ defmodule Mondek.ConditionDeliveryTest do
              NotificationProjectPreview.review(%{"manifest" => project})
 
     assert {:ok, 1} = NotificationPolicy.install(project, preview.review_token, 0, "operator")
-    send_sample(first, "WARN", 1, at())
-    initial = Repo.aggregate(Occurrence, :count)
-    send_sample(peer, "WARN", 1, at())
-    assert Repo.aggregate(Occurrence, :count) == initial
-
-    run = fn ->
-      assert {:ok, n} = NotificationComparison.tick()
-
-      for job <-
-            Repo.all(
-              from j in Oban.Job,
-                where: j.worker == "Mondek.NotificationComparison",
-                order_by: [desc: j.id],
-                limit: ^n
-            ),
-          do: assert(:ok == NotificationComparison.perform(job))
-    end
-
-    run.()
-
-    choices = fn ->
-      Repo.query!("""
-      SELECT recipient,actions->0->'preference'->>'urgency',gates
-      FROM notification_decisions WHERE active AND actions->0->>'status'='direct' ORDER BY recipient
-      """).rows
-    end
-
-    assert [["limited", "routine", []], ["ops", "immediate", []]] = choices.()
-    assert {:ok, _} = reviewed_maintenance_fixture(peer.id, 3600, "Hold urgent supporter")
-    run.()
-
-    assert [["limited", "routine", []], ["ops", "routine", [%{"reason" => "maintenance"}]]] =
-             choices.()
-
-    assert {:ok, _} = reviewed_maintenance_fixture(peer.id, 0, "End hold")
-    run.()
-    assert [["limited", "routine", []], ["ops", "immediate", []]] = choices.()
-
-    send_sample(peer, "CRIT", 2, at())
-    send_sample(peer, "WARN", 3, at())
-    send_sample(peer, "CRIT", 4, at())
-    run.()
-
-    assert [[1]] =
-             Repo.query!(
-               "SELECT count(*) FROM notification_decisions d, jsonb_array_elements(d.actions) a WHERE active AND a->>'status'='direct' AND a->>'severity'='CRIT'"
-             ).rows
+    [first, peer]
   end
 
   defp fire_pair do
