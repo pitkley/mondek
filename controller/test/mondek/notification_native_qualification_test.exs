@@ -315,6 +315,50 @@ defmodule Mondek.NotificationNativeQualificationTest do
     end
   end
 
+  test "large interruptions replay and coalesce across staging pages with exact terminal scope" do
+    template = Repo.one!(from s in Mondek.ResultStream, order_by: s.id, limit: 1)
+
+    for i <- 1..36 do
+      Repo.insert!(%Mondek.ResultStream{
+        assignment_id: template.assignment_id,
+        result_key: "extra-#{i}",
+        label: "Extra #{i}",
+        target: template.target,
+        environment: template.environment
+      })
+    end
+
+    assert {:ok, _} = MonitoringLoss.reconcile(at())
+    assert {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at(), 86_400))
+
+    [[event]] =
+      Repo.query!("SELECT id::text FROM notification_events WHERE kind='monitoring'").rows
+
+    assert_raise ArgumentError, ~r/independent transactions/, fn ->
+      Repo.transaction(fn -> Qualification.stage(event) end)
+    end
+
+    rows = stage(event)
+    assert length(rows) == 39
+    assert MapSet.size(MapSet.new(rows, & &1.projection["fact"])) == 39
+    assert Enum.map(stage(event), & &1.id) == Enum.map(rows, & &1.id)
+
+    pair = [hd(rows), List.last(rows)]
+    assert {:ok, envelope} = Qualification.admit_group(Enum.map(pair, & &1.id))
+    assert {:ok, :ok} = Qualification.finish_group(envelope.id, :accepted)
+    Repo.update_all(Mondek.ResultStream, set: [retired_at: DateTime.add(at(), 86_401)])
+    assert {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at(), 86_402))
+
+    closures = stage(event)
+    assert length(closures) == 2
+
+    assert MapSet.new(closures, & &1.projection["fact"]) ==
+             MapSet.new(pair, & &1.projection["fact"])
+
+    assert Enum.all?(closures, &(&1.projection["boundary"] == "withdrawal"))
+    assert MapSet.new(stage(event), & &1.id) == MapSet.new(closures, & &1.id)
+  end
+
   test "an acknowledgement splits coalesced attempts and the terminal scope remains exact" do
     {loss, event, held, [left, right]} = outage()
 

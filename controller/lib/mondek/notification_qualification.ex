@@ -40,7 +40,9 @@ defmodule Mondek.NotificationQualification do
   def finish_group(id, result),
     do: Mondek.NotificationEnvelope.finish(id, result, &finish_locked/3)
 
-  def stage(event_id), do: transaction(event_id, nil, &stage_locked/1)
+  def stage(event_id),
+    do: Mondek.MonitoringQualification.stage(event_id, &transaction/4, &stage_locked/1)
+
   def admit(id), do: message(id, &admission/1)
   def review(id), do: message(id, fn c -> Map.take(preview(c), [:token, :warning]) end)
 
@@ -69,22 +71,23 @@ defmodule Mondek.NotificationQualification do
     end
   end
 
-  defp transaction(event, id, fun) do
+  defp transaction(event, id, fun, snapshot \\ nil) do
     Repo.transaction(fn ->
       NotificationActivation.lock!()
       Maintenance.lock!(:shared)
       Correlations.lock!(:shared)
-      {recipients, evaluate} = prepare(event, id)
+      {recipients, evaluate} = prepare(event, id, snapshot)
       NotificationRestrictions.guard!(recipients)
       evaluate.(NotificationScheduler.now(), fun)
     end)
   end
 
-  defp prepare(event, id) do
-    case Repo.query!(
-           "SELECT kind,owner_id::text,policy_revision,evidence FROM notification_decision_work WHERE event_id=$1",
-           [Ecto.UUID.dump!(event)]
-         ).rows do
+  defp prepare(event, id, snapshot \\ nil) do
+    case snapshot ||
+           Repo.query!(
+             "SELECT kind,owner_id::text,policy_revision,evidence FROM notification_decision_work WHERE event_id=$1",
+             [Ecto.UUID.dump!(event)]
+           ).rows do
       [[kind, owner, revision, evidence]] ->
         unless is_map(evidence["boundary"]), do: Repo.rollback(:unknown_provenance)
         current = NotificationPolicy.snapshot!(NotificationPolicy.active_revision!())
@@ -92,9 +95,8 @@ defmodule Mondek.NotificationQualification do
         native = NotificationDecisionControls.lock(kind, owner, evidence)
         row = if id, do: Repo.one!(from o in Occurrence, where: o.id == ^id, lock: "FOR UPDATE")
 
-        evidence = refresh_support(native, evidence, row)
-
         revision = if row, do: row.projection["revision"], else: revision
+        {event, evidence, revision} = refresh_support(native, row, {event, evidence, revision})
         pinned = NotificationPolicy.snapshot!(revision)
         project = NotificationProject.compile!(pinned.manifest)
 
@@ -108,12 +110,7 @@ defmodule Mondek.NotificationQualification do
 
         {recipients,
          fn at, fun ->
-           denied =
-             Repo.query!(
-               "SELECT scope,recipient FROM notification_restrictions WHERE recipient=ANY($1) AND status<>'cancelled'",
-               [recipients]
-             ).rows
-             |> Enum.group_by(&hd/1, &List.last/1)
+           denied = NotificationRestrictions.by_scope(recipients)
 
            {facts, gates, done} =
              NotificationDecisionControls.qualification(native, evidence, at, denied)
@@ -152,7 +149,7 @@ defmodule Mondek.NotificationQualification do
                MapSet.new(NotificationDecisionControls.restored_ids(native, evidence, gates))
            }
 
-           fun.(state)
+           fun.(with_restored_support(state))
          end}
 
       [] ->
@@ -160,50 +157,38 @@ defmodule Mondek.NotificationQualification do
     end
   end
 
-  # A shared fact can survive an incident leaving and returning. Under the
-  # condition lock intersect the original grant with today's evidence for
-  # that same lifetime. Never substitute another fact or add a new selector.
-  defp refresh_support(%Mondek.ConditionIncident{status: "open"} = group, evidence, %Occurrence{
-         projection: %{"purpose" => "failure", "fact" => id}
-       }) do
-    if evidence["fingerprint"] == group.support_fingerprint and
-         evidence["revision"] == group.attention_revision do
-      evidence
-    else
-      case Repo.query!(
-             """
-             SELECT evidence FROM notification_decision_work
-             WHERE kind='condition' AND owner_id=$1 AND evidence->>'fingerprint'=$2
-             AND (evidence->>'revision')::bigint=$3 AND evidence->'facts' @> $4::jsonb
-             LIMIT 1
-             """,
-             [
-               Ecto.UUID.dump!(group.id),
-               group.support_fingerprint,
-               group.attention_revision,
-               [%{"id" => id}]
-             ]
-           ).rows do
-        [[live]] ->
-          original = Enum.find(evidence["facts"], &(&1["id"] == id))
-          fact = Enum.find(live["facts"], &(&1["id"] == id))
-          allowed = MapSet.new(original["supporters"], &Map.drop(&1, ["incident_id"]))
-          remaining = Enum.filter(fact["supporters"], &(Map.drop(&1, ["incident_id"]) in allowed))
-
-          %{
-            evidence
-            | "facts" => [%{fact | "supporters" => remaining}],
-              "revision" => live["revision"],
-              "fingerprint" => live["fingerprint"]
-          }
-
-        [] ->
-          evidence
-      end
+  # Resolve the current event under the condition lock. An obligation owns
+  # its fact and endpoint, not the set of members present on its first attempt.
+  defp refresh_support(
+         %Mondek.ConditionIncident{status: "open", id: owner},
+         %Occurrence{projection: %{"purpose" => "failure"}},
+         original
+       ) do
+    case Repo.query!(
+           """
+           SELECT w.event_id::text,w.evidence,w.policy_revision
+           FROM notification_condition_heads h JOIN notification_decision_work w USING(event_id)
+           WHERE h.owner_id=$1
+           """,
+           [Ecto.UUID.dump!(owner)]
+         ).rows do
+      [[event, evidence, revision]] -> {event, evidence, revision}
+      [] -> original
     end
   end
 
-  defp refresh_support(_, evidence, _), do: evidence
+  defp refresh_support(
+         %Mondek.MonitoringIncident{},
+         %Occurrence{projection: p},
+         {event, evidence, revision}
+       ) do
+    facts = Enum.filter(evidence["facts"], &(&1["id"] == p["fact"]))
+    {event, %{evidence | "facts" => facts}, revision}
+  end
+
+  defp refresh_support(_, _, original), do: original
+
+  defp actions(%{actions: actions}), do: actions
 
   defp actions(c) do
     NotificationDecision.evaluate(c.project, c.active, c.evidence["facts"], c.available)
@@ -214,9 +199,23 @@ defmodule Mondek.NotificationQualification do
   defp stage_locked(c) do
     boundary = c.evidence["boundary"] || %{}
 
+    if c.kind != "monitoring" do
+      Repo.query!("DELETE FROM notification_projection_issues WHERE event_id=$1", [
+        Ecto.UUID.dump!(c.id)
+      ])
+    else
+      Repo.query!(
+        "DELETE FROM notification_projection_issues WHERE event_id=$1 AND fact=ANY($2)",
+        [Ecto.UUID.dump!(c.id), Enum.map(c.evidence["facts"], & &1["id"])]
+      )
+    end
+
     cond do
       c.terminal ->
         recoveries(c, "resolved")
+
+      c.kind == "condition" and c.done ->
+        []
 
       boundary["kind"] == "flapping_recovery" ->
         if c.done, do: [], else: recoveries(c, "flapping_recovery")
@@ -226,12 +225,99 @@ defmodule Mondek.NotificationQualification do
 
       true ->
         closed =
-          if MapSet.size(c.restored) > 0, do: recoveries(c, "monitoring_restored"), else: []
+          cond do
+            c.kind == "condition" -> recoveries(c, "resolved")
+            MapSet.size(c.restored) > 0 -> recoveries(c, "monitoring_restored")
+            true -> []
+          end
 
-        direct = openings(c) |> Enum.map(&reserve(c, &1))
+        direct = openings(c) |> Enum.reject(&is_nil/1) |> Enum.map(&reserve(c, &1))
 
         Enum.reject(closed ++ direct, &is_nil/1) |> Enum.uniq_by(& &1.id)
     end
+  end
+
+  # A cancelled denial can make more of the frozen event visible. Attach
+  # those outputs under the same guards as admission. Replaying a previous
+  # event must never retire today's cycles, even if its fingerprint recurs.
+  defp with_restored_support(%{kind: "condition", done: false, terminal: false} = c) do
+    case Repo.query!(
+           "SELECT cycles,members FROM notification_condition_heads WHERE owner_id=$1 AND event_id=$2",
+           [Ecto.UUID.dump!(c.owner), Ecto.UUID.dump!(c.id)]
+         ).rows do
+      [] ->
+        %{c | done: true}
+
+      [[cycles, members]] ->
+        actions = actions(c)
+
+        {updated, support} =
+          Enum.reduce(actions, {cycles, members}, fn a, {ids, outputs} = acc ->
+            recipient = a["recipient"]
+
+            if is_nil(c.row) or c.row.projection["recipient"] == recipient do
+              joined = Enum.uniq(Map.get(outputs, recipient, []) ++ a["gate_supporter_ids"])
+              {Map.put_new(ids, recipient, c.id), Map.put(outputs, recipient, joined)}
+            else
+              acc
+            end
+          end)
+
+        {updated, support} = retire_recovered(c, actions, updated, support)
+
+        if support != members do
+          Repo.query!(
+            "UPDATE notification_condition_heads SET cycles=$2,members=$3 WHERE owner_id=$1",
+            [Ecto.UUID.dump!(c.owner), updated, support]
+          )
+        end
+
+        %{c | evidence: Map.put(c.evidence, "cycles", updated)} |> Map.put(:actions, actions)
+    end
+  end
+
+  defp with_restored_support(c), do: c
+
+  # A denial can arrive after the last visible recovery and before the
+  # next sample. Never infer health from the denial itself. Only retire a
+  # hidden cycle here when an attempted contribution actually ended.
+  defp retire_recovered(%{row: nil} = c, actions, cycles, members) do
+    hidden = Map.keys(cycles) -- Enum.uniq(Enum.map(actions, & &1["recipient"]))
+
+    ended =
+      if hidden == [] do
+        []
+      else
+        for [recipient, _, cycle, _] <- resolved_support(c, hidden),
+            cycles[recipient] == cycle,
+            do: recipient
+      end
+
+    {Map.drop(cycles, ended), Map.drop(members, ended)}
+  end
+
+  defp retire_recovered(_, _, cycles, members), do: {cycles, members}
+
+  # Compare original incident identities, not stream IDs alone. An output
+  # may already have failed again when the earlier recovery is staged.
+  defp resolved_support(c, recipients) do
+    Repo.query!(
+      """
+      SELECT DISTINCT n.recipient,n.destination_identity,o.projection->>'cycle',s->>'id'
+      FROM notification_obligations n JOIN occurrences o ON o.obligation_id=n.id
+      JOIN notification_decision_work w ON w.event_id=(o.projection->>'event')::uuid
+      CROSS JOIN LATERAL jsonb_array_elements(w.evidence->'facts') f
+      CROSS JOIN LATERAL jsonb_array_elements(f->'supporters') s
+      WHERE n.owner_kind='condition' AND n.owner_id=$1 AND n.purpose='failure'
+        AND n.recipient=ANY($2) AND o.projection IS NOT NULL
+        AND f->>'id'=o.projection->>'fact'
+        AND jsonb_exists(o.projection#>'{manifest,supporter_ids}',s->>'id')
+        AND EXISTS(SELECT FROM attempts WHERE occurrence_id=o.id)
+        AND EXISTS(SELECT FROM incidents i WHERE i.id=(s->>'incident_id')::uuid
+          AND i.condition_incident_id=$1 AND i.status='closed')
+      """,
+      [Ecto.UUID.dump!(c.owner), recipients]
+    ).rows
   end
 
   # Sustain can defer a boundary across a policy edit. Its targets come
@@ -324,9 +410,11 @@ defmodule Mondek.NotificationQualification do
     level = a["preference"]["urgency"]
     episode = boundary["episode_id"]
 
+    cycle = get_in(c.evidence, ["cycles", a["recipient"]])
+
     key =
       case c.kind do
-        "condition" -> fact <> "/" <> level
+        "condition" -> Enum.join(Enum.reject([fact, level, cycle], &is_nil/1), "/")
         "monitoring" -> fact
         "individual" -> fact
       end
@@ -342,6 +430,7 @@ defmodule Mondek.NotificationQualification do
       {:ok, body, manifest} ->
         p = %{
           "event" => c.id,
+          "cycle" => cycle,
           "revision" => c.revision,
           "fact" => fact,
           "key" => key,
@@ -361,7 +450,16 @@ defmodule Mondek.NotificationQualification do
         {p, target}
 
       {:error, reason} ->
-        Repo.rollback(reason)
+        Repo.query!(
+          """
+          INSERT INTO notification_projection_issues(event_id,recipient,fact,destination,reason)
+          VALUES ($1,$2,$3,$4,$5) ON CONFLICT(event_id,recipient,fact,destination)
+          DO UPDATE SET reason=excluded.reason
+          """,
+          [Ecto.UUID.dump!(c.id), a["recipient"], fact, name, to_string(reason)]
+        )
+
+        nil
     end
   end
 
@@ -563,7 +661,7 @@ defmodule Mondek.NotificationQualification do
   defp attempted(c) do
     id = owner_id(c)
 
-    Repo.all(
+    query =
       from o in Occurrence,
         join: n in NotificationObligation,
         on: o.obligation_id == n.id,
@@ -572,8 +670,34 @@ defmodule Mondek.NotificationQualification do
             not is_nil(o.projection),
         where: fragment("EXISTS (SELECT FROM attempts WHERE occurrence_id=?)", o.id),
         order_by: [desc: o.inserted_at, desc: o.id]
-    )
+
+    Repo.all(ended_scope(query, c))
   end
+
+  defp ended_scope(query, %{kind: "monitoring"} = c),
+    do: from([o, n] in query, where: n.evidence_key in ^MapSet.to_list(c.restored))
+
+  defp ended_scope(query, %{kind: "condition", terminal: false} = c) do
+    cycles = c.evidence["cycles"] || %{}
+
+    from [o, n] in query,
+      where:
+        fragment(
+          "?->>'cycle' IS NOT NULL AND ?->>'cycle' IS DISTINCT FROM (?::jsonb ->> ?)",
+          o.projection,
+          o.projection,
+          ^cycles,
+          n.recipient
+        )
+  end
+
+  defp ended_scope(query, _), do: query
+
+  defp cycle_ended?(%{kind: "condition"} = c, p) do
+    not is_nil(p["cycle"]) and get_in(c.evidence, ["cycles", p["recipient"]]) != p["cycle"]
+  end
+
+  defp cycle_ended?(_, _), do: false
 
   defp recoveries(c, reason) do
     temporary = reason == "flapping_recovery"
@@ -592,26 +716,30 @@ defmodule Mondek.NotificationQualification do
               n.purpose in ["failure", "temporary_recovery"] and
               o.status in ["pending", "retrying", "exhausted", "delivering"]
 
-      obsolete =
-        if c.terminal,
-          do: obsolete,
-          else: from([o, n] in obsolete, where: n.evidence_key in ^MapSet.to_list(c.restored))
-
-      Repo.update_all(obsolete, set: [status: "superseded"])
+      Repo.update_all(ended_scope(obsolete, c), set: [status: "superseded"])
     end
 
     groups =
       attempted(c)
-      |> Enum.filter(fn o ->
-        (c.kind != "monitoring" or c.terminal or o.projection["fact"] in c.restored) and
-          (not temporary or c.evidence["boundary"]["flap_mode"] == "observe")
+      |> Enum.filter(fn _ ->
+        not temporary or c.evidence["boundary"]["flap_mode"] == "observe"
       end)
       |> Enum.group_by(fn o ->
         {o.projection["recipient"], o.projection["endpoint"],
-         if(c.kind == "monitoring", do: o.projection["fact"])}
+         if(c.kind == "monitoring", do: o.projection["fact"], else: o.projection["cycle"])}
       end)
 
-    for {_, [o | _] = versions} <- Enum.sort(groups) do
+    resolved =
+      if c.kind == "condition" and not c.terminal and map_size(groups) > 0 do
+        recipients = groups |> Map.keys() |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+
+        resolved_support(c, recipients)
+        |> Enum.group_by(fn [r, endpoint, cycle, _] -> {r, endpoint, cycle} end, &List.last/1)
+      end
+
+    for {scope, [o | _] = versions} <- Enum.sort(groups),
+        ids = if(resolved, do: Map.get(resolved, scope, []), else: :all),
+        ids != [] do
       p = o.projection
 
       reason =
@@ -623,6 +751,7 @@ defmodule Mondek.NotificationQualification do
         cond do
           temporary -> c.id
           c.kind == "monitoring" -> p["fact"]
+          p["cycle"] -> "closure/" <> p["cycle"]
           true -> "closure"
         end
 
@@ -632,6 +761,7 @@ defmodule Mondek.NotificationQualification do
           "purpose" => if(temporary, do: "temporary_recovery", else: "closure"),
           "boundary" => reason,
           "origins" => Enum.map(versions, & &1.id),
+          "resolved_ids" => if(ids != :all, do: ids),
           "incident" => o.incident_id,
           "temporary_revision" => c.evidence["revision"],
           "exact_case_eligible" => false
@@ -672,7 +802,8 @@ defmodule Mondek.NotificationQualification do
       c.active,
       p["recipient"],
       c.denied,
-      p["boundary"]
+      p["boundary"],
+      if(p["resolved_ids"], do: MapSet.new(p["resolved_ids"]), else: :all)
     )
   end
 
@@ -703,7 +834,10 @@ defmodule Mondek.NotificationQualification do
       p["purpose"] == "temporary_recovery" and (c.terminal or not temporary_current?(p)) ->
         :ended
 
-      failure and (c.terminal or p["fact"] in c.restored) ->
+      failure and
+          (c.terminal or p["fact"] in c.restored or cycle_ended?(c, p) or
+             (c.kind == "condition" and
+                not Enum.any?(c.evidence["facts"], &(&1["id"] == p["fact"])))) ->
         :ended
 
       failure and legacy_attempt?(c, p) ->
@@ -744,6 +878,14 @@ defmodule Mondek.NotificationQualification do
           p["destination"] not in action["destinations"] ->
             :blocked
 
+          # A control can hold one contributor without changing the event.
+          # The live action above proves unheld support at this urgency and
+          # endpoint. Reuse attempted bytes only with full disclosure rights.
+          c.kind == "condition" and c.id == p["event"] and
+            NotificationObligation.attempted?(o.id) and
+              NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied) ->
+            {:ok, p}
+
           true ->
             evidence =
               put_in(
@@ -762,8 +904,15 @@ defmodule Mondek.NotificationQualification do
             }
 
             case NotificationProjection.project(evidence, action) do
-              {:ok, body, manifest} -> {:ok, %{p | "body" => body, "manifest" => manifest}}
-              _ -> :blocked
+              {:ok, body, manifest} ->
+                updated = %{p | "body" => body, "manifest" => manifest}
+
+                if updated != o.projection and c.kind == "condition",
+                  do: {:ok, %{updated | "event" => c.id, "revision" => c.revision}},
+                  else: {:ok, updated}
+
+              _ ->
+                :blocked
             end
         end
     end
@@ -837,14 +986,19 @@ defmodule Mondek.NotificationQualification do
           {:ok, p} ->
             cond do
               o.projection != p and
-                  NotificationObligation.attempted?(o.id) ->
+                NotificationObligation.attempted?(o.id) and not refresh_allowed?(c, p) ->
                 block(o, c.at)
 
               o.status == "delivering" and in_flight?(o, c.at) ->
                 :busy
 
               o.projection != p ->
-                start(c, successor(c, p, nil))
+                next =
+                  if NotificationObligation.attempted?(o.id),
+                    do: Map.put(p, "refresh_of", o.id),
+                    else: p
+
+                start(c, successor(c, next, nil))
 
               true ->
                 start(c, o)
@@ -852,6 +1006,15 @@ defmodule Mondek.NotificationQualification do
         end
     end
   end
+
+  defp refresh_allowed?(%{kind: "condition"} = c, %{"purpose" => "failure"} = p) do
+    old = c.row.projection
+
+    old["event"] != c.id and
+      NotificationProjection.permitted?(old["manifest"], c.active, p["recipient"], c.denied)
+  end
+
+  defp refresh_allowed?(_, _), do: false
 
   # Match the native worker timeout. An abandoned admission keeps its
   # ambiguous receipt and debit. A late success still settles the obligation.
@@ -930,7 +1093,8 @@ defmodule Mondek.NotificationQualification do
       {:ok, p} when p != o.projection ->
         claim =
           {o.id, credit.spent, c.current.revision, review_revisions(c),
-           p["manifest"]["body_sha256"], o.transport_expires_at}
+           p["manifest"]["manifest_sha256"] || p["manifest"]["body_sha256"],
+           o.transport_expires_at}
 
         %{
           claim: claim,
@@ -1008,13 +1172,30 @@ defmodule Mondek.NotificationQualification do
   end
 
   def issues do
-    Repo.all(
-      from o in Occurrence,
-        where:
-          not is_nil(o.projection) and not is_nil(o.transport_expires_at) and
-            o.status in ~w(pending retrying delivering expired),
-        order_by: o.id,
-        select: %{id: o.id, status: o.status, deadline: o.transport_expires_at}
-    )
+    rendering =
+      for [event, recipient, fact, destination, reason] <-
+            Repo.query!(
+              "SELECT event_id::text,recipient,fact,destination,reason FROM notification_projection_issues ORDER BY event_id,recipient,fact,destination"
+            ).rows do
+        %{
+          id: event,
+          recipient: recipient,
+          fact: fact,
+          destination: destination,
+          reason: reason,
+          status: "blocked",
+          deadline: nil
+        }
+      end
+
+    rendering ++
+      Repo.all(
+        from o in Occurrence,
+          where:
+            not is_nil(o.projection) and not is_nil(o.transport_expires_at) and
+              o.status in ~w(pending retrying delivering expired),
+          order_by: o.id,
+          select: %{id: o.id, status: o.status, deadline: o.transport_expires_at}
+      )
   end
 end

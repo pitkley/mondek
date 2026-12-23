@@ -133,6 +133,15 @@ defmodule Mondek.NotificationRestrictions do
     if Enum.all?(keys, &is_binary/1), do: "output-key:" <> Jason.encode!(keys), else: "*"
   end
 
+  @doc false
+  def by_scope(recipients) do
+    Repo.query!(
+      "SELECT scope,recipient FROM notification_restrictions WHERE recipient=ANY($1) AND status<>'cancelled'",
+      [recipients]
+    ).rows
+    |> Enum.group_by(&hd/1, &List.last/1)
+  end
+
   def denied?(recipient, scope) do
     scope = resolve_scope(scope)
 

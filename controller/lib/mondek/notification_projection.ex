@@ -17,7 +17,10 @@ defmodule Mondek.NotificationProjection do
   @open ~w(firing update support interruption flapping_started flapping_ended flapping_recovery)
   @terminal ~w(resolved closure withdrawal measured_recovery monitoring_restored flapping_recovery flapping_ended)
   @max_sources 5_000
-  @max_manifest 1_048_576
+  @excerpt 20
+  # The private manifest includes all counted dependencies, including those
+  # omitted from the excerpt. Size it independently of the outbound document.
+  @max_manifest 4_194_304
   @max_body 262_144
 
   @doc "Project exactly the eligible supporters of a direct decision."
@@ -52,7 +55,6 @@ defmodule Mondek.NotificationProjection do
         |> Enum.sort()
 
       freeze(%{
-        "version" => 1,
         "recipient" => recipient,
         "fact_id" => id,
         "purpose" => purpose,
@@ -90,7 +92,14 @@ defmodule Mondek.NotificationProjection do
   end
 
   @doc "Construct a new terminal document from only still-authorized attempted scope."
-  def recovery(manifest, project, recipient, restrictions, purpose \\ "resolved") do
+  def recovery(
+        manifest,
+        project,
+        recipient,
+        restrictions,
+        purpose \\ "resolved",
+        resolved_ids \\ :all
+      ) do
     attempts = List.wrap(manifest)
 
     if purpose in @terminal and attempts != [] and Enum.all?(attempts, &valid?(&1, recipient)) do
@@ -99,6 +108,7 @@ defmodule Mondek.NotificationProjection do
       visible =
         for attempt <- attempts,
             source <- attempt["contributors"],
+            resolved_ids == :all or source["id"] in resolved_ids,
             allowed?(source, project, recipient, restrictions),
             do: {attempt, source}
 
@@ -156,7 +166,13 @@ defmodule Mondek.NotificationProjection do
   defp hash(bytes), do: Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
 
   defp freeze(source) do
-    manifest = Map.put(source, "supporter_ids", Enum.map(source["contributors"], & &1["id"]))
+    ids = Enum.map(source["contributors"], & &1["id"])
+
+    manifest =
+      source
+      |> Map.delete("manifest_sha256")
+      |> Map.put("supporter_ids", ids)
+      |> Map.put("version", if(length(ids) > @excerpt, do: 2, else: 1))
 
     cond do
       length(manifest["contributors"]) > @max_sources ->
@@ -169,6 +185,12 @@ defmodule Mondek.NotificationProjection do
         payload = render(manifest)
         bytes = body(payload)
         manifest = Map.put(manifest, "body_sha256", hash(bytes))
+        # Two equally sized groups can render identical excerpts. Bind the
+        # omitted dependencies separately without disclosing their digest.
+        manifest =
+          if manifest["version"] == 2,
+            do: Map.put(manifest, "manifest_sha256", hash(body(manifest))),
+            else: manifest
 
         if byte_size(bytes) <= @max_body and byte_size(body(manifest)) <= @max_manifest,
           do: {:ok, payload, manifest},
@@ -195,9 +217,19 @@ defmodule Mondek.NotificationProjection do
 
   defp known?(_), do: false
 
+  # Before excerpts, the receiver body contained every selector. Preserve
+  # its exact bytes when rechecking an attempted version or its recovery.
+  defp intact?(%{"version" => 1} = manifest), do: map_size(manifest) == 11
+
+  defp intact?(%{"version" => 2, "manifest_sha256" => digest} = manifest) do
+    map_size(manifest) == 12 and digest == hash(body(Map.delete(manifest, "manifest_sha256")))
+  end
+
+  defp intact?(_), do: false
+
   defp valid?(
          %{
-           "version" => 1,
+           "version" => _,
            "recipient" => recipient,
            "fact_id" => fact,
            "purpose" => purpose,
@@ -211,7 +243,7 @@ defmodule Mondek.NotificationProjection do
          } = manifest,
          recipient
        ) do
-    map_size(manifest) == 11 and is_binary(fact) and purpose in (@open ++ @terminal) and
+    intact?(manifest) and is_binary(fact) and purpose in (@open ++ @terminal) and
       health in [nil, "WARN", "CRIT", "OK", "UNKNOWN"] and
       urgency in [nil, "unspecified", "immediate", "routine"] and
       event in [nil, "started", "active", "ended"] and is_list(impacts) and
@@ -223,8 +255,10 @@ defmodule Mondek.NotificationProjection do
   defp valid?(_, _), do: false
 
   defp render(manifest) do
-    selectors = Enum.map(manifest["contributors"], & &1["selector"])
-    count = length(selectors)
+    sources = manifest["contributors"]
+    count = length(sources)
+    shown = if manifest["version"] == 2, do: Enum.take(sources, @excerpt), else: sources
+    selectors = Enum.map(shown, & &1["selector"])
     loss = hd(selectors)["kind"] != "health"
 
     label =
@@ -244,7 +278,12 @@ defmodule Mondek.NotificationProjection do
       "flap_event" => manifest["flap_event"],
       "impacts" => Enum.map(manifest["impacts"], &%{"key" => &1}),
       "label" => String.slice(label, 0, 240),
-      "summary" => if(count == 1, do: "1 contributor", else: "#{count} contributors"),
+      "summary" =>
+        cond do
+          count == 1 -> "1 contributor"
+          count > length(shown) -> "#{count} contributors (#{length(shown)} shown)"
+          true -> "#{count} contributors"
+        end,
       "count" => count,
       "contributors" => selectors
     }

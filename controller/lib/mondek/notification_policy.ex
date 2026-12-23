@@ -242,7 +242,8 @@ defmodule Mondek.NotificationPolicy do
                  AND debt.destination_identity=n.destination_identity AND debt.recipient=n.recipient
                  AND debt.purpose='closure' AND terminal.status IN ('delivered','expired')
                  AND debt.evidence_key=CASE WHEN n.owner_kind='monitoring'
-                   THEN n.evidence_key ELSE 'closure' END
+                   THEN n.evidence_key WHEN n.owner_kind='condition' AND o.projection->>'cycle' IS NOT NULL
+                   THEN 'closure/'||(o.projection->>'cycle') ELSE 'closure' END
              ))
           )
         ) OR EXISTS (
