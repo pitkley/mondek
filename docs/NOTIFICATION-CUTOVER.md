@@ -36,7 +36,9 @@ Inspect `legacy_work.by_destination` in the preview. It counts distinct open own
 
 For an unsent individual firing or update, use `review-release` with the legacy occurrence ID, `fact` set to `legacy`, and the intended current recipient and destination. Confirm through `release`. Review reserves nothing. Sibling releases share a single decision per incident attention revision. The controller checks current authorization and controls and renders fresh content. Only a matching unsent legacy endpoint is superseded. There is no automatic broadcast.
 
-Old attempted messages keep their original debt. The controller cannot prove that their historical payloads are suitable for the new audience. Legacy recoveries remain visible and blocked while the policy is live. Plan for reviewed policy removal to resume authorized installation delivery. Reserved, attempted, shared-condition and monitoring messages cannot use the individual adoption action.
+Before activation, check `legacy_work.blocks_activation`. The preview puts blocking items first. Resolve outstanding shared-condition and monitoring openings through installation delivery before trying again. An in-flight attempt can change the inventory between preview and application. The controller checks again under the activation lock.
+
+An accepted or ambiguous legacy opening can still owe a recovery. While routing is live, use `review-legacy-recovery` with the recovery occurrence `id` and `action` of `recover` or `abandon`. Confirm with `resolve-legacy-recovery` and the returned `review_token`. Recovery retains the original endpoint, job and credits. Only an unattempted recovery with verifiable scope and current permission can receive a new projection. The worker rechecks authorization before sending. If the recovery has already been attempted or permission has been revoked, audited abandonment can clear the debt but may leave a receiver showing an open alert. Settle approved recoveries before removal.
 
 ## Exhausted routed messages
 
@@ -48,6 +50,8 @@ Confirmation processes up to 50 messages per call. While `next_token` is present
 
 ## Verification boundary
 
-The automatic worker can combine 2–32 eligible Routine messages from one enabled exact case or one monitoring event at the same recipient and endpoint. Compatible monitoring recoveries group separately. Immediate and protected messages bypass grouping. Each member keeps its own credit and receipt. After a failed group, members fall back to individual delivery following a shared minimum delay. Routine time-window batching is later work.
+The automatic worker can combine 2–32 eligible Routine messages from one enabled exact case. Monitoring interruptions wait for a complete staging pass. Each compatible recipient and destination gets one summary per event with the authorized count, up to 20 examples and a controller path. Recoveries use the attempted memberships and group separately by outcome. A later loss, an explicitly released message or a hold that ends later can produce a separate call.
+
+A failed group stays together through backoff, including a receiver’s Retry-After delay. Each attempt charges one credit per included member. Admission rechecks current controls and authorization. Ended members drop out and newly held or blocked members can wait separately. The remaining set can shrink to one. An unrecorded receiver response can still cause duplicate delivery after the in-flight timeout. Routine time-window batching is later work.
 
 Review [capacity measurements](NOTIFICATION-CAPACITY.md#routed-delivery-rehearsal), disclosure and credit ownership, contention, populated upgrades and receiver evidence before cutover. The [manual admission path](NOTIFICATION-COMPARISON.md#isolated-receiver-qualification) remains available for isolated qualification.
