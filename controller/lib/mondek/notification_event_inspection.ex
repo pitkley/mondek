@@ -102,6 +102,7 @@ defmodule Mondek.NotificationEventInspection do
         {id, event(id, destinations, mode)}
       end)
 
+    projected = Mondek.NotificationComparisonInspection.attach(projected)
     if mode == :summary, do: projected, else: with_attempts(projected)
   end
 

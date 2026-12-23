@@ -39,14 +39,16 @@ defmodule Mondek.NotificationEventInspectionTest do
 
   @tag :tmp_dir
   test "waiting siblings add no queries to a summary page", %{tmp_dir: dir} do
-    ids = for i <- 1..16, do: "receiver_#{i}"
+    ids = ["a", "b" | for(i <- 3..16, do: "receiver_#{i}")]
     NotificationFanout.configure(dir, "https://example.invalid", ids)
     connect()
+    Mondek.NotificationComparisonFixture.install!()
 
     counts =
       for {key, size} <- [{"capacity", 1}, {"readiness", 3}, {"backlog", 16}] do
         NotificationFanout.select(Enum.take(ids, size))
         sample(key, "CRIT", 1, size)
+        Mondek.NotificationComparisonFixture.compare!()
         now = DateTime.add(at(), size)
         notices = Repo.all(from o in Occurrence, where: o.inserted_at == ^now)
         assert length(notices) == size
@@ -55,6 +57,7 @@ defmodule Mondek.NotificationEventInspectionTest do
         query_count(fn ->
           [row] = Monitoring.inspect_occurrences([notice], now)
           assert [%{"total" => ^size, "summary" => summary}] = row["delivery_events"]
+          assert [%{"comparison" => %{"recipients" => [_, _]}}] = row["delivery_events"]
           assert summary == "0 of #{size} delivered · #{size} pending"
         end)
       end
