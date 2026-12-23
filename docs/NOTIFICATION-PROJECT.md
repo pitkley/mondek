@@ -45,3 +45,7 @@ Only a direct action has an allowed `evidence_scope`. Keep the surrounding opera
 Use top-level `page` and `work_page` starting at 1 for ten items each. Totals and rule diagnostics cover the whole inventory. Repeat the same manifest with the returned `review_token` to check consistency across pages. HTTP 409 means the proposal, inventory or configuration changed, or the 15-minute token expired. Start again without the token. Open incidents, acknowledgements, observed impacts, rule status and work pages update live. They can change between requests without invalidating the token. Adding a published scope or changing a routing selector requires a fresh review. The revision identifies the internal comparison policy, initially zero. The token grants no delivery or replay authority. See [comparison qualification](NOTIFICATION-COMPARISON.md) for the developer workflow.
 
 Malformed proposals and excessive evaluations return HTTP 422. Review supports up to 16 owned destinations, 256 entries per rule category, 32 impact routes and overrides combined, 5,000 scopes and 100,000 action scenarios. `conflict_count` includes all potential winning pairs. The report lists the first 100 pairs.
+
+## Read the proposed capacity change
+
+Check the running and mounted selections, operator availability and the proposed capacity changes. A mixed edit can require a separate denial before granting an interrupting route. Preview never commits those changes. The [guarded cutover rehearsal](NOTIFICATION-CUTOVER.md) covers the write protocol and its review boundary.
