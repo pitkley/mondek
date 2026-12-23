@@ -131,6 +131,7 @@ defmodule Mondek.MonitoringMembership do
       from o in Occurrence,
         join: opening in "monitoring_openings",
         on: opening.obligation_id == o.obligation_id,
+        where: is_nil(o.projection),
         where:
           opening.incident_id == type(^incident.id, Ecto.UUID) and
             opening.destination_identity == ^key,
@@ -191,6 +192,7 @@ defmodule Mondek.MonitoringMembership do
       Repo.update_all(
         from(o in Occurrence,
           select: o.id,
+          where: is_nil(o.projection),
           where:
             o.monitoring_incident_id == ^incident.id and o.kind == "firing" and
               o.status in ["pending", "retrying", "delivering", "exhausted"],

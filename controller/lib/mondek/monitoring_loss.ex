@@ -584,6 +584,7 @@ defmodule Mondek.MonitoringLoss do
       pending =
         Repo.all(
           from o in Occurrence,
+            where: is_nil(o.projection),
             where:
               o.monitoring_incident_id == ^incident.id and o.kind == "firing" and
                 o.status == "pending",
@@ -674,6 +675,7 @@ defmodule Mondek.MonitoringLoss do
 
     Repo.update_all(
       from(o in Occurrence,
+        where: is_nil(o.projection),
         where:
           o.monitoring_incident_id == ^incident.id and o.kind == "firing" and
             o.status not in ["delivered", "expired"]

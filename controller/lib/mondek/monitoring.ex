@@ -147,7 +147,7 @@ defmodule Mondek.Monitoring do
     Repo.update_all(
       from(o in Occurrence,
         where:
-          o.incident_id in subquery(ids) and
+          is_nil(o.projection) and o.incident_id in subquery(ids) and
             o.status in ["pending", "retrying", "delivering", "exhausted"]
       ),
       set: [status: "superseded"]
@@ -220,7 +220,7 @@ defmodule Mondek.Monitoring do
     Repo.update_all(
       from(o in Occurrence,
         where:
-          o.id in subquery(occurrence_ids) and
+          is_nil(o.projection) and o.id in subquery(occurrence_ids) and
             o.status in ["pending", "retrying", "delivering", "exhausted"]
       ),
       set: [status: "superseded"]
@@ -279,6 +279,7 @@ defmodule Mondek.Monitoring do
         Repo.transaction(fn ->
           Mondek.NotificationActivation.lock!()
           existing = Repo.get(Occurrence, id) || Repo.rollback(:not_found)
+          if existing.projection, do: Repo.rollback(:not_found)
           unless Mondek.NotificationDelivery.enabled?(), do: Repo.rollback(:delivery_disabled)
           Mondek.CorrelationDelivery.lock_native!(existing)
 
@@ -1294,6 +1295,7 @@ defmodule Mondek.Monitoring do
     previous =
       Repo.all(
         from n in Occurrence,
+          where: is_nil(n.projection),
           where:
             n.incident_id == ^incident.id and
               n.attention_revision == ^(incident.attention_revision - 1),
@@ -1346,6 +1348,7 @@ defmodule Mondek.Monitoring do
   defp supersede_firing(incident) do
     Repo.update_all(
       from(n in Occurrence,
+        where: is_nil(n.projection),
         where:
           n.incident_id == ^incident.id and n.kind != "resolved" and
             n.attention_revision < ^incident.attention_revision and
@@ -2222,7 +2225,8 @@ defmodule Mondek.Monitoring do
           "attempt_count" => Map.get(attempt_counts, occurrence.id, 0),
           "delivery_enabled" => delivery_enabled,
           "can_retry" =>
-            delivery_enabled and occurrence.status == "exhausted" and
+            delivery_enabled and is_nil(occurrence.projection) and
+              occurrence.status == "exhausted" and
               eligibility not in [:delivered, :superseded, :suppressed] and
               not MapSet.member?(active_jobs, occurrence.id)
         })

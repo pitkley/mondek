@@ -441,6 +441,7 @@ defmodule Mondek.Conditions do
         from o in Occurrence,
           join: f in ConditionFact,
           on: f.id == o.condition_fact_id,
+          where: is_nil(o.projection),
           where: o.condition_incident_id == ^group.id and is_nil(f.ended_at),
           distinct: [
             o.condition_fact_id,
@@ -456,6 +457,7 @@ defmodule Mondek.Conditions do
     coverage =
       Repo.all(
         from o in Occurrence,
+          where: is_nil(o.projection),
           where: o.condition_incident_id == ^group.id and o.covered_warn_fact_id == ^warn.id,
           where: fragment("mondek_condition_receipt(?)", o.id),
           distinct: fragment("mondek_recipient(?, ?)", o.destination, o.payload),
@@ -502,6 +504,7 @@ defmodule Mondek.Conditions do
 
     Repo.update_all(
       from(o in Occurrence,
+        where: is_nil(o.projection),
         where: o.condition_fact_id == ^fact.id and o.status not in ^@terminal
       ),
       set: [status: "superseded"]

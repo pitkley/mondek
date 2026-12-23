@@ -30,7 +30,9 @@ defmodule Mondek.NotificationOwnership do
   end
 
   def for_recipient(query, key) do
-    from o in query, where: fragment("mondek_recipient(?,?)", o.destination, o.payload) == ^key
+    from o in query,
+      where: is_nil(o.projection),
+      where: fragment("mondek_recipient(?,?)", o.destination, o.payload) == ^key
   end
 
   def attempted(owner, id) when owner in [:monitoring_incident_id, :condition_incident_id] do
@@ -49,7 +51,7 @@ defmodule Mondek.NotificationOwnership do
         join: i in Mondek.Incident,
         on: i.id == o.incident_id,
         join: r in Occurrence,
-        on: r.incident_id == i.id,
+        on: r.incident_id == i.id and is_nil(r.projection),
         where: i.stream_id == ^stream.id and i.status == "closed",
         where:
           r.kind == "resolved" and r.status == "suppressed" and
@@ -80,7 +82,7 @@ defmodule Mondek.NotificationOwnership do
     # suppressed temporary recovery ends a cycle but never settles the debt.
     recoveries =
       from r in Occurrence,
-        where: r.incident_id == ^id,
+        where: r.incident_id == ^id and is_nil(r.projection),
         where:
           r.kind == "flapping_recovery" or fragment("?->'flapping'->>'health' = 'OK'", r.payload),
         group_by: fragment("mondek_recipient(?,?)", r.destination, r.payload),
@@ -127,9 +129,12 @@ defmodule Mondek.NotificationOwnership do
     |> recipients()
   end
 
+  # The legacy planner may only settle legacy attempts. A named receipt
+  # cannot authorize a recovery through the legacy renderer.
   defp recipients(query) do
     Repo.all(
       from o in query,
+        where: is_nil(o.projection),
         where: fragment("EXISTS (SELECT 1 FROM attempts WHERE occurrence_id=?)", o.id),
         distinct: fragment("mondek_recipient(?,?)", o.destination, o.payload),
         order_by: [desc: o.attention_revision, desc: o.inserted_at, desc: o.id],
