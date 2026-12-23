@@ -629,7 +629,7 @@ defmodule Mondek.Monitoring do
               a
             end)
 
-          Mondek.MonitoringLoss.lock!()
+          Mondek.MonitoringLoss.lock_runner_change!(runner.id)
 
           %{
             "version" => 1,

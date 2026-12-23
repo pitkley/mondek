@@ -122,6 +122,12 @@ defmodule Mondek.NotificationQualification do
         :ended
 
       [{first, _} | _] = members ->
+        :telemetry.execute(
+          [:mondek, :monitoring_dispatch, :admission],
+          %{members: length(members)},
+          %{}
+        )
+
         p = first.projection
 
         unless p["event"] == event and p["revision"] == c.revision,

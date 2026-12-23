@@ -60,6 +60,15 @@ defmodule NotificationIngestion do
     checkout(nil, times, %{}, pid)
   end
 
+  def checkout(_, times, %{query: "SELECT pg_advisory_xact_lock" <> _ = query}, pid)
+      when pid == self() do
+    if String.contains?(query, "774015") or String.contains?(query, "774016") do
+      Process.put(:loss_lock, Process.get(:loss_lock, 0) + times.query_time)
+    end
+
+    checkout(nil, times, %{}, pid)
+  end
+
   def checkout(_, %{queue_time: wait}, _, pid) when pid == self() do
     Process.put(__MODULE__, Process.get(__MODULE__, 0) + wait)
   end
@@ -83,7 +92,11 @@ defmodule NotificationIngestion do
     end
   end
 
-  defp measure(runner, assignment, sequence) do
+  def urgent!({runner, assignment}) do
+    nil = ingest(report(runner, assignment, 1, "CRIT"))
+  end
+
+  defp report(runner, assignment, sequence, health) do
     now = Monitoring.iso(Monitoring.now())
 
     report = %{
@@ -98,22 +111,32 @@ defmodule NotificationIngestion do
       "complete" => true,
       "diagnostic" => "",
       "results" => [
-        %{"key" => "probe", "health" => "OK", "summary" => "Queue profile", "source_at" => now}
+        %{"key" => "probe", "health" => health, "summary" => "Queue profile", "source_at" => now}
       ]
     }
 
-    envelope = Map.put(runner, "reports", [report])
+    Map.put(runner, "reports", [report])
+  end
+
+  defp measure(runner, assignment, sequence) do
+    envelope = report(runner, assignment, sequence, "OK")
+    now = Monitoring.iso(Monitoring.now())
+    Process.delete(:loss_lock)
     Process.delete(:activation_ns)
     Process.delete(__MODULE__)
     {us, error} = :timer.tc(fn -> ingest(envelope) end)
     wait = Process.delete(__MODULE__)
+    loss = Process.delete(:loss_lock)
 
     %{
       started_at: now,
+      loss_lock_ms: if(loss, do: System.convert_time_unit(loss, :native, :microsecond) / 1000),
       activation_ms: (Process.delete(:activation_ns) || 0) / 1_000_000,
       latency_ms: us / 1000,
       checkout_ms: if(wait, do: System.convert_time_unit(wait, :native, :nanosecond) / 1_000_000),
-      error: error || if(is_nil(wait), do: "missing_checkout")
+      error:
+        error || if(is_nil(wait), do: "missing_checkout") ||
+          if(is_nil(loss), do: "missing_loss_lock")
     }
   end
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs 2 10
 # Arguments: endpoint slots (2 or 3) and offered reports per second (10 or 40),
-# --outage routine|immediate|changing 10|40 for a 5,000-output loss and dispatch timings,
+# --outage routine|immediate|changing|coverage 10|40 for a 5,000-output loss and dispatch timings,
 # --urgent-loss 10|40 during a 5,000-interruption outage with Routine workers,
 # --groups [5000|retry] for receiver counts across opening and withdrawal,
 # --stage for a 5,000-interruption two-destination staging probe, or
@@ -121,7 +121,12 @@ defmodule NotificationRoutedProfile do
       configure(path, port)
       {:ok, _} = Application.ensure_all_started(:mondek)
       {:ok, _} = Fixtures.connect()
-      loss = if hd(System.argv()) == "--urgent-loss", do: NotificationIngestion.seed!()
+
+      loss =
+        if hd(System.argv()) == "--urgent-loss" or
+             match?(["--outage", "changing", _], System.argv()),
+           do: NotificationIngestion.seed!()
+
       install(loss)
       %{limit: 4, reserved: true} = NotificationTransactions.status()
 
@@ -147,8 +152,8 @@ defmodule NotificationRoutedProfile do
             urgent_loss(loss, String.to_integer(rate))
 
           ["--outage", kind, rate]
-          when kind in ["routine", "immediate", "changing"] and rate in ["10", "40"] ->
-            outage(kind, String.to_integer(rate))
+          when kind in ["routine", "immediate", "changing", "coverage"] and rate in ["10", "40"] ->
+            outage(kind, String.to_integer(rate), loss)
 
           ["--stage"] ->
             stage(1)
@@ -578,7 +583,19 @@ defmodule NotificationRoutedProfile do
 
   # Warm producers before the transition. A second assignment on this same
   # runner lets each withdrawal use the ordinary assignment-scoped reducer.
-  defp outage(kind, rate) do
+  defp outage(kind, rate, probe) do
+    # Exercise the conservative coverage writer guard even when neither
+    # runner owns the unrelated gap. Only runner reductions run here.
+    if kind == "coverage" do
+      Repo.insert!(%Mondek.MonitoringGap{
+        key: "profile-gap",
+        scope_key: "coverage:profile-gap",
+        details: %{"coverage_id" => "profile-gap"},
+        since_at: Fixtures.at(),
+        ready_at: Fixtures.at()
+      })
+    end
+
     add_outputs("readiness", "withdraw", @withdrawable)
     # The fixture already includes three outputs across its assignments.
     add_outputs("backlog", "stable", @gaps - @withdrawable - 3)
@@ -586,9 +603,12 @@ defmodule NotificationRoutedProfile do
     due = DateTime.add(Fixtures.at(), 86_400)
 
     :ok =
-      :telemetry.attach(
+      :telemetry.attach_many(
         __MODULE__,
-        [:mondek, :monitoring_dispatch, :transaction],
+        [
+          [:mondek, :monitoring_dispatch, :transaction],
+          [:mondek, :monitoring_dispatch, :admission]
+        ],
         &__MODULE__.dispatch_time/4,
         self()
       )
@@ -600,8 +620,9 @@ defmodule NotificationRoutedProfile do
         wait(fn -> Mondek.NotificationComparison.tick() == {:ok, 1} end)
         started = now()
         probes = for _ <- 1..div(rate, 10), do: NotificationIngestion.start()
-        changes = if kind == "changing", do: Task.async(fn -> withdraw(due, 0) end)
+        changes = if kind in ["changing", "coverage"], do: Task.async(fn -> withdraw(due, 0) end)
         count = if kind == "immediate", do: 4, else: 2
+        urgent = if probe, do: during_admission(probe)
 
         calls =
           for _ <- 1..count do
@@ -656,7 +677,7 @@ defmodule NotificationRoutedProfile do
           Repo.query!("""
             SELECT count(*), count(DISTINCT a.occurrence_id)
             FROM attempts a JOIN occurrences o ON a.occurrence_id=o.id
-            WHERE o.projection->>'purpose'='failure'
+            WHERE o.monitoring_incident_id IS NOT NULL AND o.projection->>'purpose'='failure'
           """).rows == [[total, total]]
 
         for path <- ["/peer", "/sink"] do
@@ -680,6 +701,7 @@ defmodule NotificationRoutedProfile do
           kind: kind,
           offered: rate,
           ingestion: ingestion,
+          urgent_health: urgent,
           withdrawals: withdrawals,
           version: version,
           calls: Enum.map(calls, &Map.delete(&1, :id)),
@@ -712,6 +734,30 @@ defmodule NotificationRoutedProfile do
         withdraw(due, n + 1)
     end
   end
+
+  # Start an independent runner's real health report after the worker
+  # has the loss lock and the large group, before debiting its credits.
+  defp during_admission(probe) do
+    receive do
+      {:admitting, n} when n > 4000 -> :ok
+    after
+      180_000 -> raise "No large admission"
+    end
+
+    started = now()
+    NotificationIngestion.urgent!(probe)
+    eligible = now()
+    {_, id, called} = arrival("immediate", "/sink")
+    wait(fn -> Repo.get!(Occurrence, id).status == "delivered" end)
+
+    %{
+      ingest_ms: (eligible - started) / 1000,
+      after_commit_ms: (called - eligible) / 1000,
+      end_to_end_ms: (called - started) / 1000
+    }
+  end
+
+  def dispatch_time(_, %{members: n}, _, owner), do: send(owner, {:admitting, n})
 
   def dispatch_time(_, %{duration: duration}, %{phase: phase}, owner) do
     send(
@@ -1041,6 +1087,8 @@ defmodule NotificationRoutedProfile do
       samples: length(rows),
       achieved_per_second: length(rows) * 1_000_000 / (now() - started),
       ingestion_p95_ms: p95.(:latency_ms),
+      loss_lock_p95_ms: p95.(:loss_lock_ms),
+      loss_lock_max_ms: Enum.max(Enum.map(rows, & &1.loss_lock_ms)),
       checkout_p95_ms: p95.(:checkout_ms)
     }
   end

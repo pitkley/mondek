@@ -31,6 +31,83 @@ defmodule Mondek.MonitoringLoss do
   # writers use NO KEY UPDATE so this does not invert the explicit lock order.
   def lock!, do: Repo.query!("SELECT pg_advisory_xact_lock(774015)")
 
+  # Single-runner reductions and routed delivery can overlap on unrelated
+  # runners. Hold the sweep gate first, then serialize this runner. A hash
+  # collision only adds contention. Never upgrade the shared gate.
+  defp lock_runner!(runner_id) do
+    Repo.query!("SELECT pg_advisory_xact_lock_shared(774015)")
+
+    Repo.query!("SELECT pg_advisory_xact_lock(774015, hashtext($1::uuid::text))", [
+      Ecto.UUID.dump!(runner_id)
+    ])
+
+    :ok
+  end
+
+  # Only an exclusive sweep or legacy reconciliation can introduce the
+  # first coverage gap. While any exist a runner can observe coverage for
+  # any of its sources, which can restore gaps across the entire inventory.
+  @doc false
+  def lock_runner_change!(runner_id) do
+    lock_runner!(runner_id)
+
+    if Repo.exists?(from g in MonitoringGap, where: like(g.scope_key, "coverage:%")) do
+      lock_coverage!(runner_id)
+    end
+  end
+
+  defp lock_coverage!(runner_id) do
+    # Look up sources AFTER waiting. Another observer could have added a
+    # matching gap. Inventory is stable under 774015. Check all assignments
+    # so the lock mode covers every report in a multi-assignment envelope.
+    Repo.query!("SAVEPOINT coverage_mode")
+    Repo.query!("SELECT pg_advisory_xact_lock_shared(774016)")
+
+    writer? =
+      Repo.exists?(
+        from a in Assignment,
+          join: g in MonitoringGap,
+          on: g.scope_key == fragment("'coverage:' || ?", a.source_id),
+          where: a.runner_id == ^runner_id and like(g.scope_key, "coverage:%")
+      )
+
+    if writer? do
+      # Drop this shared lock before queueing for exclusive access. An
+      # in-place upgrade can deadlock with a second observer. No domain
+      # writes or decisions depend on the probe surviving this rollback.
+      Repo.query!("ROLLBACK TO SAVEPOINT coverage_mode")
+      Repo.query!("SELECT pg_advisory_xact_lock(774016)")
+    end
+
+    Repo.query!("RELEASE SAVEPOINT coverage_mode")
+  end
+
+  @doc false
+  def lock_routed!(id) do
+    # Owner identity only selects the lock. Read live state after locking.
+    case Repo.one(
+           from i in MonitoringIncident, where: i.id == ^id, select: {i.scope_kind, i.runner_id}
+         ) do
+      {"runner", runner} when is_binary(runner) ->
+        lock_runner!(runner)
+
+        # Routed work cannot create gaps. Its only cross-scope input is
+        # the continued existence of a suppressing coverage gap. The
+        # runner lock stabilizes those references before we inspect them.
+        Repo.query!(
+          """
+          SELECT pg_advisory_xact_lock_shared(774016)
+          WHERE EXISTS (SELECT FROM monitoring_gaps WHERE scope_key=$1
+                        AND details->>'suppressed_by' IS NOT NULL)
+          """,
+          ["runner:" <> runner]
+        )
+
+      _ ->
+        lock!()
+    end
+  end
+
   def lock_incident!(id) do
     lock!()
     Repo.get(MonitoringIncident, id) || Repo.rollback(:not_found)
@@ -71,7 +148,7 @@ defmodule Mondek.MonitoringLoss do
 
   @doc false
   def reconcile_runner!(runner_id, at, assignment_id \\ nil) do
-    lock!()
+    lock_runner_change!(runner_id)
     runner = Repo.get(Runner, runner_id)
     reconcile_loaded_runner!(runner, at, assignment_id)
   end
@@ -188,8 +265,7 @@ defmodule Mondek.MonitoringLoss do
     end
   end
 
-  @doc false
-  def reconcile_coverage!(at) do
+  defp reconcile_coverage!(at) do
     scopes = Mondek.Coverage.monitoring_scopes(at)
     existing = Repo.all(from g in MonitoringGap, where: like(g.scope_key, "coverage:%"))
     by_key = Map.new(existing, &{&1.key, &1})
