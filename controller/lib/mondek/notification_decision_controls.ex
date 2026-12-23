@@ -34,6 +34,49 @@ defmodule Mondek.NotificationDecisionControls do
     Repo.get(MonitoringIncident, id)
   end
 
+  @doc """
+  Under the native lock, reevaluate support independently of legacy attempts.
+  Only a frozen transition can detach a native recipient's suppression from
+  another recipient. Unknown or unfinished boundaries stay with comparison.
+  """
+  def qualification(context, evidence, at, restrictions) do
+    case evidence do
+      %{"boundary" => %{"kind" => kind}, "outcome" => outcome}
+      when kind in ~w(firing update flapping_started flapping_ended) and outcome != "deferred" ->
+        evaluate(context, Map.put(evidence, "outcome", "created"), at, restrictions)
+
+      _ ->
+        evaluate(context, evidence, at, restrictions)
+    end
+  end
+
+  @doc "An attention revision change or temporary recovery is not a terminal transition."
+  def terminal?({%ResultStream{} = stream, %{} = assignment}, evidence) do
+    retired = not is_nil(stream.retired_at) or not is_nil(assignment.retired_at)
+    retired or match?(%Incident{status: "closed"}, individual_incident(stream, evidence))
+  end
+
+  def terminal?(%ConditionIncident{status: status}, _), do: status == "closed"
+  def terminal?(%MonitoringIncident{status: status}, _), do: status == "closed"
+  def terminal?(_, _), do: false
+
+  @doc "Only previously frozen interruptions can be restored or withdrawn."
+  def restored_ids(%MonitoringIncident{status: "closed"}, evidence, _at),
+    do: Enum.map(evidence["facts"], & &1["id"])
+
+  def restored_ids(%MonitoringIncident{active_gap_ids: ids}, evidence, _at) when is_list(ids) do
+    active = MapSet.new(ids)
+    for %{"id" => id} <- evidence["facts"], id not in active, do: id
+  end
+
+  def restored_ids(_, _, _), do: []
+
+  defp individual_incident(stream, evidence) do
+    if id = evidence["incident_id"] do
+      Repo.one(from i in Incident, where: i.id == ^id and i.stream_id == ^stream.id)
+    end
+  end
+
   def evaluate(context, evidence, at, restrictions) do
     {controls, done} = controls(context, evidence, at)
     pause = if NotificationDelivery.enabled?(), do: [], else: [{"delivery_paused", nil}]
@@ -69,7 +112,7 @@ defmodule Mondek.NotificationDecisionControls do
 
   defp controls({%ResultStream{} = s, %{} = a}, e, at) do
     id = "output:" <> s.id
-    incident = e["incident_id"] && Repo.get(Incident, e["incident_id"])
+    incident = individual_incident(s, e)
 
     cond do
       s.retired_at || a.retired_at ->

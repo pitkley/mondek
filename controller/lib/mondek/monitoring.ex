@@ -1016,8 +1016,9 @@ defmodule Mondek.Monitoring do
 
   # A raw stability boundary cannot claim a severity while sustain is pending.
   defp transition(_, nil, _, _, stream, _, event) do
-    if Mondek.NotificationDelivery.enabled?() and Mondek.FlappingPolicy.mode() != "observe" do
-      Mondek.FlapDelivery.defer(stream, event)
+    if Mondek.NotificationDelivery.enabled?() do
+      mode = Mondek.FlappingPolicy.mode()
+      if mode != "observe", do: Mondek.FlapDelivery.defer(stream, event, mode)
     end
   end
 
@@ -1026,7 +1027,16 @@ defmodule Mondek.Monitoring do
     {incident, kind} = reduce_incident(a, health, o, at, stream, definition)
 
     if Mondek.NotificationDelivery.enabled?() do
+      native_kind =
+        case kind do
+          :temporary_recovery -> "flapping_recovery"
+          {:closure, _} -> "resolved"
+          nil when event in [:started, :ended] -> "flapping_#{event}"
+          _ -> kind
+        end
+
       {kind, originals} = recovery_targets(incident, kind)
+      mode = if kind || event, do: Mondek.FlappingPolicy.mode()
 
       legacy =
         if event == :ended and health == "OK",
@@ -1043,7 +1053,8 @@ defmodule Mondek.Monitoring do
           event,
           originals,
           deferred,
-          legacy != []
+          legacy != [],
+          mode
         )
 
       work =
@@ -1069,13 +1080,41 @@ defmodule Mondek.Monitoring do
           work
         end
 
-      record_delivery_event(stream.id, o.id, at, current, originals)
+      transition = %{
+        kind: native_kind,
+        event: event,
+        mode: mode,
+        deferred: if(is_map(deferred), do: deferred.event_id),
+        incident: incident
+      }
+
+      cond do
+        current != [] or native_kind == "flapping_recovery" ->
+          record_delivery_event(stream.id, o.id, at, current, originals, transition)
+
+        is_map(deferred) and work != [] ->
+          # A delayed boundary without a new firing still has a qualification
+          # observation. The legacy message remains linked to its first event.
+          outcomes =
+            for {target, message} <- work,
+                do: {target, :covered, message.kind, "observation:" <> o.id, nil}
+
+          Mondek.NotificationEvent.record!(
+            "individual",
+            stream.id,
+            o.id,
+            at,
+            outcomes,
+            transition
+          )
+
+        true ->
+          :ok
+      end
     end
   end
 
-  defp record_delivery_event(_, _, _, [], _), do: :ok
-
-  defp record_delivery_event(stream, observation, at, work, originals) do
+  defp record_delivery_event(stream, observation, at, work, originals, transition) do
     source = "observation:" <> observation
 
     outcomes =
@@ -1095,7 +1134,14 @@ defmodule Mondek.Monitoring do
           not MapSet.member?(recorded, Mondek.NotificationOwnership.key(target)),
           do: {target, :skipped, "unattempted", source, nil}
 
-    Mondek.NotificationEvent.record!("individual", stream, observation, at, outcomes ++ skipped)
+    Mondek.NotificationEvent.record!(
+      "individual",
+      stream,
+      observation,
+      at,
+      outcomes ++ skipped,
+      transition
+    )
   end
 
   defp episode_ids(%{payload: %{"flapping" => %{"episode_id" => episode}}}),
@@ -2317,6 +2363,8 @@ defmodule Mondek.Monitoring do
         }
     end
   end
+
+  def public(%Occurrence{} = occurrence), do: Map.delete(public_record(occurrence), "projection")
 
   def public(%Assignment{} = assignment),
     do: public_record(assignment) |> Map.put("retired", not is_nil(assignment.retired_at))

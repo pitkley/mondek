@@ -623,6 +623,14 @@ defmodule Mondek.OutputSustainTest do
     assignment = defer_start()
     id = Repo.one!(ResultStream).flap_delivery["deferred_event_id"]
     assert qualified_notices(assignment, 10) != []
+
+    assert [["firing", "started", ^id]] =
+             Repo.query!("""
+             SELECT evidence#>>'{boundary,kind}',evidence#>>'{boundary,flap_event}',
+                    evidence#>>'{boundary,deferred_event_id}' FROM notification_decision_work
+             WHERE evidence#>>'{boundary,deferred_event_id}' IS NOT NULL
+             """).rows
+
     assert {:ok, _} = Mondek.NotificationComparison.tick()
 
     for job <- Repo.all(from j in Oban.Job, where: j.worker == "Mondek.NotificationComparison") do

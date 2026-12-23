@@ -439,19 +439,24 @@ defmodule Mondek.NotificationComparisonTest do
              report.comparison
   end
 
+  defp sample(h, t) do
+    now = DateTime.add(at(), t)
+    time = Monitoring.iso(now)
+
+    r =
+      measurement(h, t + 1, %{"evaluated_at" => time, "started_at" => time})
+      |> put_in(["results", Access.at(0), "source_at"], time)
+
+    assert disposition(ingest(r, now)) == "current"
+    now
+  end
+
   test "a temporary flap recovery remains a native boundary" do
     install(project())
     :ok = Mondek.FlappingPolicy.save("observe", 0)
 
     for {h, t} <- Enum.with_index(~w(WARN OK WARN OK WARN OK)) do
-      now = DateTime.add(at(), t)
-      time = Monitoring.iso(now)
-
-      r =
-        measurement(h, t + 1, %{"evaluated_at" => time, "started_at" => time})
-        |> put_in(["results", Access.at(0), "source_at"], time)
-
-      assert disposition(ingest(r, now)) == "current"
+      now = sample(h, t)
 
       if t == 4 do
         for o <- Repo.all(from o in Occurrence, where: o.inserted_at == ^now) do
@@ -473,6 +478,83 @@ defmodule Mondek.NotificationComparisonTest do
                %{actions: [%{"status" => "not_compared", "reason" => "flapping_recovery"}]}
              ]
            } = NotificationComparison.report(id)
+  end
+
+  test "native transitions survive skipped recoveries and temporary OK never closes a named debt" do
+    install(project())
+    :ok = Mondek.FlappingPolicy.save("observe", 0)
+    for {h, t} <- Enum.with_index(~w(WARN OK WARN OK WARN OK)), do: sample(h, t)
+
+    [[owner, opening, recovery]] =
+      Repo.query!("""
+      SELECT a.owner_id::text,a.evidence,b.evidence
+      FROM notification_decision_work a JOIN notification_decision_work b USING(owner_id)
+      WHERE a.evidence#>>'{boundary,flap_event}'='started'
+      AND b.evidence#>>'{boundary,kind}'='flapping_recovery'
+      """).rows
+
+    assert %{"episode_id" => episode, "kind" => "firing", "flap_mode" => "observe"} =
+             opening["boundary"]
+
+    assert is_binary(episode)
+    assert %{"episode_id" => ^episode, "flap_event" => "active"} = recovery["boundary"]
+    assert recovery["outcome"] == "skipped"
+    assert recovery["incident_id"] == opening["incident_id"]
+    assert [%{"severity" => "OK"}] = recovery["facts"]
+
+    alias Mondek.NotificationDecisionControls, as: Controls
+
+    assert {:ok, :checked} =
+             Repo.transaction(fn ->
+               context = Controls.lock("individual", owner, opening)
+               refute Controls.terminal?(context, opening)
+
+               assert {_, _, true} =
+                        Controls.qualification(context, opening, DateTime.add(at(), 5), %{})
+
+               :checked
+             end)
+
+    withdraw_source_fixture(opening["assignment_id"], "Removed", DateTime.add(at(), 6))
+
+    assert {:ok, true} =
+             Repo.transaction(fn ->
+               context = Controls.lock("individual", owner, opening)
+               Controls.terminal?(context, opening)
+             end)
+  end
+
+  test "legacy suppression cannot decide a separate recipient's admission" do
+    install(project())
+    sample("CRIT", 0)
+
+    [[owner, evidence]] =
+      Repo.query!("SELECT owner_id::text,evidence FROM notification_decision_work").rows
+
+    alias Mondek.NotificationDecisionControls, as: Controls
+
+    assert {:ok, :checked} =
+             Repo.transaction(fn ->
+               context = Controls.lock("individual", owner, evidence)
+
+               for outcome <- ~w(native_only suppressed) do
+                 legacy = Map.put(evidence, "outcome", outcome)
+                 assert {_, _, true} = Controls.evaluate(context, legacy, at(), %{})
+
+                 assert {[%{"supporters" => [%{"eligible" => true, "denied" => ["ops"]}]}], [],
+                         false} =
+                          Controls.qualification(context, legacy, at(), %{"*" => ["ops"]})
+               end
+
+               :checked
+             end)
+
+    [o | _] = Repo.all(Occurrence)
+
+    refute Map.has_key?(
+             Monitoring.public(Map.put(o, :projection, %{"private" => true})),
+             "projection"
+           )
   end
 
   test "no project creates no comparison work" do
