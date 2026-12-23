@@ -114,7 +114,9 @@ defmodule MondekWeb.DeliveryEvidence do
       phx-mounted={JS.ignore_attributes("open")}
     >
       <summary>
-        Routing comparison · {comparison_title(@record)}
+        {if @record["live"], do: "Recipient routing", else: "Routing comparison"} · {comparison_title(
+          @record
+        )}
       </summary>
       <p class="preview-caption">
         Policy {@record["policy_revision"]}
@@ -127,7 +129,9 @@ defmodule MondekWeb.DeliveryEvidence do
           @record["evaluated_at"]
         )}</span>
       </p>
-      <p class="preview-caption">Preview only. Installation settings control delivery.</p>
+      <p :if={!@record["live"]} class="preview-caption">
+        Preview only. Installation settings control delivery.
+      </p>
       <p :if={@record["reason"]}>{label(@record["reason"])}</p>
       <div
         :for={row <- @record["recipients"]}

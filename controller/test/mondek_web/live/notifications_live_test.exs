@@ -72,6 +72,7 @@ defmodule MondekWeb.NotificationsLiveTest do
     assert has_element?(listing, row <> " [data-delivery-summary]", summary)
     assert has_element?(listing, row <> " [data-receiver-id]", "b")
     assert_routes(listing, row)
+    assert has_element?(listing, row <> " [data-routing-comparison]", "Preview only.")
 
     stream = Repo.get_by!(Mondek.ResultStream, result_key: "capacity")
 
@@ -142,6 +143,114 @@ defmodule MondekWeb.NotificationsLiveTest do
     set_notification_adapter(:webhook)
     {:ok, resumed, _} = live(build_conn(), "/notifications/#{retrying.id}")
     assert has_element?(resumed, "#overview-panel [data-delivery-summary]", summary)
+  end
+
+  @tag :tmp_dir
+  test "live routing counts named receipts separately from recovery in both detail surfaces", %{
+    tmp_dir: dir
+  } do
+    alias Mondek.{
+      NotificationPolicy,
+      NotificationComparisonFixture,
+      NotificationProjectPreview,
+      NotificationStagingWorker,
+      RoutedNotificationWorker,
+      NotificationTransactions
+    }
+
+    pid =
+      start_supervised!(
+        {Bandit, plug: {Mondek.NotificationFanout, self()}, port: 0, ip: {127, 0, 0, 1}}
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(pid)
+    Mondek.NotificationFanout.configure(dir, "http://127.0.0.1:#{port}")
+    connect()
+    NotificationComparisonFixture.install!()
+    old = Application.fetch_env(:mondek, :routed_notifications)
+
+    on_exit(fn ->
+      case old do
+        :error -> Application.delete_env(:mondek, :routed_notifications)
+        {:ok, value} -> Application.put_env(:mondek, :routed_notifications, value)
+      end
+
+      NotificationTransactions.reserve(false)
+    end)
+
+    Application.put_env(:mondek, :routed_notifications, true)
+
+    manifest = NotificationPolicy.snapshot!(1).manifest
+    {:ok, preview} = NotificationProjectPreview.review(%{"manifest" => manifest})
+    {:ok, 2} = NotificationPolicy.install(manifest, preview.review_token, 1, "tester", live: true)
+    ingest(measurement("CRIT"))
+
+    stage = fn ->
+      Repo.all(from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker")
+      |> Enum.each(&NotificationStagingWorker.perform/1)
+    end
+
+    stage.()
+    NotificationComparisonFixture.compare!()
+    [accepted, retrying] = Repo.all(from o in Occurrence, order_by: o.destination)
+
+    job = fn row ->
+      Repo.one!(
+        from j in Oban.Job,
+          where:
+            j.worker == "Mondek.RoutedNotificationWorker" and
+              fragment("?->>'occurrence_id'", j.args) == ^row.id
+      )
+    end
+
+    assert :ok = RoutedNotificationWorker.perform(job.(accepted))
+    assert {:snooze, _} = RoutedNotificationWorker.perform(job.(retrying))
+    {:ok, list, _} = live(build_conn(), "/notifications")
+    assert has_element?(list, "#notification-routing-health", "Recipient routing active")
+
+    assert has_element?(
+             list,
+             "#notification-row-#{retrying.id} [data-delivery-summary]",
+             "1 of 2 delivered · 1 retrying"
+           )
+
+    for {suffix, scope} <- [{"", "#overview-panel"}, {"/full", "#notification-page"}] do
+      {:ok, view, html} = live(build_conn(), "/notifications/#{retrying.id}#{suffix}")
+      refute html =~ "Preview only."
+
+      assert has_element?(
+               view,
+               scope <> " [data-routing-comparison] summary",
+               "Recipient routing · 2 recipients"
+             )
+
+      assert has_element?(
+               view,
+               scope <> " [data-delivery-summary]",
+               "1 of 2 delivered · 1 retrying"
+             )
+
+      assert has_element?(view, scope <> " [data-delivery-destination=a] li", "Direct")
+      assert has_element?(view, scope <> " [data-delivery-destination=b] summary", "Retrying")
+    end
+
+    ingest(measurement("OK", 2))
+    stage.()
+    recovery = Repo.get_by!(Occurrence, kind: "resolved", destination: "webhook:a")
+    {:ok, view, _} = live(build_conn(), "/notifications/#{recovery.id}/full")
+
+    assert has_element?(
+             view,
+             "#notification-page [data-delivery-summary]",
+             "0 of 2 delivered · 2 pending"
+           )
+
+    refute has_element?(view, "#notification-page [data-delivery-destination=a] li")
+    response = get(build_conn(), "/api/v1/notifications/#{recovery.id}")
+    OpenApiSpex.TestAssertions.assert_operation_response(response)
+
+    assert [%{"comparison" => %{"live" => true}, "total" => 2, "delivered" => 0}] =
+             json_response(response, 200)["data"]["occurrence"]["delivery_events"]
   end
 
   defp assert_routes(view, scope) do

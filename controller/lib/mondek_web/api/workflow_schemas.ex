@@ -279,6 +279,7 @@ defmodule MondekWeb.API.WorkflowSchemas do
       "NotificationComparison" =>
         S.record(
           %{
+            live: S.boolean(),
             policy_revision: S.integer(),
             checked_revision: n(S.integer()),
             evaluated_at: S.time(),
@@ -307,7 +308,7 @@ defmodule MondekWeb.API.WorkflowSchemas do
                 )
               )
           },
-          [:policy_revision, :status, :recipients]
+          [:live, :policy_revision, :status, :recipients]
         ),
       "NotificationComparisonRoute" =>
         S.record(

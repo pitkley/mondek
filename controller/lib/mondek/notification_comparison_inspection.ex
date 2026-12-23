@@ -11,7 +11,7 @@ defmodule Mondek.NotificationComparisonInspection do
   @group_limit 8
 
   def attach(events) do
-    ids = Enum.map(Map.keys(events), &Ecto.UUID.dump!/1)
+    ids = for {{id, _}, _} <- events, uniq: true, do: Ecto.UUID.dump!(id)
     # Fetch compact choices only once per event, including queued work without
     # a generation. A single statement reads the choices and results together.
     rows =
@@ -20,8 +20,9 @@ defmodule Mondek.NotificationComparisonInspection do
           SELECT w.event_id::text, w.policy_revision, w.evaluated_at,
                  CASE WHEN row_number() OVER (PARTITION BY w.event_id ORDER BY d.recipient)=1
                       THEN w.policy_choices END,
-                 d.checked_revision, d.recipient, d.actions, d.gates
+                 d.checked_revision, d.recipient, d.actions, d.gates, p.live
           FROM notification_decision_work w
+          JOIN notification_policy_snapshots p ON p.revision=w.policy_revision
           LEFT JOIN notification_decisions d ON d.event_id=w.event_id AND d.active
           WHERE w.event_id=ANY($1::uuid[])
           ORDER BY w.event_id,d.recipient
@@ -29,25 +30,37 @@ defmodule Mondek.NotificationComparisonInspection do
         [ids]
       ).rows
 
-    rows
-    |> Enum.chunk_by(&hd/1)
-    |> Enum.reduce(events, fn [[id, revision, at, choices, checked | _] | _] = batch, acc ->
-      comparison = %{
-        "policy_revision" => revision,
-        "checked_revision" => checked,
-        "evaluated_at" => at && Monitoring.iso(at),
-        "status" => if(at, do: choices["status"] || "historical", else: "pending"),
-        "reason" => choices["reason"] || diagnosis(batch),
-        "recipients" => recipients(choices["actions"] || [], batch)
-      }
+    comparisons =
+      rows
+      |> Enum.chunk_by(&hd/1)
+      |> Map.new(fn [[id, revision, at, choices, checked, _, _, _, live] | _] = batch ->
+        comparison = %{
+          "live" => live,
+          "policy_revision" => revision,
+          "checked_revision" => checked,
+          "evaluated_at" => at && Monitoring.iso(at),
+          "status" => if(at, do: choices["status"] || "historical", else: "pending"),
+          "reason" => choices["reason"] || diagnosis(batch),
+          "recipients" => recipients(choices["actions"] || [], batch)
+        }
 
-      put_in(acc, [id, "comparison"], comparison)
+        {id, comparison}
+      end)
+
+    Map.new(events, fn {{id, _} = key, event} ->
+      case comparisons[id] do
+        nil ->
+          {key, event}
+
+        record ->
+          {key, Map.put(event, "comparison", record)}
+      end
     end)
   end
 
   defp diagnosis(rows) do
     Enum.find_value(rows, fn
-      [_, _, _, _, _, "", _, [gate | _]] -> gate["reason"]
+      [_, _, _, _, _, "", _, [gate | _], _] -> gate["reason"]
       _ -> nil
     end)
   end
@@ -56,7 +69,7 @@ defmodule Mondek.NotificationComparisonInspection do
     original = Enum.group_by(actions, & &1["recipient"])
 
     active =
-      for [_, _, _, _, _, id, results, gates] <- rows,
+      for [_, _, _, _, _, id, results, gates, _] <- rows,
           id not in [nil, ""],
           into: %{},
           do: {id, {results, gates}}
