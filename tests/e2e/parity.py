@@ -9,6 +9,7 @@ import json
 import time
 import urllib.parse
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import Any
 
 from acceptance import Acceptance, run_compose
@@ -115,6 +116,34 @@ class ParityAcceptance(SchemaEvolutionMixin, ParityTransportMixin, Acceptance):
             "controller_check_kind_changes": 0,
         }
 
+    def wait_for_file_baseline(self, target: str) -> dict:
+        # With eight healthy samples, the first two failure/recovery cycles
+        # have at most four transitions in eleven intervals. The rapid detector
+        # stays below 40% until the third failure activates recurrence.
+        stream = self.stream(target)
+        freshness = self.assignment(stream["assignment_id"])["freshness_seconds"]
+
+        def healthy_window() -> bool:
+            rows = self.request(f"/api/v1/results/{stream['id']}/evidence")["items"][:8]
+            if len(rows) < 8 or not all(
+                row["disposition"] == "current"
+                and row["complete"]
+                and row["session_id"] == stream["current"]["session_id"]
+                and row["generation"] == stream["current"]["generation"]
+                and row["result_present"]
+                and row["result"]["health"] == "OK"
+                for row in rows
+            ):
+                return False
+            times = [datetime.fromisoformat(row["result"]["source_at"]) for row in rows]
+            return all(
+                0 < (newer - older).total_seconds() < freshness
+                for newer, older in pairwise(times)
+            )
+
+        self.eventually("eight consecutive healthy file measurements", healthy_window)
+        return stream
+
     def recovery_outcome(
         self, recovered: dict, incident: dict, *, flapping: bool
     ) -> dict:
@@ -135,6 +164,7 @@ class ParityAcceptance(SchemaEvolutionMixin, ParityTransportMixin, Acceptance):
             assert notice["status"] == "suppressed"
             flap = notice["payload"]["flapping"]
             assert flap["event"] == "active" and flap["health"] == "OK"
+            assert flap["failure_episodes"] == 3
             observation_id = outcome["latest_observation_id"]
         else:
             assert outcome["status"] == "closed"
@@ -151,7 +181,7 @@ class ParityAcceptance(SchemaEvolutionMixin, ParityTransportMixin, Acceptance):
 
     def local_files_and_processes(self) -> dict[str, Any]:
         target = "node:node-a/export"
-        stream_id = self.stream(target)["id"]
+        stream_id = self.wait_for_file_baseline(target)["id"]
         episodes = []
         for mode in ("missing", "stale", "invalid"):
             self.node_mode("node-a", export=mode)
