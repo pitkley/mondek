@@ -26,6 +26,10 @@ Each email identifies the problem, update or closure, check or shared condition,
 
 Every occurrence freezes the recipient, sender, public URL, content and `Message-ID`. Changing these settings affects new occurrences; it does not redirect queued notifications. Relay connection settings and credentials remain runtime-only, so credentials can be rotated without rewriting evidence or delivery history. An older queued webhook continues using its original webhook destination even after SMTP is selected. Keep the previous receiver available if those older notifications still need delivery.
 
+### Routed recipients in the cutover rehearsal
+
+[Recipient routing](NOTIFICATION-CUTOVER.md) uses a separate plain-text message. The subject identifies the event, visible health and check or group. The message includes the authorized contributor count, a bounded list of check and output keys or monitoring scopes, and a link to the controller’s Notifications page. An exact group uses the group delivery ID and lists up to 20 authorized alerts. No incident ID, private URL parameters or installation-wide incident summary enter the message. The final MIME message is limited to 256 KiB.
+
 ## Delivery and failure
 
 An attempt is committed before any SMTP I/O. Database transactions are closed while the controller talks to the relay. The relay's final acceptance response marks the attempt accepted; this does not prove inbox delivery or that a person read the message. The Runners & delivery page and incident notification history expose this distinction.

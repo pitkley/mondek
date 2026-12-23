@@ -152,16 +152,41 @@ defmodule Mondek.SMTPNotificationTest do
       Map.merge(target, %{
         id: Ecto.UUID.generate(),
         inserted_at: at(),
-        projection: %{"body" => body, "manifest" => manifest}
+        projection: %{
+          "body" => %{"label" => "private label", "kind" => "secret"},
+          "manifest" => manifest
+        }
       })
 
     assert {:error, :unsafe_projection} = Delivery.deliver_projection(row, bytes <> " ")
     for _ <- 1..2, do: assert({:ok, :smtp} = Delivery.deliver_projection(row, bytes))
     assert [a, b] = request(relay, "/records")
     assert a["occurrence_id"] == row.id
-    assert a["subject"] == "[Mondek] firing WARN"
+    assert a["subject"] == "[Mondek] Problem · WARN · disk / free"
     assert a["body"] == b["body"]
-    assert Jason.decode!(a["body"]) == body
+    assert a["body"] =~ "Check: disk · Output: free"
+    assert a["body"] =~ "1 contributor"
+    assert a["body"] =~ "https://mondek.example.invalid/notifications"
+    refute a["body"] =~ id
+    refute a["body"] =~ selector["runner_id"]
+    refute a["body"] =~ "fact_id"
+
+    envelope = %{row | id: Ecto.UUID.generate()}
+
+    grouped =
+      Jason.encode!(%{
+        kind: "exact_case",
+        count: 2,
+        members: [body, %{body | "label" => "cache / used"}]
+      })
+
+    assert {:ok, :smtp} = Delivery.deliver_group(envelope, grouped)
+    [_, _, group] = request(relay, "/records")
+    assert group["occurrence_id"] == envelope.id
+    assert group["body"] =~ "2 notifications"
+    assert group["body"] =~ "disk / free"
+    assert group["body"] =~ "cache / used"
+    refute group["body"] =~ row.id
   end
 
   test "synthetic receiver test uses only the chosen relay and carries no incident data" do

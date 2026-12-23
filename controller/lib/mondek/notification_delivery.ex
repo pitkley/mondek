@@ -228,58 +228,102 @@ defmodule Mondek.NotificationDelivery do
     end
   end
 
-  @doc "Send only the authorized document returned by committed named admission."
-  def deliver_projection(%{projection: %{"manifest" => manifest}} = row, bytes) do
-    if Mondek.NotificationProjection.matches?(manifest, bytes) do
-      case route(row) do
-        {:destination, _} -> deliver(encode_projection(row, bytes))
-        _ -> {:error, :configuration_unavailable}
-      end
+  @max_projection 262_144
+
+  @doc "Render from admitted bytes, using only the frozen transport metadata."
+  def render_projection(%{projection: %{"manifest" => manifest}} = row, bytes)
+      when is_binary(bytes) do
+    if Mondek.NotificationProjection.matches?(manifest, bytes),
+      do: encode_projection(row, bytes),
+      else: {:error, :unsafe_projection}
+  end
+
+  @doc "The group admission checks each member and binds the complete envelope digest."
+  def render_group(row, bytes) when is_binary(bytes) do
+    with true <- byte_size(bytes) <= @max_projection,
+         {:ok, %{"kind" => kind, "members" => members, "count" => count}} <- Jason.decode(bytes),
+         true <-
+           kind in ~w(exact_case interruptions) and is_list(members) and
+             count in 2..100 and length(members) == count do
+      encode_projection(row, bytes)
     else
-      {:error, :unsafe_projection}
+      _ -> {:error, :unsafe_projection}
     end
+  end
+
+  def deliver_projection(row, bytes) do
+    with {:ok, encoded} <- render_projection(row, bytes), do: deliver_named(encoded)
+  end
+
+  def deliver_group(row, bytes) do
+    with {:ok, encoded} <- render_group(row, bytes), do: deliver_named(encoded)
   end
 
   @doc false
   def deliver_routing_summary(target, id, at, count) when is_integer(count) and count > 0 do
     body = %{"kind" => "routing_issues", "count" => count, "path" => "/notifications"}
-    row = Map.merge(target, %{id: id, inserted_at: at, projection: %{"body" => body}})
-    deliver(encode_projection(row, Jason.encode!(body)))
+    row = Map.merge(target, %{id: id, inserted_at: at})
+    with {:ok, encoded} <- encode_projection(row, Jason.encode!(body)), do: deliver_named(encoded)
   end
 
-  defp encode_projection(%{destination: "webhook:" <> _} = row, bytes),
-    do: put_in(row.payload["webhook_delivery"]["body"], bytes)
+  defp deliver_named(row) do
+    case route(row) do
+      {:destination, _} -> deliver(row)
+      _ -> {:error, :configuration_unavailable}
+    end
+  end
+
+  defp encode_projection(_, bytes) when byte_size(bytes) > @max_projection,
+    do: {:error, :projection_too_large}
+
+  defp encode_projection(%{destination: "webhook:" <> _} = row, bytes) do
+    address = row.payload["webhook_delivery"]
+
+    rendered =
+      case address["template"] do
+        nil -> bytes
+        template -> Mondek.NotificationTemplate.render!(template, document(row, address, bytes))
+      end
+
+    {:ok, put_in(row.payload["webhook_delivery"]["body"], rendered)}
+  rescue
+    ArgumentError -> {:error, :webhook_template_failed}
+  end
 
   defp encode_projection(%{destination: "mailto:" <> recipient} = row, bytes) do
     address = row.payload["email"]
-    # Preserve the reviewed JSON as the MIME part. No installation template,
-    # subject labels, links or incident-wide context cross this boundary.
-    encoded =
-      Base.encode64(bytes)
-      |> String.codepoints()
-      |> Enum.chunk_every(76)
-      |> Enum.map_join("\r\n", &Enum.join/1)
+    doc = document(row, address, bytes)
+    notification = doc["notification"]
+    subject = String.slice("[Mondek] " <> notification["title"], 0, 180)
 
-    message =
+    text =
       Enum.join(
         [
-          "From: #{address["from"]}",
-          "To: #{recipient}",
-          "Date: #{mail_date(row.inserted_at)}",
-          "Subject: [Mondek] #{row.projection["body"]["kind"]} #{row.projection["body"]["health"]}",
-          "Message-ID: <#{row.id}@mondek.invalid>",
-          "X-Mondek-Occurrence: #{row.id}",
-          "MIME-Version: 1.0",
-          "Content-Type: text/plain; charset=UTF-8",
-          "Content-Transfer-Encoding: base64",
-          "",
-          encoded,
-          ""
+          notification["title"],
+          doc["evidence"]["scope"],
+          notification["summary"],
+          "Open Mondek: " <> doc["incident"]["url"],
+          "Notification created: " <> notification["created_at"]
         ],
-        "\r\n"
+        "\n\n"
       )
 
-    put_in(row.payload["email"]["message"], message)
+    message = mime(row, address, recipient, subject, text)
+
+    if byte_size(message) <= @max_projection,
+      do: {:ok, put_in(row.payload["email"]["message"], message)},
+      else: {:error, :projection_too_large}
+  end
+
+  defp encode_projection(_, _), do: {:error, :unsafe_projection}
+
+  defp document(row, address, bytes) do
+    Mondek.RoutedNotificationDocument.build(
+      Jason.decode!(bytes),
+      row.id,
+      row.inserted_at,
+      address["public_url"]
+    )
   end
 
   def deliver(%{destination: "mailto:" <> recipient} = occurrence) do
@@ -434,6 +478,10 @@ defmodule Mondek.NotificationDelivery do
       |> Enum.join("\n")
       |> String.slice(0, 24_000)
 
+    mime(occurrence, metadata, recipient, subject, body)
+  end
+
+  defp mime(occurrence, metadata, recipient, subject, body) do
     [
       "From: #{metadata["from"]}",
       "To: #{recipient}",

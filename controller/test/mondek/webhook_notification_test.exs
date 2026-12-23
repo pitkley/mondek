@@ -96,7 +96,7 @@ defmodule Mondek.WebhookNotificationTest do
     Repo.one!(Occurrence)
   end
 
-  defp file_config(directory, url, active, token) do
+  defp file_config(directory, url, active, token, template \\ nil) do
     path = Path.join(directory, "notifications.json")
 
     File.write!(
@@ -110,6 +110,7 @@ defmodule Mondek.WebhookNotificationTest do
             "id" => "ops",
             "url" => url,
             "label" => "Ops #{token}",
+            "template" => template,
             "headers" => %{"Authorization" => "Bearer #{token}"}
           },
           %{"type" => "webhook", "id" => "new", "url" => url <> "-new", "label" => "New"}
@@ -121,6 +122,142 @@ defmodule Mondek.WebhookNotificationTest do
     config = Mondek.NotificationDestinations.load!(path)
     Application.put_env(:mondek, :notification_destinations, config)
     Application.put_env(:mondek, :webhook, config.webhook)
+  end
+
+  test "named webhooks freeze Teams cards and expose only admitted recipient fields", %{
+    directory: directory
+  } do
+    url = receiver()
+    file_config(directory, url, "ops", "private")
+    plain = NotificationDelivery.named_target("ops")
+    file_config(directory, url, "ops", "private", "teams")
+    target = NotificationDelivery.named_target("ops")
+    id = "output:" <> Ecto.UUID.generate()
+
+    selector = %{
+      "kind" => "health",
+      "runner_id" => Ecto.UUID.generate(),
+      "source_id" => "source",
+      "check_key" => "disk",
+      "output_key" => "free",
+      "environment" => "private"
+    }
+
+    fact = %{
+      "id" => "fact",
+      "severity" => "CRIT",
+      "supporters" => [%{"id" => id, "selector" => selector}]
+    }
+
+    action = %{
+      "fact_id" => "fact",
+      "recipient" => "ops",
+      "status" => "direct",
+      "supporter_ids" => [id]
+    }
+
+    {:ok, body, manifest} =
+      Mondek.NotificationProjection.project(%{"purpose" => "firing", "facts" => [fact]}, action)
+
+    bytes = Mondek.NotificationProjection.body(body)
+
+    row =
+      Map.merge(target, %{
+        id: Ecto.UUID.generate(),
+        inserted_at: at(),
+        projection: %{"body" => %{"label" => "private"}, "manifest" => manifest}
+      })
+
+    assert {:error, :unsafe_projection} =
+             NotificationDelivery.deliver_projection(row, bytes <> " ")
+
+    assert {:ok, _} = NotificationDelivery.deliver_projection(row, bytes)
+    assert_receive {:received, card, headers, false}
+    assert {"x-mondek-occurrence", row.id} in headers
+
+    assert %{"type" => "message", "attachments" => [%{"content" => content}]} =
+             Jason.decode!(card)
+
+    assert content["type"] == "AdaptiveCard"
+
+    assert [
+             %{
+               "title" => "Open notifications",
+               "url" => "https://mondek.example.invalid/notifications"
+             }
+           ] = content["actions"]
+
+    assert card =~ "CRIT"
+    assert card =~ "Check: disk · Output: free"
+    assert card =~ "1 contributor"
+    refute card =~ "private"
+    refute card =~ "dummy-token"
+    refute card =~ selector["runner_id"]
+    refute card =~ id
+    file_config(directory, url, "ops", "rotated")
+    assert {:ok, _} = NotificationDelivery.deliver_projection(row, bytes)
+    assert_receive {:received, ^card, _, false}
+
+    assert {:ok, _} =
+             NotificationDelivery.deliver_projection(%{row | payload: plain.payload}, bytes)
+
+    assert_receive {:received, ^bytes, _, false}
+
+    envelope = %{row | id: Ecto.UUID.generate()}
+
+    grouped =
+      Jason.encode!(%{
+        kind: "exact_case",
+        count: 2,
+        members: [body, %{body | "label" => "cache / used"}]
+      })
+
+    assert {:ok, _} = NotificationDelivery.deliver_group(envelope, grouped)
+    assert_receive {:received, combined, group_headers, false}
+    assert {"x-mondek-occurrence", envelope.id} in group_headers
+    assert combined =~ "2 notifications"
+    assert combined =~ "disk / free"
+    assert combined =~ "cache / used"
+
+    assert {:ok, _} =
+             NotificationDelivery.deliver_routing_summary(target, Ecto.UUID.generate(), at(), 7)
+
+    assert_receive {:received, operator, _, false}
+    assert operator =~ "7 routing issues"
+    refute operator =~ "disk"
+
+    scoped =
+      put_in(row.payload["webhook_delivery"]["template"], %{
+        "id" => %{"$ref" => "notification.id"},
+        "title" => %{"$ref" => "notification.title"},
+        "incident" => %{"$ref" => "incident.id"},
+        "target" => %{"$ref" => "evidence.target"},
+        "environment" => %{"$ref" => "evidence.environment"}
+      })
+
+    assert {:ok, _} = NotificationDelivery.deliver_projection(scoped, bytes)
+    assert_receive {:received, custom, _, false}
+
+    assert Jason.decode!(custom) == %{
+             "id" => row.id,
+             "title" => "Problem · CRIT · disk / free",
+             "incident" => nil,
+             "target" => nil,
+             "environment" => nil
+           }
+
+    # A configured reference cannot look into the private projection or payload.
+    for template <- [
+          %{"$ref" => "manifest.supporter_ids"},
+          List.duplicate(%{"$ref" => "notification.title"}, 10001)
+        ] do
+      invalid = put_in(row.payload["webhook_delivery"]["template"], template)
+
+      assert {:error, :webhook_template_failed} =
+               NotificationDelivery.deliver_projection(invalid, bytes)
+    end
+
+    refute_receive {:received, _, _, _}
   end
 
   test "file webhooks use the frozen URL identity and current headers when draining", %{
