@@ -161,6 +161,7 @@ defmodule Mondek.NotificationProjectPreview do
               "Follow attempted receivers only, subject to current disclosure. Never redirect.",
             timing: "Direct when eligible. Protected and Immediate actions bypass exact cases."
           },
+          legacy_work: Mondek.NotificationAdoption.inventory(inventory.work.page),
           existing_work: inventory.work
         })
 

@@ -64,6 +64,11 @@ defmodule Mondek.NotificationRoutingHealth do
           scopes -> NotificationRoutingPreview.issues(project, scopes, available)
         end
 
+      issues =
+        if Mondek.NotificationAdoption.outstanding?(),
+          do: Map.put(issues, "legacy_disclosure", false),
+          else: issues
+
       %{"recipient" => recipient, "destination" => id} = project.operator
 
       issues =

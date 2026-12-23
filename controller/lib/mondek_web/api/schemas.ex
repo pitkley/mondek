@@ -591,6 +591,13 @@ defmodule MondekWeb.API.Schemas do
         :notification_project_release ->
           record(%{status: string(), id: nullable(string())}, [:status, :id])
 
+        a
+        when a in [
+               :notification_project_review_exhausted,
+               :notification_project_resolve_exhausted
+             ] ->
+          MondekWeb.API.ExhaustedNotificationSchemas.response(a)
+
         :notification_project_preview ->
           MondekWeb.API.NotificationProjectSchemas.response()
 
