@@ -403,7 +403,7 @@ defmodule Mondek.FlapDelivery do
       Repo.all(
         from o in Occurrence,
           where:
-            o.incident_id == ^id and
+            is_nil(o.projection) and o.incident_id == ^id and
               fragment("? #>> '{flapping,episode_id}' = ?", o.payload, ^episode),
           distinct: true,
           limit: 2,

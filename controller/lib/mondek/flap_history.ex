@@ -30,7 +30,7 @@ defmodule Mondek.FlapHistory do
         JOIN assignments a ON a.id=i.assignment_id
         CROSS JOIN LATERAL (
           SELECT o.id FROM occurrences o
-          WHERE o.incident_id=i.id AND o.status='suppressed'
+          WHERE o.incident_id=i.id AND o.status='suppressed' AND o.projection IS NULL
             AND o.suppression->>'policy'='flapping'
           ORDER BY o.attention_revision DESC,o.id DESC OFFSET $1
         ) old
