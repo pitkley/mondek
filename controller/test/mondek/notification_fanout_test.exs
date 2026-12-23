@@ -69,7 +69,14 @@ defmodule Mondek.NotificationFanoutTest do
              ~w(notification_drain_1 notifications)
 
     opts = NotificationQueues.oban_options(queues: [notifications: 4, notification_legacy: 2])
-    assert Enum.sort(opts[:queues]) == [notification_drain_1: 2, notifications: 2]
+
+    assert Enum.sort(opts[:queues]) == [
+             notification_drain_1: 2,
+             notification_immediate_1: 1,
+             notification_immediate_2: 1,
+             notifications: 2
+           ]
+
     stream = Repo.get_by!(ResultStream, result_key: "capacity")
     preview = NotificationBehavior.for_result(Monitoring.stream_inspection(stream.id, at()), at())
 

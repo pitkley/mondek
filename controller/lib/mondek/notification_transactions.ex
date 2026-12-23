@@ -3,8 +3,8 @@
 defmodule Mondek.NotificationTransactions do
   @moduledoc """
   Bound simultaneous delivery transactions before checking out connections.
-  Siblings often serialize on the same case lock. Queue their callers locally
-  so unrelated ingestion can still use the pool. Never hold a slot over I/O.
+  Reserve one permit for Immediate work while a page can be admitted. Never
+  hold a slot over I/O. Both classes share a single permit in degraded mode.
   """
   use GenServer
   alias Mondek.Repo
@@ -14,9 +14,27 @@ defmodule Mondek.NotificationTransactions do
     GenServer.start_link(__MODULE__, slots, name: __MODULE__)
   end
 
-  def transaction(fun) do
+  def reserve(enabled), do: GenServer.call(__MODULE__, {:reserve, enabled})
+  def status, do: GenServer.call(__MODULE__, :status)
+
+  # Legacy receipts have no timeout replay protocol.
+  def transaction(fun), do: run(:routine, fun)
+
+  def transaction(class, fun) when class in [:routine, :immediate] do
+    run(class, fn ->
+      Repo.query!("SET LOCAL lock_timeout = '60ms'")
+      fun.()
+    end)
+  rescue
+    error in Postgrex.Error ->
+      if error.postgres[:code] == :lock_not_available,
+        do: {:error, :notification_lock_timeout},
+        else: reraise(error, __STACKTRACE__)
+  end
+
+  defp run(class, fun) do
     if Application.get_env(:mondek, :notification_destinations) && !Repo.in_transaction?() do
-      {server, ref} = GenServer.call(__MODULE__, :acquire, :infinity)
+      {server, ref} = GenServer.call(__MODULE__, {:acquire, class}, :infinity)
 
       try do
         Repo.transaction(fun)
@@ -29,12 +47,30 @@ defmodule Mondek.NotificationTransactions do
   end
 
   @impl true
-  def init(slots), do: {:ok, %{limit: slots, active: MapSet.new(), waiting: :queue.new()}}
+  def init(slots) do
+    reserve = Application.get_env(:mondek, :notification_reserve, false)
+    {:ok, %{limit: slots, active: %{}, waiting: [], reserve: reserve}}
+  end
 
   @impl true
-  def handle_call(:acquire, {pid, _} = from, state) do
-    request = {Process.monitor(pid), from}
-    {:noreply, grant(%{state | waiting: :queue.in(request, state.waiting)})}
+  def handle_call({:acquire, class}, {pid, _} = from, state) do
+    request = {Process.monitor(pid), from, class}
+    {:noreply, grant(%{state | waiting: state.waiting ++ [request]})}
+  end
+
+  def handle_call({:reserve, enabled}, _, state) do
+    if state.reserve != enabled, do: Application.put_env(:mondek, :notification_reserve, enabled)
+    {:reply, :ok, grant(%{state | reserve: enabled})}
+  end
+
+  def handle_call(:status, _, state) do
+    {:reply,
+     %{
+       limit: state.limit,
+       reserved: state.reserve,
+       routine: routine(state),
+       degraded: state.reserve and state.limit == 1
+     }, state}
   end
 
   @impl true
@@ -47,20 +83,35 @@ defmodule Mondek.NotificationTransactions do
   def handle_info({:DOWN, ref, :process, _, _}, state), do: {:noreply, release(state, ref)}
 
   defp release(state, ref) do
-    if MapSet.member?(state.active, ref) do
-      grant(%{state | active: MapSet.delete(state.active, ref)})
-    else
-      %{state | waiting: :queue.filter(fn {r, _} -> r != ref end, state.waiting)}
-    end
+    grant(%{
+      state
+      | active: Map.delete(state.active, ref),
+        waiting: List.keydelete(state.waiting, ref, 0)
+    })
   end
 
+  defp routine(state), do: Enum.count(state.active, fn {_, class} -> class == :routine end)
+
+  defp grant(state) when map_size(state.active) >= state.limit, do: state
+
   defp grant(state) do
-    with true <- MapSet.size(state.active) < state.limit,
-         {{:value, {ref, from}}, waiting} <- :queue.out(state.waiting) do
-      GenServer.reply(from, {self(), ref})
-      %{state | active: MapSet.put(state.active, ref), waiting: waiting}
-    else
-      _ -> state
+    reserved = state.reserve and state.limit > 1 and routine(state) >= state.limit - 1
+
+    next =
+      if reserved, do: List.keyfind(state.waiting, :immediate, 2), else: List.first(state.waiting)
+
+    case next do
+      nil ->
+        state
+
+      {ref, from, class} ->
+        GenServer.reply(from, {self(), ref})
+
+        grant(%{
+          state
+          | active: Map.put(state.active, ref, class),
+            waiting: List.delete(state.waiting, next)
+        })
     end
   end
 end

@@ -16,6 +16,7 @@ defmodule Mondek.NotificationActivation do
   def start_link(_) do
     case activate() do
       {:ok, binding} ->
+        :ok = Mondek.NotificationCapacity.reconcile()
         Application.put_env(:mondek, :notification_generation, binding)
         :ignore
 

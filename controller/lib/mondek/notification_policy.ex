@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationPolicy do
   @moduledoc """
-  Internal comparison policy only. The pointer never selects live transport.
+  Immutable comparison and explicitly activated live revisions.
   A removed policy has its own revision and nil manifest. An event keeps its
   original revision even when adoption, removal or reactivation races it.
   """
@@ -24,6 +24,26 @@ defmodule Mondek.NotificationPolicy do
     revision
   end
 
+  def live? do
+    [[live]] =
+      Repo.query!(
+        "SELECT live FROM notification_policy_snapshots JOIN notification_policy_pointer USING (revision)"
+      ).rows
+
+    live
+  end
+
+  def live?(revision) do
+    [[live]] =
+      Repo.query!("SELECT live FROM notification_policy_snapshots WHERE revision=$1", [revision]).rows
+
+    live
+  end
+
+  def ever_live? do
+    Repo.query!("SELECT FROM notification_policy_snapshots WHERE live LIMIT 1").num_rows == 1
+  end
+
   def snapshot!(revision) do
     [[manifest, endpoints]] =
       Repo.query!(
@@ -39,10 +59,15 @@ defmodule Mondek.NotificationPolicy do
       do: raise(ArgumentError, "Expected an operator identity")
   end
 
-  def install(manifest, review_token, expected_revision, actor) when is_binary(review_token) do
+  def install(manifest, review_token, expected_revision, actor, opts \\ [])
+
+  def install(manifest, review_token, expected_revision, actor, opts)
+      when is_binary(review_token) do
+    live = Keyword.get(opts, :live, false)
     validate_actor!(actor)
 
-    with {:ok, %{valid: true, revision: ^expected_revision}} <-
+    with :ok <- enabled(live),
+         {:ok, %{valid: true, revision: ^expected_revision}} <-
            NotificationProjectPreview.review(%{
              "manifest" => manifest,
              "review_token" => review_token
@@ -58,16 +83,18 @@ defmodule Mondek.NotificationPolicy do
           {identity(file, id), native_identity(id, endpoints[id]), project.endpoints[id]}
         end
 
-      exclusive(fn ->
+      change(live, project, fn ->
+        guard_mode!(live)
+        if live, do: Mondek.NotificationCapacity.verify!(project)
         NotificationProjectPreview.verify!(manifest, review_token, mounted)
 
-        case snapshot!(expected_revision) do
-          %{manifest: ^manifest, endpoints: ^endpoints} ->
+        case {snapshot!(expected_revision), live?(expected_revision)} do
+          {%{manifest: ^manifest, endpoints: ^endpoints}, ^live} ->
             expected_revision
 
           _ ->
             check_moves!(bindings)
-            revision = record!(expected_revision, manifest, endpoints, actor)
+            revision = record!(expected_revision, manifest, endpoints, actor, live)
             Enum.each(bindings, &bind!(&1, revision))
             revision
         end
@@ -79,7 +106,7 @@ defmodule Mondek.NotificationPolicy do
     end
   end
 
-  def install(_, _, _, _), do: {:error, :stale_review}
+  def install(_, _, _, _, _), do: {:error, :stale_review}
 
   def review_removal do
     with file when is_map(file) <- Application.get_env(:mondek, :notification_destinations),
@@ -91,6 +118,7 @@ defmodule Mondek.NotificationPolicy do
        %{
          revision: inventory.revision,
          destinations: file.active_ids,
+         drainers: Enum.sort(Map.keys(file.destinations) -- file.active_ids),
          disclosure: :all_installation_scopes,
          scopes: Enum.map(inventory.scopes, & &1.id),
          review_token: Phoenix.Token.sign(MondekWeb.Endpoint, @remove_salt, digest)
@@ -100,11 +128,13 @@ defmodule Mondek.NotificationPolicy do
     end
   end
 
-  def remove(review_token, expected_revision, actor) do
+  def remove(review_token, expected_revision, actor, opts \\ []) do
+    live = Keyword.get(opts, :live, false)
     validate_actor!(actor)
     mounted = NotificationProjectPreview.mounted_file()
 
-    exclusive(fn ->
+    change(live, nil, fn ->
+      guard_mode!(live)
       inventory = NotificationReviewInventory.boundary()
       file = Application.get_env(:mondek, :notification_destinations)
       digest = NotificationProjectPreview.digest(:remove, inventory, file, mounted)
@@ -118,10 +148,29 @@ defmodule Mondek.NotificationPolicy do
       guard_removal!(["default" | recipients])
 
       if snapshot!(expected_revision),
-        do: record!(expected_revision, nil, %{}, actor),
+        do: record!(expected_revision, nil, %{}, actor, false),
         else: expected_revision
     end)
   end
+
+  defp enabled(false), do: :ok
+
+  defp enabled(true) do
+    if Application.get_env(:mondek, :routed_notifications, false),
+      do: :ok,
+      else: {:error, :live_disabled}
+  end
+
+  defp guard_mode!(false) do
+    if live?(), do: Repo.rollback(:live_policy)
+  end
+
+  defp guard_mode!(true), do: :ok
+
+  defp change(false, _, fun), do: exclusive(fun)
+
+  defp change(true, project, fun),
+    do: Mondek.NotificationCapacity.change(project, fn -> exclusive(fun) end)
 
   defp exclusive(fun) do
     case NotificationActivation.exclusive(fun) do
@@ -136,19 +185,19 @@ defmodule Mondek.NotificationPolicy do
     end
   end
 
-  defp record!(previous, manifest, endpoints, actor) do
+  defp record!(previous, manifest, endpoints, actor, live) do
     revision = previous + 1
 
     Repo.query!(
-      "INSERT INTO notification_policy_snapshots(revision,manifest,endpoints,actor) VALUES ($1,$2,$3,$4)",
-      [revision, manifest, endpoints, actor]
+      "INSERT INTO notification_policy_snapshots(revision,manifest,endpoints,actor,live) VALUES ($1,$2,$3,$4,$5)",
+      [revision, manifest, endpoints, actor, live]
     )
 
     Repo.query!("UPDATE notification_policy_pointer SET revision=$1", [revision])
     revision
   end
 
-  defp identity(file, id) do
+  def identity(file, id) do
     case file.destinations[id] do
       %{type: :webhook, url: url} ->
         physical = NotificationDestinations.endpoint(url)
