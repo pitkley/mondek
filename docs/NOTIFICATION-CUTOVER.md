@@ -22,6 +22,8 @@ Use authenticated POSTs under `/api/v1/notification-project`. All operators reta
 | `review-replacement` → `replace` | Review the occurrence ID and warning before confirming with a token. Both versions may arrive. |
 | `review-release` → `release` | Select a missed event ID, fact, recipient and destination. Submit those fields again with the returned token within five minutes. Check the outcome. A reservation still requires admission. |
 | `review-exhausted` → `resolve-exhausted` | Select an exhausted routed occurrence by ID and choose `retry` or `abandon`. Confirm with that ID, action and token. Review the old and new budgets and the warning first. |
+| `list-exhausted` | Send a named `destination`. Use `next_cursor` as `cursor` to fetch another page of up to 50. The count includes all remaining rows after the cursor. |
+| `review-exhausted-destination` → `resolve-exhausted-destination` | Review all exhausted messages for one named `destination` with `action` set to `retry` or `abandon`. Confirm with that destination, action and `review_token`. |
 | `review-removal` → `remove` | Review with an empty object, then confirm the revision and token. |
 
 An unqueued miss survives a new grant or restored destination. Review each desired endpoint separately from the preview's missed list. A changed acknowledgement can invalidate confirmation. Held work with an existing obligation follows its own eligibility checks. A delivery pause preserves the obligation.
@@ -39,6 +41,10 @@ Old attempted messages keep their original debt. The controller cannot prove tha
 ## Exhausted routed messages
 
 A reviewed retry keeps message identity and starts a fresh bounded credit epoch. An earlier attempt may have arrived. Abandonment ends that version and records the operator, action, policy revision, spent credits and budget. Abandoning an opening preserves any owed recovery. Abandoning a closure can leave the receiver showing an open alert. Settle each endpoint separately before reviewing removal. An executing job or pending receipt can require waiting and reviewing again.
+
+Routing health includes each exhausted routed message in its issue count. The project preview also exposes the subtotal in `routing_health.exhausted`. To handle an outage, check the destination list and review the total, closure count, proposed budget per message and warning. The destination token binds the operator, action, budget, policy revision, exact messages and credit epochs. New exhaustion or settlement before confirmation invalidates the review.
+
+Confirmation processes up to 50 messages per call. While `next_token` is present, repeat the same confirmation with that value as `review_token`. Each token lasts five minutes. Earlier pages remain committed. A changed remaining set, interruption or expired token may require a fresh review of outstanding messages. Each successful change commits with its own audit entry. Check every page for `skipped` results and their reasons. These messages can require individual review, for example when a receiver has lost access. Monitoring retries can share a scheduled delivery.
 
 ## Verification boundary
 

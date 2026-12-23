@@ -85,6 +85,213 @@ defmodule MondekWeb.ExhaustedNotificationsTest do
     result
   end
 
+  defp destination_command(step, params, status \\ 200) do
+    conn =
+      build_conn()
+      |> put_req_header("content-type", "application/json")
+      |> post("/api/v1/notification-project/" <> step, Jason.encode!(params))
+
+    result = json_response(conn, status)
+    assert_operation_response(conn)
+    refute conn.resp_body =~ "example.invalid"
+    result
+  end
+
+  test "routing health counts every exhausted message and the filtered list isolates destinations",
+       %{a: a, b: b} do
+    alias Mondek.NotificationRoutingHealth, as: Health
+    Repo.query!("UPDATE notification_routing_health SET state='{}'")
+    on_exit(fn -> Repo.query!("UPDATE notification_routing_health SET state='{}'") end)
+    exhaust(a)
+    exhaust(b)
+    assert :ok = Health.perform(nil)
+    assert %{count: 2, exhausted: 2, status: "pending"} = Health.status()
+
+    for row <- [a, b] do
+      params = %{"destination" => row.projection["destination"]}
+
+      assert %{
+               "items" => [%{"id" => id, "epoch" => 1, "spent" => 1}],
+               "count" => 1,
+               "next_cursor" => nil
+             } =
+               destination_command("list-exhausted", params)
+
+      assert id == row.id
+      params = Map.put(params, "action", "abandon")
+      %{"review_token" => token} = destination_command("review-exhausted-destination", params)
+
+      assert %{"items" => [%{"id" => ^id, "status" => "abandoned"}], "next_token" => nil} =
+               destination_command(
+                 "resolve-exhausted-destination",
+                 Map.put(params, "review_token", token)
+               )
+    end
+
+    assert :ok = Health.perform(nil)
+    assert %{count: 0, exhausted: 0, status: "clear"} = Health.status()
+  end
+
+  test "destination retry binds actor, action, destination and credit epoch, and rechecks access",
+       %{a: a, b: b} do
+    exhaust(a)
+    exhaust(b)
+    dest = a.projection["destination"]
+    params = %{"destination" => dest, "action" => "retry"}
+
+    %{"review_token" => token, "count" => 1, "new_budget" => 1} =
+      destination_command("review-exhausted-destination", params)
+
+    request = Map.put(params, "review_token", token)
+
+    assert {:error, :stale_review} =
+             ExhaustedNotifications.resolve_destination(dest, "retry", token, "someone else")
+
+    destination_command("resolve-exhausted-destination", %{request | "action" => "abandon"}, 409)
+
+    destination_command(
+      "resolve-exhausted-destination",
+      %{request | "destination" => b.projection["destination"]},
+      409
+    )
+
+    assert %{"items" => [%{"status" => "pending"}]} =
+             destination_command("resolve-exhausted-destination", request)
+
+    exhaust(a)
+    destination_command("resolve-exhausted-destination", request, 409)
+    %{"review_token" => token} = destination_command("review-exhausted-destination", params)
+
+    assert {:ok, "pending"} =
+             NotificationRestrictions.deny(
+               Ecto.UUID.generate(),
+               a.projection["recipient"],
+               "*",
+               "ops"
+             )
+
+    assert %{"items" => [%{"status" => "skipped", "reason" => "not_retryable"}]} =
+             destination_command(
+               "resolve-exhausted-destination",
+               Map.put(params, "review_token", token)
+             )
+
+    assert [["retry", 1]] =
+             Repo.query!("SELECT action,epoch FROM notification_exhaustion_actions").rows
+  end
+
+  test "a monitoring member checks its shared receipt and leaves the other members scheduled" do
+    alias Mondek.MonitoringLoss
+    {:ok, _} = MonitoringLoss.reconcile(at())
+    {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at(), 86_400))
+
+    [[event]] =
+      Repo.query!("SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring'").rows
+
+    {:ok, rows} = NotificationQualification.stage(event)
+
+    job =
+      Repo.one!(from j in Oban.Job, where: fragment("?->>'monitoring_event'=?", j.args, ^event))
+
+    peer = Enum.find(rows, &(&1.id != job.args["occurrence_id"]))
+    exhaust(peer)
+    params = %{"destination" => peer.projection["destination"], "action" => "abandon"}
+    %{"review_token" => token} = destination_command("review-exhausted-destination", params)
+    args = Map.put(job.args, "receipt", %{"accepted" => true})
+    Repo.update_all(from(j in Oban.Job, where: j.id == ^job.id), set: [args: args])
+
+    assert %{"items" => [%{"status" => "skipped", "reason" => "delivery_in_progress"}]} =
+             destination_command(
+               "resolve-exhausted-destination",
+               Map.put(params, "review_token", token)
+             )
+
+    Repo.update_all(from(j in Oban.Job, where: j.id == ^job.id), set: [args: job.args])
+    leader = Enum.find(rows, &(&1.id == job.args["occurrence_id"]))
+    exhaust(leader)
+    token = command("review", leader, "abandon")["review_token"]
+    command("resolve", leader, "abandon", token)
+    assert Repo.reload!(job).state == "available"
+    assert Repo.reload!(peer).status == "exhausted"
+  end
+
+  test "a large outage resolves in signed pages without admitting unreviewed siblings" do
+    alias Mondek.{ResultStream, MonitoringLoss}
+    sample = Repo.one!(from s in ResultStream, order_by: s.id, limit: 1)
+
+    for i <- 1..50 do
+      Repo.insert!(%ResultStream{
+        assignment_id: sample.assignment_id,
+        result_key: "extra-#{i}",
+        label: "Extra #{i}",
+        target: sample.target
+      })
+    end
+
+    {:ok, _} = MonitoringLoss.reconcile(at())
+    {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at(), 86_400))
+
+    [[event]] =
+      Repo.query!("SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring'").rows
+
+    {:ok, [first | others]} = NotificationQualification.stage(event)
+    exhaust(first)
+    params = %{"destination" => first.projection["destination"], "action" => "retry"}
+    %{"review_token" => old} = destination_command("review-exhausted-destination", params)
+    rows = Enum.filter(others, &(&1.destination == first.destination))
+    for row <- rows, do: exhaust(row)
+    count = length(rows) + 1
+    assert count > 50
+
+    destination_command(
+      "resolve-exhausted-destination",
+      Map.put(params, "review_token", old),
+      409
+    )
+
+    assert [] == Repo.query!("SELECT FROM notification_exhaustion_actions").rows
+    list = Map.delete(params, "action")
+    %{"next_cursor" => cursor, "items" => head} = destination_command("list-exhausted", list)
+
+    %{"next_cursor" => nil, "items" => tail} =
+      destination_command("list-exhausted", Map.put(list, "cursor", cursor))
+
+    assert length(head) == 50
+    assert MapSet.new(head ++ tail, & &1["id"]) == MapSet.new([first | rows], & &1.id)
+
+    %{"review_token" => token, "count" => ^count} =
+      destination_command("review-exhausted-destination", params)
+
+    %{"items" => items, "next_token" => next} =
+      destination_command("resolve-exhausted-destination", Map.put(params, "review_token", token))
+
+    assert length(items) == 50
+
+    destination_command(
+      "resolve-exhausted-destination",
+      Map.put(params, "review_token", token),
+      409
+    )
+
+    %{"next_token" => nil, "remaining" => 0} =
+      destination_command("resolve-exhausted-destination", Map.put(params, "review_token", next))
+
+    assert [[^count]] =
+             Repo.query!(
+               "SELECT count(*) FROM notification_exhaustion_actions WHERE action='retry' AND actor='Local operator'"
+             ).rows
+
+    assert [[1, ^count]] =
+             Repo.query!(
+               """
+               SELECT count(DISTINCT j.id), count(*) FROM oban_jobs j
+               JOIN occurrences o ON o.monitoring_dispatch_id=j.id
+               WHERE j.state='scheduled' AND j.args->>'monitoring_event'=$1
+               """,
+               [event]
+             ).rows
+  end
+
   test "retry requires a fresh review for each epoch and keeps the original message", %{a: a} do
     original = exhaust(a)
     assert [%{id: id, status: "exhausted", deadline: nil}] = NotificationQualification.issues()
@@ -162,8 +369,19 @@ defmodule MondekWeb.ExhaustedNotificationsTest do
     assert {:ok, review} = NotificationPolicy.review_removal()
     remove = fn -> NotificationPolicy.remove(review.review_token, 2, "ops", live: true) end
     assert {:error, :outstanding_endpoint} = remove.()
-    token = command("review", first, "abandon")["review_token"]
-    command("resolve", first, "abandon", token)
+    params = %{"destination" => first.projection["destination"], "action" => "abandon"}
+
+    assert %{"review_token" => token, "closures" => 1, "warning" => warning} =
+             destination_command("review-exhausted-destination", params)
+
+    assert warning =~ "open alert"
+
+    assert %{"items" => [%{"status" => "abandoned"}]} =
+             destination_command(
+               "resolve-exhausted-destination",
+               Map.put(params, "review_token", token)
+             )
+
     assert {:error, :outstanding_endpoint} = remove.()
     token = command("review", second, "retry")["review_token"]
     command("resolve", second, "retry", token)
