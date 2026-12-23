@@ -29,7 +29,7 @@ defmodule Mondek.FlapDelivery do
 
   def suppression(_, _), do: nil
 
-  def defer(stream, event) do
+  def defer(stream, event, mode) do
     observation = stream.current["observation_id"]
     episode = stream.flapping["episode_id"]
     # A previous recipient may still be owed stability after a route edit.
@@ -54,7 +54,8 @@ defmodule Mondek.FlapDelivery do
         stream.id,
         observation,
         Monitoring.parse!(stream.current["received_at"]),
-        outcomes
+        outcomes,
+        %{kind: "flapping_#{event}", event: event, mode: mode, deferred: nil, incident: nil}
       )
 
     frozen =
@@ -133,12 +134,11 @@ defmodule Mondek.FlapDelivery do
     end
   end
 
-  def plan(_, _, nil, nil, _, _, _), do: []
+  def plan(_, _, nil, nil, _, _, _, _), do: []
 
-  def plan(stream, incident, kind, event, originals, deferred, legacy?) do
+  def plan(stream, incident, kind, event, originals, deferred, legacy?, mode) do
     active = NotificationDelivery.active_targets()
     targets = if originals == [], do: active, else: originals
-    mode = Mondek.FlappingPolicy.mode()
 
     cond do
       !stream.flapping["active"] and is_nil(event) ->

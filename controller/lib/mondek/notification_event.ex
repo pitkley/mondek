@@ -8,7 +8,7 @@ defmodule Mondek.NotificationEvent do
   """
   alias Mondek.{NotificationOwnership, Repo}
 
-  def record!(kind, owner, replay, at, outcomes) do
+  def record!(kind, owner, replay, at, outcomes, transition \\ nil) do
     material =
       Enum.any?(outcomes, fn {_, decision, _, _, _} ->
         decision in [:created, :deferred, :suppressed]
@@ -42,7 +42,15 @@ defmodule Mondek.NotificationEvent do
           store!(id, outcomes)
 
           if revision,
-            do: Mondek.NotificationEvidence.capture!(id, kind, owner, revision, outcomes)
+            do:
+              Mondek.NotificationEvidence.capture!(
+                id,
+                kind,
+                owner,
+                revision,
+                outcomes,
+                transition
+              )
 
           Ecto.UUID.load!(id)
 

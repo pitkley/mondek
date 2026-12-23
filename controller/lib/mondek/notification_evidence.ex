@@ -18,9 +18,11 @@ defmodule Mondek.NotificationEvidence do
     ResultStream
   }
 
-  def capture!(event, kind, owner, revision, outcomes) do
+  def capture!(event, kind, owner, revision, outcomes, transition) do
     ids = outcomes |> Enum.map(&elem(&1, 3)) |> Enum.uniq() |> Enum.sort()
-    evidence = Map.put(snapshot(kind, owner, ids, outcomes), :event_id, Ecto.UUID.load!(event))
+
+    evidence =
+      Map.put(snapshot(kind, owner, ids, outcomes, transition), :event_id, Ecto.UUID.load!(event))
 
     Repo.query!(
       """
@@ -33,7 +35,7 @@ defmodule Mondek.NotificationEvidence do
     Repo.query!("SELECT pg_notify('public.oban_mondek_due','{}')")
   end
 
-  defp snapshot("individual", stream, ids, outcomes) do
+  defp snapshot("individual", stream, ids, outcomes, transition) do
     # Native suppression and terminal debt can differ per legacy receiver.
     # Do not let file ordering turn an ambiguous boundary into a new page.
     variants =
@@ -57,7 +59,46 @@ defmodule Mondek.NotificationEvidence do
           select: {s, a}
       )
 
-    payload = if is_map(message), do: message.payload, else: s.current
+    # The reducer's transition is independent of every legacy recipient's
+    # suppression and attempted scope. A named recipient needs its own
+    # decision, including when all legacy receivers skipped this recovery.
+    episode = if s.flapping["active"] || transition.event, do: s.flapping["episode_id"]
+
+    flap_event =
+      cond do
+        transition.event -> Atom.to_string(transition.event)
+        episode -> "active"
+        true -> nil
+      end
+
+    boundary = %{
+      kind: transition.kind,
+      episode_id: episode,
+      flap_event: flap_event,
+      flap_mode: if(episode, do: transition.mode),
+      deferred_event_id: transition.deferred
+    }
+
+    payload =
+      cond do
+        transition.incident ->
+          incident = transition.incident
+          healthy = incident.status == "closed" or Incident.provisional_recovery?(incident)
+
+          %{
+            "health" => if(healthy, do: "OK", else: incident.health),
+            "impacts" => if(healthy, do: [], else: incident.impacts),
+            "incident_id" => incident.id,
+            "attention_revision" => incident.attention_revision
+          }
+
+        is_map(message) ->
+          message.payload
+
+        true ->
+          s.current
+      end
+
     severity = payload["health"]
     impacts = Enum.map(payload["impacts"] || [], & &1["key"])
     supporter = support(s, a, payload["incident_id"])
@@ -66,7 +107,12 @@ defmodule Mondek.NotificationEvidence do
     source = Enum.find(ids, &String.starts_with?(&1, "observation:"))
 
     %{
-      purpose: if(mixed, do: "mixed_boundary", else: reason),
+      purpose:
+        if(mixed,
+          do: "mixed_boundary",
+          else: if(outcome == :skipped, do: transition.kind, else: reason)
+        ),
+      boundary: boundary,
       assignment_id: a.id,
       incident_id: payload["incident_id"],
       revision: payload["attention_revision"],
@@ -75,7 +121,7 @@ defmodule Mondek.NotificationEvidence do
     }
   end
 
-  defp snapshot("condition", id, _, _) do
+  defp snapshot("condition", id, _, _, _) do
     group = Repo.get!(ConditionIncident, id)
 
     members =
@@ -114,13 +160,14 @@ defmodule Mondek.NotificationEvidence do
 
     %{
       purpose: if(group.status == "open", do: "support", else: "closure"),
+      boundary: %{kind: if(group.status == "open", do: "support", else: "closure")},
       fingerprint: group.support_fingerprint,
       revision: group.attention_revision,
       facts: facts
     }
   end
 
-  defp snapshot("monitoring", id, ids, _) do
+  defp snapshot("monitoring", id, ids, _, _) do
     incident = Repo.get!(MonitoringIncident, id)
 
     selector =
@@ -133,6 +180,7 @@ defmodule Mondek.NotificationEvidence do
 
     %{
       purpose: if(incident.status == "open", do: "interruption", else: "closure"),
+      boundary: %{kind: if(incident.status == "open", do: "interruption", else: "closure")},
       facts: for(gap <- ids, do: %{id: gap, supporters: [supporter]})
     }
   end
