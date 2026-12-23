@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs 2 10
 # Arguments: endpoint slots (2 or 3) and offered reports per second (10 or 40),
+# --urgent-loss 10|40 during a 5,000-interruption outage with Routine workers,
 # --stage for a 5,000-interruption two-destination staging probe, or
 # --held 0|100|400 for a new page alongside acknowledged Immediate messages.
 Code.require_file("notification_ingestion.exs", __DIR__)
@@ -49,10 +50,10 @@ defmodule NotificationRoutedProfile do
       send(owner, {:group, conn.request_path, id, Enum.map(members, & &1["kind"])})
     end
 
-    urgency = doc["urgency"]
+    urgency = doc["urgency"] || get_in(doc, ["members", Access.at(0), "urgency"])
     send(owner, {urgency, self(), conn.request_path, id, now()})
 
-    if urgency == "routine" and System.argv() != ["--groups"] do
+    if urgency == "routine" and hd(System.argv()) not in ["--groups", "--urgent-loss"] do
       receive do
         :release -> :ok
       after
@@ -95,7 +96,8 @@ defmodule NotificationRoutedProfile do
       configure(path, port)
       {:ok, _} = Application.ensure_all_started(:mondek)
       {:ok, _} = Fixtures.connect()
-      install()
+      loss = if hd(System.argv()) == "--urgent-loss", do: NotificationIngestion.seed!()
+      install(loss)
       %{limit: 4, reserved: true} = NotificationTransactions.status()
 
       result =
@@ -108,6 +110,9 @@ defmodule NotificationRoutedProfile do
 
           ["--groups"] ->
             groups()
+
+          ["--urgent-loss", rate] when rate in ["10", "40"] ->
+            urgent_loss(loss, String.to_integer(rate))
 
           ["--stage"] ->
             stage(1)
@@ -150,7 +155,7 @@ defmodule NotificationRoutedProfile do
     Application.put_env(:mondek, :routed_notifications, true)
   end
 
-  defp install do
+  defp install(probe) do
     runner = Fixtures.control()["installation_id"]
 
     health = %{
@@ -199,6 +204,35 @@ defmodule NotificationRoutedProfile do
       ]
     }
 
+    manifest =
+      if probe do
+        {%{"installation_id" => runner}, assignment} = probe
+        match = %{"kind" => "runner", "runner_id" => runner}
+        mapping = %{"id" => "urgent-loss", "recipient" => "ops", "match" => match}
+
+        health_mapping = %{
+          "id" => "urgent-source",
+          "recipient" => "ops",
+          "match" => %{"kind" => "health", "runner_id" => runner, "source_id" => assignment}
+        }
+
+        override = %{
+          "id" => "page",
+          "priority" => 1,
+          "runner_id" => runner,
+          "loss" => "immediate"
+        }
+
+        page = route.("urgent", 1, Map.put(match, "urgency", "immediate"), ["sink"])
+
+        manifest
+        |> Map.put("loss_overrides", [override])
+        |> Map.update!("mappings", &[mapping, health_mapping | &1])
+        |> Map.update!("routes", &[page | &1])
+      else
+        manifest
+      end
+
     {:ok, %{valid: true, review_token: token}} =
       NotificationProjectPreview.review(%{"manifest" => manifest})
 
@@ -214,6 +248,7 @@ defmodule NotificationRoutedProfile do
           notifications: 4,
           notification_staging: 2,
           monitoring_staging: 1,
+          monitoring_staging_immediate: 1,
           notification_comparisons: 2,
           notification_control: 1
         ],
@@ -233,7 +268,7 @@ defmodule NotificationRoutedProfile do
 
     # Disabling plugins also disables Oban's leader and scheduled-job staging.
     opts =
-      if hd(System.argv()) in ["--locks", "--held", "--stage", "--groups"],
+      if hd(System.argv()) in ["--locks", "--held", "--stage", "--groups", "--urgent-loss"],
         do: Keyword.merge(opts, plugins: [], peer: {Oban.Peers.Isolated, leader?: true}),
         else: opts
 
@@ -542,6 +577,89 @@ defmodule NotificationRoutedProfile do
     end
   end
 
+  # Hold back a single loss on a second real runner until at least one
+  # Routine page has committed. Time from the end of the loss transaction.
+  defp urgent_loss({runner, assignment}, rate) do
+    baseline = DateTime.utc_now()
+
+    reconcile = fn at ->
+      {:ok, _} =
+        Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
+          Mondek.Maintenance.lock!(:shared)
+          MonitoringLoss.reconcile_runner!(runner["installation_id"], at, assignment)
+        end)
+    end
+
+    reconcile.(baseline)
+    seed_outage(1, @gaps)
+    {:ok, 1} = Mondek.NotificationComparison.tick()
+
+    workers(2, fn ->
+      wait(
+        fn ->
+          Repo.exists?(Occurrence) and
+            Repo.exists?(
+              from j in Oban.Job,
+                where: j.worker == "Mondek.NotificationComparison" and j.state == "completed"
+            )
+        end,
+        60_000
+      )
+
+      start = now()
+      probes = for _ <- 1..div(rate, 10), do: NotificationIngestion.start()
+      before = Repo.aggregate(Occurrence, :count)
+      true = before in 1..(2 * @gaps - 1)
+      started = now()
+      reconcile.(DateTime.add(baseline, 86_400))
+      eligible = now()
+      {_, id, called} = arrival("immediate", "/sink")
+
+      wait(fn ->
+        Repo.query!(
+          """
+            SELECT FROM notification_envelope_members m JOIN attempts a ON a.id=m.attempt_id
+            WHERE m.envelope_id=$1 AND a.status='accepted'
+          """,
+          [Ecto.UUID.dump!(id)]
+        ).num_rows == 1
+      end)
+
+      receipt = now()
+      true = Repo.aggregate(Occurrence, :count) < 2 * @gaps
+      true = Repo.exists?(from j in Oban.Job, where: j.queue == "monitoring_staging_immediate")
+
+      wait(
+        fn ->
+          Repo.aggregate(from(o in Occurrence, where: o.status == "delivered"), :count) ==
+            2 * @gaps + 1
+        end,
+        300_000
+      )
+
+      %{
+        interruptions: @gaps,
+        messages_before: before,
+        ingestion: stats(probes, start),
+        offered: rate,
+        ingest_ms: (eligible - started) / 1000,
+        first_call_ms: (called - eligible) / 1000,
+        receipt_ms: (receipt - eligible) / 1000,
+        elapsed_ms: (now() - start) / 1000
+      }
+    end)
+  end
+
+  defp staging_count do
+    [[count]] =
+      Repo.query!(
+        "SELECT count(*) FROM notification_decision_work WHERE kind='monitoring' AND staging_job IS NOT NULL"
+      ).rows
+
+    count
+  end
+
   defp stage(events) do
     seed_outage(events, @gaps)
     total = events * @gaps
@@ -565,9 +683,7 @@ defmodule NotificationRoutedProfile do
         60_000
       )
 
-      ^events =
-        Repo.aggregate(from(j in Oban.Job, where: j.queue == "monitoring_staging"), :count)
-
+      ^events = staging_count()
       urgent = probe(@peer, "readiness", "/peer")
 
       {deny_us, {:ok, "pending"}} =
@@ -580,27 +696,12 @@ defmodule NotificationRoutedProfile do
           )
         end)
 
-      true =
-        Repo.exists?(
-          from j in Oban.Job,
-            where:
-              j.worker == "Mondek.NotificationStagingWorker" and j.state == "executing" and
-                fragment(
-                  "?->>'event_id' IN (SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring')",
-                  j.args
-                )
-        )
+      ^events = staging_count()
 
       wait(
         fn ->
           Process.sleep(100)
-
-          Repo.aggregate(
-            from(j in Oban.Job,
-              where: j.queue == "monitoring_staging" and j.state == "completed"
-            ),
-            :count
-          ) == events
+          staging_count() == 0
         end,
         300_000
       )
