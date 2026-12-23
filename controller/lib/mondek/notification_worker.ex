@@ -67,6 +67,7 @@ defmodule Mondek.NotificationWorker do
       Mondek.NotificationActivation.lock!()
       Mondek.Maintenance.lock!(:shared)
       occurrence = Repo.get!(Occurrence, id)
+      if occurrence.projection, do: Repo.rollback(:named_admission_required)
       case_id = Mondek.CorrelationDelivery.lock_native!(occurrence)
       context = Monitoring.lock_delivery_context!(occurrence, at)
       occurrence = Repo.one!(from o in Occurrence, where: o.id == ^id, lock: "FOR UPDATE")

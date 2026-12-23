@@ -92,6 +92,10 @@ defmodule Mondek.NotificationDelivery do
 
   def active_target, do: hd(active_targets())
 
+  @doc false
+  def named_target(id),
+    do: target(Application.fetch_env!(:mondek, :notification_destinations), id)
+
   defp target(file, id) do
     case Map.fetch!(file.destinations, id) do
       %{type: :smtp, to: mailbox} ->
