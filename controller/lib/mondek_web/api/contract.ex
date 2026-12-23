@@ -65,6 +65,8 @@ defmodule MondekWeb.API.Contract do
     do:
       Map.get(
         %{
+          notification_project_review_exhausted: "reviewExhaustedNotificationProject",
+          notification_project_resolve_exhausted: "resolveExhaustedNotificationProject",
           notification_project_review_release: "reviewNotificationRelease",
           notification_project_release: "releaseNotificationDecision",
           notification_project_apply: "applyNotificationProject",
@@ -366,6 +368,10 @@ defmodule MondekWeb.API.Contract do
 
       :observations ->
         S.ref("ObservationEnvelope")
+
+      a
+      when a in [:notification_project_review_exhausted, :notification_project_resolve_exhausted] ->
+        MondekWeb.API.ExhaustedNotificationSchemas.request(a)
 
       :notification_project_preview ->
         MondekWeb.API.NotificationProjectSchemas.request()

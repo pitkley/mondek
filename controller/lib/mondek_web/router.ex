@@ -189,6 +189,14 @@ defmodule MondekWeb.Router do
     get "/runners", API.V1.RunnersController, :runners
     get "/runners/:id", API.V1.RunnersController, :runner
 
+    post "/notification-project/review-exhausted",
+         API.V1.ExhaustedNotificationsController,
+         :notification_project_review_exhausted, log: false
+
+    post "/notification-project/resolve-exhausted",
+         API.V1.ExhaustedNotificationsController,
+         :notification_project_resolve_exhausted, log: false
+
     post "/notification-project/review-release",
          API.V1.NotificationsController,
          :notification_project_review_release, log: false

@@ -277,6 +277,50 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     assert jobs(Mondek.NotificationWorker) == []
   end
 
+  test "an unsent opening is reviewed against live evidence and never broadcasts on adoption",
+       ctx do
+    ingest(measurement("CRIT"))
+    [a, b] = Repo.all(from o in Occurrence, order_by: o.destination)
+    {:ok, review} = NotificationProjectPreview.review(%{"manifest" => ctx.manifest})
+
+    assert [%{open: 1, unsettled: 1}, %{open: 1, unsettled: 1}] =
+             review.legacy_work.by_destination
+
+    activate(%{ctx | token: review.review_token})
+    alias Mondek.NotificationQualification, as: Q
+    assert Enum.any?(Q.issues(), &(&1.id == a.id))
+    item = %{"id" => a.id, "fact" => "legacy", "recipient" => "ops", "destination" => "a"}
+    assert {:ok, %{status: "eligible", review_token: token}} = Q.release(item, "operator")
+    assert jobs(NotificationStagingWorker) == []
+    assert jobs(RoutedNotificationWorker) == []
+
+    assert {:ok, %{status: "reserved", id: id}} =
+             Q.release(Map.put(item, "review_token", token), "operator")
+
+    assert [job] = stage()
+    assert job.args["occurrence_id"] == id
+    assert Repo.reload!(a).status == "superseded"
+    assert Repo.reload!(b).status == "pending"
+    assert :ok = RoutedNotificationWorker.perform(job)
+    assert_receive {:request, ^id, "/a", %{"health" => "CRIT"}, _, _}
+    ingest(measurement("OK", 2))
+    assert [_, close] = stage()
+    assert :ok = RoutedNotificationWorker.perform(close)
+    assert_receive {:request, _, "/a", %{"kind" => "resolved"}, _, _}
+  end
+
+  test "accepted installation openings and their blocked closures stay visible", ctx do
+    ingest(measurement("CRIT"))
+    [job | _] = jobs(Mondek.NotificationWorker)
+    assert :ok = Mondek.NotificationWorker.perform(job)
+    assert_receive {:request, id, _, _, _, _}
+    activate(ctx)
+    assert Enum.any?(Mondek.NotificationQualification.issues(), &(&1.id == id))
+    ingest(measurement("OK", 2))
+    close = Repo.one!(from o in Occurrence, where: o.kind == "resolved")
+    assert Enum.any?(Mondek.NotificationQualification.issues(), &(&1.id == close.id))
+  end
+
   test "transport backoff follows spent credits across Oban snoozes", ctx do
     activate(ctx)
     ingest(measurement("CRIT"))

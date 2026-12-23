@@ -64,7 +64,35 @@ defmodule Mondek.NotificationQualification do
   def release(item, actor) do
     NotificationPolicy.validate_actor!(actor)
 
-    transaction(item["id"], nil, fn c ->
+    if item["fact"] == "legacy" do
+      case Repo.transaction(fn ->
+             NotificationActivation.lock!()
+             Maintenance.lock!(:shared)
+             Correlations.lock!(:shared)
+             {event, fact, legacy} = Mondek.NotificationAdoption.prepare!(item)
+
+             case release_event(%{item | "fact" => fact}, actor, event) do
+               {:ok, %{status: "reserved", id: id} = result} ->
+                 Mondek.NotificationAdoption.settle!(legacy, Repo.get!(Occurrence, id))
+                 result
+
+               {:ok, result} ->
+                 Repo.rollback({:review, result})
+
+               {:error, reason} ->
+                 Repo.rollback(reason)
+             end
+           end) do
+        {:error, {:review, result}} -> {:ok, result}
+        result -> result
+      end
+    else
+      release_event(item, actor, item["id"])
+    end
+  end
+
+  defp release_event(item, actor, event) do
+    transaction(event, nil, fn c ->
       unless c.live, do: Repo.rollback(:inactive_route)
       fact = item["fact"]
       recipient = item["recipient"]
@@ -110,7 +138,8 @@ defmodule Mondek.NotificationQualification do
         :crypto.hash(
           :sha256,
           :erlang.term_to_binary(
-            {c.id, fact, recipient, destination, c.current.revision, revisions, status, action},
+            {item["id"], fact, recipient, destination, c.current.revision, revisions, status,
+             action},
             [:deterministic]
           )
         )
@@ -1376,7 +1405,8 @@ defmodule Mondek.NotificationQualification do
         }
       end
 
-    rendering ++
+    Mondek.NotificationAdoption.issues() ++
+      rendering ++
       Repo.all(
         from o in Occurrence,
           where:

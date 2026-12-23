@@ -78,7 +78,9 @@ Runner communication and operator workflows use the same experimental same-relea
 | POST | `/api/v1/notification-project/release` | Retained; explicit DTO | `NotificationsController.notification_project_release` |
 | POST | `/api/v1/notification-project/remove` | Retained; explicit DTO | `NotificationsController.notification_project_remove` |
 | POST | `/api/v1/notification-project/replace` | Retained; explicit DTO | `NotificationsController.notification_project_replace` |
+| POST | `/api/v1/notification-project/resolve-exhausted` | Retained; explicit DTO | `ExhaustedNotificationsController.notification_project_resolve_exhausted` |
 | POST | `/api/v1/notification-project/restore` | Retained; explicit DTO | `NotificationsController.notification_project_restore` |
+| POST | `/api/v1/notification-project/review-exhausted` | Retained; explicit DTO | `ExhaustedNotificationsController.notification_project_review_exhausted` |
 | POST | `/api/v1/notification-project/review-release` | Retained; explicit DTO | `NotificationsController.notification_project_review_release` |
 | POST | `/api/v1/notification-project/review-removal` | Retained; explicit DTO | `NotificationsController.notification_project_review_removal` |
 | POST | `/api/v1/notification-project/review-replacement` | Retained; explicit DTO | `NotificationsController.notification_project_review_replacement` |

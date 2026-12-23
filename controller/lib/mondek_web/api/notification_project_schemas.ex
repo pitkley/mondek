@@ -143,6 +143,23 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
               immediate: S.boolean()
             })
           ),
+        legacy_work:
+          S.record(%{
+            by_destination:
+              S.array(
+                S.record(%{destination: S.string(), open: S.integer(), unsettled: S.integer()})
+              ),
+            items:
+              S.array(
+                S.record(%{
+                  id: S.string(),
+                  owner: S.string(),
+                  status: S.string(),
+                  open: S.boolean(),
+                  destination: S.string()
+                })
+              )
+          }),
         routing_health:
           S.nullable(
             S.record(%{
