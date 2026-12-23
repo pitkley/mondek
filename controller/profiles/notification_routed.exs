@@ -3,6 +3,7 @@
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs 2 10
 # Arguments: endpoint slots (2 or 3) and offered reports per second (10 or 40),
 # --urgent-loss 10|40 during a 5,000-interruption outage with Routine workers,
+# --groups [5000|retry] for receiver counts across opening and withdrawal,
 # --stage for a 5,000-interruption two-destination staging probe, or
 # --held 0|100|400 for a new page alongside acknowledged Immediate messages.
 Code.require_file("notification_ingestion.exs", __DIR__)
@@ -45,9 +46,14 @@ defmodule NotificationRoutedProfile do
     [id] = Plug.Conn.get_req_header(conn, "x-mondek-occurrence")
     doc = Jason.decode!(body)
 
-    if System.argv() == ["--groups"] do
+    if hd(System.argv()) == "--groups" do
       members = Map.get(doc, "members", [doc])
-      send(owner, {:group, conn.request_path, id, Enum.map(members, & &1["kind"])})
+
+      send(
+        owner,
+        {:group, conn.request_path, id, doc["count"], doc["path"],
+         Enum.map(members, & &1["kind"])}
+      )
     end
 
     urgency = doc["urgency"] || get_in(doc, ["members", Access.at(0), "urgency"])
@@ -61,7 +67,15 @@ defmodule NotificationRoutedProfile do
       end
     end
 
-    Plug.Conn.send_resp(conn, 204, "")
+    if System.argv() == ["--groups", "retry"] and :ets.insert_new(__MODULE__, {conn.request_path}) do
+      if conn.request_path == "/peer" do
+        conn |> Plug.Conn.put_resp_header("retry-after", "32") |> Plug.Conn.send_resp(429, "")
+      else
+        Plug.Conn.send_resp(conn, 503, "")
+      end
+    else
+      Plug.Conn.send_resp(conn, 204, "")
+    end
   end
 
   def run do
@@ -109,7 +123,14 @@ defmodule NotificationRoutedProfile do
             locks()
 
           ["--groups"] ->
-            groups()
+            groups(128)
+
+          ["--groups", "retry"] ->
+            :ets.new(__MODULE__, [:named_table, :public])
+            groups(128)
+
+          ["--groups", "5000"] ->
+            groups(5000)
 
           ["--urgent-loss", rate] when rate in ["10", "40"] ->
             urgent_loss(loss, String.to_integer(rate))
@@ -528,8 +549,7 @@ defmodule NotificationRoutedProfile do
     end
   end
 
-  defp groups do
-    count = 128
+  defp groups(count) do
     seed_outage(1, count)
     {:ok, 1} = Mondek.NotificationComparison.tick()
 
@@ -549,29 +569,33 @@ defmodule NotificationRoutedProfile do
       fn ->
         Repo.aggregate(from(o in Occurrence, where: o.status == "delivered"), :count) == expected
       end,
-      60_000
+      300_000
     )
 
-    ^expected = Repo.aggregate(Attempt, :count)
+    retry = System.argv() == ["--groups", "retry"]
+    waves = if retry and kind == "interruption", do: 2, else: 1
+    true = Repo.aggregate(Attempt, :count) == expected + if(retry, do: count * 2, else: 0)
+    ^expected = Repo.aggregate(from(a in Attempt, where: a.status == "accepted"), :count)
     calls = drain([])
+
     true = length(calls) == MapSet.size(MapSet.new(calls, &elem(&1, 1)))
 
     for path <- ["/peer", "/sink"], into: %{} do
       sizes =
-        for {^path, _, kinds} <- calls do
+        for {^path, _, ^count, "/notifications", kinds} <- calls do
           true = Enum.all?(kinds, &(&1 == kind))
           length(kinds)
         end
 
-      ^count = Enum.sum(sizes)
-      true = length(sizes) < div(count, 2)
-      {path, %{calls: length(sizes), largest: Enum.max(sizes)}}
+      true = sizes == List.duplicate(20, waves)
+      true = length(calls) == waves * 2
+      {path, %{calls: length(sizes), authorized: count, excerpt: hd(sizes)}}
     end
   end
 
   defp drain(acc) do
     receive do
-      {:group, path, id, kinds} -> drain([{path, id, kinds} | acc])
+      {:group, path, id, total, link, kinds} -> drain([{path, id, total, link, kinds} | acc])
     after
       0 -> acc
     end

@@ -966,9 +966,36 @@ defmodule Mondek.MonitoringLoss do
   @doc false
   def decision_gates(incident, ids, at, mode) do
     query = active_gaps(incident, at)
-    query = if mode == :qualification, do: current_scope(query, incident.scope_kind), else: query
+    query = from g in query, where: g.identity in ^ids
 
-    gaps = Repo.all(from g in query, where: g.identity in ^ids)
+    gaps =
+      cond do
+        mode != :qualification ->
+          Repo.all(query)
+
+        incident.scope_kind == "runner" and length(ids) > 32 ->
+          # Fresh outage tables can lack statistics. Avoid a nested loop
+          # over the JSON stream key for the full dispatch. Both reads
+          # still run under the same loss lock and eligibility timestamp.
+          gaps = Repo.all(query)
+          streams = Enum.map(gaps, & &1.details["stream_id"])
+
+          active =
+            Repo.all(
+              from s in ResultStream,
+                join: a in Assignment,
+                on: a.id == s.assignment_id,
+                where: s.id in ^streams and is_nil(s.retired_at) and is_nil(a.retired_at),
+                select: s.id
+            )
+            |> MapSet.new()
+
+          Enum.filter(gaps, &(&1.details["stream_id"] in active))
+
+        true ->
+          Repo.all(current_scope(query, incident.scope_kind))
+      end
+
     rows = Enum.map(gaps, &member/1)
     maintenance = Maintenance.active_for_rows(rows, at)
     deferred = Mondek.DeferredOutput.covering_until(rows, at)
