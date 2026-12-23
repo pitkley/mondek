@@ -8,7 +8,15 @@ defmodule Mondek.NotificationQueues do
   """
   use GenServer
   import Ecto.Query
-  alias Mondek.{CorrelationBatch, NotificationActivation, NotificationDelivery, Occurrence, Repo}
+
+  alias Mondek.{
+    CorrelationBatch,
+    NotificationCapacity,
+    NotificationActivation,
+    NotificationDelivery,
+    Occurrence,
+    Repo
+  }
 
   def start_link(_) do
     if Oban.config().queues == [] do
@@ -32,9 +40,16 @@ defmodule Mondek.NotificationQueues do
   def handle_info(:timeout, state) do
     case Application.get_env(:mondek, :notification_generation) do
       {generation, _} when generation > 0 ->
-        if NotificationActivation.readiness() == {:error, :stale_notification_config} and
-             Enum.any?(Oban.check_all_queues(), &(not &1.paused)) do
-          Oban.pause_all_queues(local_only: true)
+        case NotificationActivation.readiness() do
+          {:error, :stale_notification_config} ->
+            if Enum.any?(Oban.check_all_queues(), &(not &1.paused)),
+              do: Oban.pause_all_queues(local_only: true)
+
+          :ok ->
+            NotificationCapacity.reconcile()
+
+          _ ->
+            :ok
         end
 
       _ ->
@@ -44,14 +59,19 @@ defmodule Mondek.NotificationQueues do
     {:noreply, state, 1000}
   end
 
-  @workers ["Mondek.NotificationWorker", "Mondek.CorrelationDeliveryWorker"]
+  @workers [
+    "Mondek.RoutedNotificationWorker",
+    "Mondek.NotificationWorker",
+    "Mondek.CorrelationDeliveryWorker"
+  ]
   @waiting ~w(available scheduled retryable)
 
   # A configuration lists at most 16 IDs including the first active destination.
   # Allocate atoms only at compile time. Rebuild the assignment on startup
   # before admitting delivery, then check it again on every execution.
   @drains for n <- 1..15, do: :"notification_drain_#{n}"
-  @drain_names Enum.map(@drains, &Atom.to_string/1)
+  @immediates for n <- 1..16, do: :"notification_immediate_#{n}"
+  @drain_names Enum.map(@drains ++ @immediates, &Atom.to_string/1)
 
   def oban_options(opts) do
     case {opts[:queues], Application.get_env(:mondek, :notification_destinations)} do
@@ -59,6 +79,7 @@ defmodule Mondek.NotificationQueues do
         # A retired destination can be owed a closure even when no delivery
         # is queued at boot. Keep its producer ready for that later work.
         drains = for {_, queue} <- slots(config), do: {queue, 2}
+        pages = for {_, {_, page}} <- producers(config), do: {page, 1}
         queues = Keyword.delete(queues, :notification_legacy)
 
         queues =
@@ -67,12 +88,27 @@ defmodule Mondek.NotificationQueues do
             _ -> queues
           end
 
-        Keyword.put(opts, :queues, queues ++ drains)
+        Keyword.put(opts, :queues, queues ++ drains ++ pages)
 
       _ ->
         opts
     end
   end
+
+  def producers(:invalid), do: %{}
+
+  def producers(file) do
+    drains = slots(file)
+
+    file.destinations
+    |> Map.keys()
+    |> Enum.sort()
+    |> Enum.zip(@immediates)
+    |> Map.new(fn {id, page} -> {id, {Map.get(drains, id, :notifications), page}} end)
+  end
+
+  def delivery_class(%{projection: %{"delivery_class" => "immediate"}}), do: :immediate
+  def delivery_class(_), do: :routine
 
   defp slots(:invalid), do: %{}
 
@@ -94,22 +130,36 @@ defmodule Mondek.NotificationQueues do
   defp assignments(_, []), do: %{}
 
   defp assignments(schema, ids) do
-    Repo.all(
+    query =
       from n in schema,
         where: n.id in ^ids,
-        select:
-          {n.id, n.destination, fragment("?->'email'->>'from'", n.payload),
-           fragment("?->'email'->>'destination_id'", n.payload),
-           fragment("?->'webhook_delivery'->>'destination_id'", n.payload),
-           fragment("?->'webhook_delivery'->>'destination_hash'", n.payload)}
-    )
-    |> Map.new(fn {id, destination, sender, email_id, name, hash} ->
+        select: %{
+          id: n.id,
+          destination: n.destination,
+          sender: fragment("?->'email'->>'from'", n.payload),
+          email_id: fragment("?->'email'->>'destination_id'", n.payload),
+          name: fragment("?->'webhook_delivery'->>'destination_id'", n.payload),
+          hash: fragment("?->'webhook_delivery'->>'destination_hash'", n.payload)
+        }
+
+    query =
+      if schema == Occurrence do
+        from n in query, select_merge: %{class: fragment("?->>'delivery_class'", n.projection)}
+      else
+        query
+      end
+
+    Repo.all(query)
+    |> Map.new(fn row ->
       payload = %{
-        "email" => %{"from" => sender, "destination_id" => email_id},
-        "webhook_delivery" => %{"destination_id" => name, "destination_hash" => hash}
+        "email" => %{"from" => row.sender, "destination_id" => row.email_id},
+        "webhook_delivery" => %{"destination_id" => row.name, "destination_hash" => row.hash}
       }
 
-      {id, classify(%{destination: destination, payload: payload})}
+      projection = %{"delivery_class" => row[:class]}
+
+      {row.id,
+       classify(%{destination: row.destination, payload: payload, projection: projection})}
     end)
   end
 
@@ -117,7 +167,8 @@ defmodule Mondek.NotificationQueues do
     case NotificationDelivery.enabled?() && NotificationDelivery.route(notice) do
       {:destination, id} ->
         config = Application.fetch_env!(:mondek, :notification_destinations)
-        if id == config.active, do: :notifications, else: Map.fetch!(slots(config), id)
+        {routine, immediate} = Map.fetch!(producers(config), id)
+        if delivery_class(notice) == :immediate, do: immediate, else: routine
 
       :legacy ->
         if active?(notice.destination), do: :notifications, else: :notification_legacy
@@ -203,9 +254,14 @@ defmodule Mondek.NotificationQueues do
   # the attempt count. A stale executor must never move its replacement.
   def dispatch(%Oban.Job{state: "executing", id: id} = job, perform) when is_integer(id) do
     if NotificationActivation.current?() do
-      target = Atom.to_string(queue(job.args))
+      producer = queue(job.args)
+      target = Atom.to_string(producer)
 
-      if target == job.queue, do: perform.(), else: move(job, target)
+      cond do
+        target != job.queue -> move(job, target)
+        NotificationCapacity.ready?(producer) -> perform.()
+        true -> {:snooze, 1}
+      end
     else
       {:snooze, 1}
     end
