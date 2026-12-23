@@ -38,12 +38,17 @@ defmodule Mondek.NotificationRoutingHealth do
     [[s]] = Repo.query!("SELECT state FROM notification_routing_health").rows
 
     %{
-      count: map_size(s["issues"] || %{}),
+      count: issue_count(s),
+      exhausted: s["exhausted"] || 0,
       status: s["status"] || "clear",
       attempts: s["attempts"] || 0,
       last_sent: s["last_sent"],
       due: s["due"]
     }
+  end
+
+  defp issue_count(s) do
+    map_size(s["issues"] || %{}) + max(0, (s["exhausted"] || 0) - 1)
   end
 
   @impl true
@@ -69,6 +74,9 @@ defmodule Mondek.NotificationRoutingHealth do
           do: Map.put(issues, "legacy_disclosure", false),
           else: issues
 
+      {exhausted, digest} = Mondek.ExhaustedNotifications.health()
+      issues = if digest, do: Map.put(issues, "exhausted/" <> digest, false), else: issues
+
       %{"recipient" => recipient, "destination" => id} = project.operator
 
       issues =
@@ -87,7 +95,7 @@ defmodule Mondek.NotificationRoutingHealth do
              allowed = id in available and NotificationRestrictions.by_scope([recipient]) == %{}
              at = NotificationScheduler.now()
              now = DateTime.to_unix(at)
-             state = reconcile(prior, issues, now)
+             state = reconcile(prior, issues, now) |> Map.put("exhausted", exhausted)
 
              cond do
                map_size(issues) == 0 ->
@@ -117,7 +125,7 @@ defmodule Mondek.NotificationRoutingHealth do
                    })
                  )
 
-                 {NotificationDelivery.named_target(id), token, at, map_size(issues)}
+                 {NotificationDelivery.named_target(id), token, at, issue_count(state)}
              end
            end) do
         {:ok, {target, token, at, count}} ->
