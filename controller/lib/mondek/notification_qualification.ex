@@ -468,23 +468,38 @@ defmodule Mondek.NotificationQualification do
     if boundary["flap_mode"] == "suppress_repeats" and boundary["flap_event"] == "active" do
       id = owner_id(c)
 
-      delivered =
-        Repo.all(
+      # A late receipt may raise the severity ceiling. It must not restore
+      # impact coverage from an older revision or settle a pending start.
+      receipt =
+        Repo.one(
           from o in Occurrence,
+            join: a in Attempt,
+            on: a.occurrence_id == o.id and a.status == "accepted",
             where:
-              o.incident_id == ^id and o.status == "delivered" and
+              o.incident_id == ^id and
+                fragment("?->>'purpose'='failure'", o.projection) and
                 fragment("?->>'episode'=?", o.projection, ^episode) and
-                fragment("?->>'endpoint'=?", o.projection, ^p["endpoint"])
+                fragment("?->>'recipient'=?", o.projection, ^p["recipient"]) and
+                fragment("?->>'endpoint'=?", o.projection, ^p["endpoint"]),
+            order_by: [desc: o.attention_revision, desc: o.message_version, desc: o.id],
+            limit: 1,
+            select:
+              {fragment("bool_or(? #>> '{body,health}'='CRIT') OVER ()", o.projection),
+               fragment("? #> '{body,impacts}'", o.projection)}
         )
 
-      levels = %{"WARN" => 1, "CRIT" => 2}
+      case receipt do
+        nil ->
+          false
 
-      Enum.any?(delivered, fn o ->
-        body = o.projection["body"]
+        {critical, impacts} ->
+          state = %{
+            "highest" => if(critical, do: "CRIT", else: "WARN"),
+            "impacts" => Enum.map(impacts, & &1["key"])
+          }
 
-        Map.get(levels, body["health"], 0) >= Map.get(levels, p["body"]["health"], 0) and
-          p["body"]["impacts"] -- body["impacts"] == []
-      end)
+          Mondek.NotificationEligibility.repeat?(state, p["body"]["health"], p["body"]["impacts"])
+      end
     else
       false
     end
