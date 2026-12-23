@@ -17689,16 +17689,16 @@
                     }
                   },
                   "required": [
-                    "id",
-                    "warning",
                     "action",
                     "destination",
+                    "epoch",
+                    "id",
+                    "new_budget",
+                    "purpose",
                     "recipient",
                     "review_token",
-                    "epoch",
-                    "purpose",
                     "spent",
-                    "new_budget"
+                    "warning"
                   ],
                   "type": "object"
                 }
