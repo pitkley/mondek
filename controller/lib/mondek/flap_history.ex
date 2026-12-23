@@ -91,6 +91,7 @@ defmodule Mondek.FlapHistory do
     Repo.query!(
       """
         DELETE FROM notification_events e WHERE e.id=ANY($1::uuid[])
+        AND NOT EXISTS (SELECT FROM occurrences o WHERE o.projection IS NOT NULL AND o.projection->>'event'=e.id::text)
         AND NOT EXISTS (SELECT FROM notification_event_facts f
           JOIN notification_event_messages m ON m.fact_id=f.id WHERE f.event_id=e.id)
         AND NOT EXISTS (SELECT FROM result_streams s WHERE s.id=e.owner_id

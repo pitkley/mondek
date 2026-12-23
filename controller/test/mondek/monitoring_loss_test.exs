@@ -1202,10 +1202,16 @@ defmodule Mondek.MonitoringLossTest do
     assert episode().member_count == 1
     loss = episode()
 
+    [id] = loss.active_gap_ids
+
+    assert %{^id => :eligible} =
+             MonitoringLoss.decision_gates(loss, [id], time(5), :qualification)
+
     removed =
       p |> Map.put("inventory_revision", 2) |> put_in(["coverage", "candidates"], [unbound])
 
     assert {:ok, _} = Monitoring.inventory(removed, time(6))
+    assert MonitoringLoss.decision_gates(loss, [id], time(6), :qualification) == %{}
     tick(6)
     assert Repo.get!(MonitoringIncident, loss.id).closure_reason == "scope_withdrawn"
   end

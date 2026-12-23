@@ -954,8 +954,9 @@ defmodule Mondek.MonitoringLoss do
   end
 
   @doc false
-  def decision_gates(incident, ids, at) do
+  def decision_gates(incident, ids, at, mode) do
     query = active_gaps(incident, at)
+    query = if mode == :qualification, do: current_scope(query, incident.scope_kind), else: query
 
     gaps = Repo.all(from g in query, where: g.identity in ^ids)
     rows = Enum.map(gaps, &member/1)
@@ -967,6 +968,29 @@ defmodule Mondek.MonitoringLoss do
     Map.new(gaps, fn gap ->
       {gap.identity, delivery_holds([gap], incident, at, lookup, covered)}
     end)
+  end
+
+  # A committed retirement can precede the next loss sweep. Recheck
+  # declarations without running a reducer (or creating legacy work) in
+  # qualification. As in reconcile_loaded_runner!, take no assignment locks.
+  defp current_scope(query, "runner") do
+    from g in query,
+      join: s in ResultStream,
+      on: s.id == fragment("(?->>'stream_id')::uuid", g.details),
+      join: a in Assignment,
+      on: a.id == s.assignment_id,
+      where: is_nil(s.retired_at) and is_nil(a.retired_at)
+  end
+
+  defp current_scope(query, "coverage") do
+    declared =
+      from d in Mondek.CoverageDeclaration,
+        join: p in Mondek.SourceInventory,
+        on: p.id == d.source_inventory_id,
+        where: d.scope_resolved and is_nil(p.retired_at) and is_nil(p.resume_after_revision),
+        select: d.scope_id
+
+    from g in query, where: g.key in subquery(declared)
   end
 
   defp delivery_holds(gaps, incident, at) do
