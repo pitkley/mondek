@@ -3,6 +3,7 @@
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_comparison.exs
 # Append --outage (optionally followed by 16 for full fan-out) to race a 5,000-interruption job against three real writers.
 # Append --stage to race named staging and replay against real recipient denials.
+# Append --stage-recovery to isolate the shared recovery size sweep.
 defmodule NotificationComparisonProfile do
   @moduledoc """
   A fresh individual CRIT per sample, followed by observation and job replay.
@@ -28,6 +29,8 @@ defmodule NotificationComparisonProfile do
     Repo
   }
 
+  @visible "10000000-0000-4000-8000-000000000001"
+  @peer "10000000-0000-4000-8000-000000000002"
   @samples 20
   @interruptions 5_000
 
@@ -40,6 +43,23 @@ defmodule NotificationComparisonProfile do
     false = Application.fetch_env!(:mondek, :sweep_enabled)
     Logger.configure(level: :warning)
     for app <- [:ecto_sql, :postgrex], do: {:ok, _} = Application.ensure_all_started(app)
+
+    results =
+      case System.argv() do
+        ["--stage-recovery"] ->
+          for n <- [500, 1000, 2000, 4000], do: isolated({:recovery, n})
+
+        ["--stage"] ->
+          Map.put(isolated(["--stage"]), :shared_recovery, isolated({:recovery, 4000}))
+
+        args ->
+          isolated(args)
+      end
+
+    IO.puts(Jason.encode!(results))
+  end
+
+  defp isolated(args) do
     database = "mondek_comparison_" <> String.replace(Ecto.UUID.generate(), "-", "")
     path = Path.join(System.tmp_dir!(), database <> ".json")
 
@@ -55,7 +75,7 @@ defmodule NotificationComparisonProfile do
     try do
       {:ok, _, _} =
         Ecto.Migrator.with_repo(Repo, fn _ ->
-          Ecto.Migrator.run(Repo, :up, all: true, log: false)
+          migrate()
           Fixtures.seed_source_checks()
         end)
 
@@ -64,7 +84,7 @@ defmodule NotificationComparisonProfile do
       :ok = :telemetry.attach(__MODULE__, [:mondek, :repo, :query], &__MODULE__.query/4, self())
 
       results =
-        case System.argv() do
+        case args do
           [] ->
             %{
               samples_per_count: @samples,
@@ -77,6 +97,9 @@ defmodule NotificationComparisonProfile do
           ["--outage", "16"] ->
             outage(path, 16, false)
 
+          {:recovery, n} ->
+            stage_recovery(path, n)
+
           ["--stage"] ->
             stage_outage(path)
 
@@ -84,13 +107,27 @@ defmodule NotificationComparisonProfile do
             outage(path, 16, true)
         end
 
-      false = Repo.exists?(Attempt)
-      IO.puts(Jason.encode!(results))
+      expected = if match?({:recovery, _}, args), do: 1, else: 0
+      ^expected = Repo.aggregate(Attempt, :count)
+      results
     after
       :telemetry.detach(__MODULE__)
       Application.stop(:mondek)
       File.rm(path)
       :ok = Repo.__adapter__().storage_down(config)
+    end
+  end
+
+  # Each size uses a fresh database in the same VM. Migration modules
+  # are recompiled from the same files for each of those databases.
+  defp migrate do
+    previous = Code.get_compiler_option(:ignore_module_conflict)
+    Code.put_compiler_option(:ignore_module_conflict, true)
+
+    try do
+      Ecto.Migrator.run(Repo, :up, all: true, log: false)
+    after
+      Code.put_compiler_option(:ignore_module_conflict, previous)
     end
   end
 
@@ -175,6 +212,25 @@ defmodule NotificationComparisonProfile do
           ["routes", Access.at(0), "destinations"],
           [first]
         )
+      else
+        manifest
+      end
+
+    manifest =
+      if split == :condition do
+        [health | _] = manifest["mappings"]
+
+        limited = %{
+          health
+          | "id" => "limited",
+            "recipient" => "d02",
+            "match" => Map.put(health["match"], "check_key", @visible)
+        }
+
+        manifest
+        |> Map.update!("mappings", &[limited | &1])
+        |> put_in(["defaults", "crit"], "routine")
+        |> Map.put("routes", [])
       else
         manifest
       end
@@ -304,6 +360,77 @@ defmodule NotificationComparisonProfile do
     {job, report}
   end
 
+  defp stage_recovery(path, n) do
+    # Link two fixture checks before ingestion. Expand the first contribution
+    # only in frozen evidence, matching the reviewer's single-incident sample.
+    condition = %{"namespace" => "profile", "key" => "shared", "label" => "Shared"}
+
+    Repo.query!(
+      "UPDATE configurations SET definition=jsonb_set(definition,'{outputs,0,condition}',$1::jsonb)",
+      [condition]
+    )
+
+    Repo.update_all(Mondek.ResultStream, set: [condition: condition])
+    install(path, 2, :condition)
+    {:ok, _} = Fixtures.connect()
+    shared_sample(@visible, "capacity", "WARN", 1)
+    event = shared_sample(@peer, "readiness", "WARN", 1)
+
+    [[evidence]] =
+      Repo.query!("SELECT evidence FROM notification_decision_work WHERE event_id=$1", [
+        Ecto.UUID.dump!(event)
+      ]).rows
+
+    [fact] = evidence["facts"]
+    visible = Enum.find(fact["supporters"], &(&1["selector"]["check_key"] == @visible))
+    extras = for _ <- 2..n, do: %{visible | "id" => "output:" <> Ecto.UUID.generate()}
+    expected = Enum.sort(Enum.map([visible | extras], & &1["id"]))
+    evidence = update_in(evidence, ["facts", Access.at(0), "supporters"], &(extras ++ &1))
+
+    Repo.query!("UPDATE notification_decision_work SET evidence=$2 WHERE event_id=$1", [
+      Ecto.UUID.dump!(event),
+      evidence
+    ])
+
+    {:ok, rows} = NotificationQualification.stage(event)
+    row = Enum.find(rows, &(&1.projection["recipient"] == "d02"))
+    {:ok, {original, attempt, bytes}} = NotificationQualification.admit(row.id)
+    ^expected = original.projection["manifest"]["supporter_ids"]
+    %{"count" => ^n} = Jason.decode!(bytes)
+    {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+    recovery = shared_sample(@visible, "capacity", "OK", 2)
+    "open" = Repo.get!(Mondek.ConditionIncident, row.condition_incident_id).status
+
+    Process.delete(:support_query)
+    {rows, timings} = race_stage(recovery, "d02", "*")
+    [closure] = Enum.filter(rows, &(&1.kind == "resolved"))
+    "d02" = closure.projection["recipient"]
+    ^expected = closure.projection["manifest"]["supporter_ids"]
+    {:ok, :blocked} = NotificationQualification.admit(closure.id)
+    plan = if n == 4_000, do: explain_recovery()
+    Map.merge(timings, %{outputs: n, plan: plan})
+  end
+
+  defp shared_sample(id, output, health, sequence) do
+    report =
+      Fixtures.measurement(health, sequence, %{"assignment_id" => id})
+      |> put_in(["results", Access.at(0), "key"], output)
+
+    "current" = Fixtures.disposition(Fixtures.ingest(report))
+    [[event]] = Repo.query!("SELECT event_id::text FROM notification_condition_heads").rows
+    event
+  end
+
+  defp explain_recovery do
+    {sql, params} = Process.delete(:support_query)
+
+    Repo.query!("EXPLAIN (ANALYZE, TIMING OFF) " <> sql, params).rows
+    |> List.flatten()
+    |> Enum.filter(
+      &String.contains?(&1, ["ProjectSet", "Function Scan", "Hash Join", "Execution Time"])
+    )
+  end
+
   defp stage_outage(path) do
     install(path, 1)
     {:ok, _} = Fixtures.connect()
@@ -329,13 +456,18 @@ defmodule NotificationComparisonProfile do
 
     # A different runner conflicts on the same guard, but leaves all
     # 5,000 facts eligible. Revoke this runner during the replay.
-    {rows, first} = race_stage(event, "runner:" <> Ecto.UUID.generate())
+    {rows, first} = race_stage(event, "ops", "runner:" <> Ecto.UUID.generate())
     @interruptions = length(rows)
     ids = MapSet.new(rows, & &1.id)
     @interruptions = MapSet.size(ids)
     @interruptions = MapSet.size(MapSet.new(rows, & &1.projection["fact"]))
 
-    {replayed, second} = race_stage(event, "*")
+    {replayed, second} = race_stage(event, "ops", "*")
+
+    for timing <- [first, second] do
+      true = timing.denial_start_ms + timing.denial_ms < timing.elapsed_ms
+    end
+
     true = length(replayed) in 1..(@interruptions - 1)
     true = Enum.all?(replayed, &(&1.id in ids))
 
@@ -347,15 +479,18 @@ defmodule NotificationComparisonProfile do
     %{interruptions: @interruptions, staging: first, replay: second}
   end
 
-  defp race_stage(event, scope) do
+  defp race_stage(event, recipient, scope) do
     request = Ecto.UUID.generate()
-    task = contender(fn -> NotificationRestrictions.deny(request, "ops", scope, "profile") end)
+
+    task =
+      contender(fn -> NotificationRestrictions.deny(request, recipient, scope, "profile") end)
+
     Process.put(:stage_contender, task.pid)
     started = System.monotonic_time(:microsecond)
     {:ok, rows} = NotificationQualification.stage(event)
     finished = System.monotonic_time(:microsecond)
     {start, duration, {:ok, "pending"}} = Task.await(task)
-    true = start >= started and start + duration < finished
+    true = start >= started and start < finished
     %{status: "pending"} = NotificationRestrictions.fetch(request)
 
     {rows,
@@ -482,8 +617,12 @@ defmodule NotificationComparisonProfile do
     end)
   end
 
-  def query(_, times, %{query: sql}, owner) when self() == owner do
+  def query(_, times, %{query: sql} = meta, owner) when self() == owner do
     Process.put(__MODULE__, Process.get(__MODULE__, 0) + 1)
+
+    if not String.starts_with?(sql, "EXPLAIN") and String.contains?(sql, "supporter_ids") and
+         String.contains?(sql, "notification_obligations"),
+       do: Process.put(:support_query, {sql, meta.params})
 
     # Trigger each writer once its conflicting lock has actually been acquired.
     # Never sleep or pause the worker to manufacture contention.
