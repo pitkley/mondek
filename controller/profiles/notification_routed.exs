@@ -60,6 +60,10 @@ defmodule NotificationRoutedProfile do
 
     if hd(System.argv()) == "--outage" and
          get_in(doc, ["members", Access.at(0), "kind"]) == "interruption" do
+      if System.argv() |> Enum.at(1) == "immediate" do
+        true = (doc["initial"] == true and doc["count"] == 1) or doc["active_count"] == @gaps
+      end
+
       send(owner, {:opening, conn.request_path, id, doc["count"], now()})
     end
 

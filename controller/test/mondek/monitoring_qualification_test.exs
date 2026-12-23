@@ -143,24 +143,27 @@ defmodule Mondek.MonitoringQualificationTest do
     assert staging_job(event) == next
   end
 
-  test "changes during staging coalesce into one more pass without losing the partial outage" do
+  test "continuous changes cannot rewind the cursor or starve the opening" do
     expand()
     {event, _} = outage()
-    :ok = NotificationStagingWorker.perform(staging_job(event))
-    second = staging_job(event)
-    for _ <- 1..2, do: Repo.transaction(fn -> NotificationStagingWorker.enqueue!(event) end)
-    assert staging_job(event) == second
-    :ok = NotificationStagingWorker.perform(second)
-    assert routed_jobs() == []
 
-    for _ <- 1..2 do
-      :ok = NotificationStagingWorker.perform(staging_job(event))
-      assert routed_jobs() == []
+    for page <- 1..3 do
+      job = staging_job(event)
+      Repo.transaction(fn -> NotificationStagingWorker.enqueue!(event) end)
+      :ok = NotificationStagingWorker.perform(job)
+      if page < 3, do: assert(routed_jobs() == [])
     end
 
-    :ok = NotificationStagingWorker.perform(staging_job(event))
+    assert [_, _] = opening = routed_jobs()
+
+    for job <- opening do
+      assert {:ok, _} = NotificationQualification.admit_monitoring(job)
+    end
+
+    assert 78 == Repo.aggregate(Attempt, :count)
+    for _ <- 1..3, do: :ok = NotificationStagingWorker.perform(staging_job(event))
     assert is_nil(staging_job(event))
-    assert length(routed_jobs()) == 2
+    assert Enum.sort(opening) == Enum.sort(routed_jobs())
     assert Repo.aggregate(Occurrence, :count) == 78
   end
 
@@ -193,7 +196,7 @@ defmodule Mondek.MonitoringQualificationTest do
     assert 78 == Repo.aggregate(from(o in Occurrence, where: o.kind == "resolved"), :count)
   end
 
-  test "a recipient-specific Immediate preference reserves a separate queue across pages" do
+  defp urgent_outage do
     manifest =
       Map.put(NotificationPolicy.snapshot!(2).manifest, "loss_overrides", [
         %{
@@ -226,9 +229,76 @@ defmodule Mondek.MonitoringQualificationTest do
     expand()
     {event, _} = outage()
     job = staging_job(event)
+    {event, job}
+  end
+
+  test "an ended first page does not consume the early slot" do
+    {event, job} = urgent_outage()
+    :ok = NotificationStagingWorker.perform(job)
+    [first] = routed_jobs()
+    row = Repo.get!(Occurrence, first.args["occurrence_id"])
+    gap = Repo.get_by!(MonitoringGap, identity: row.projection["fact"])
+
+    Repo.update_all(from(s in ResultStream, where: s.id == ^gap.details["stream_id"]),
+      set: [retired_at: DateTime.add(at(), 86401)]
+    )
+
+    assert {:ok, :ended} = NotificationQualification.admit_monitoring(first)
+    :ok = NotificationStagingWorker.perform(staging_job(event))
+    assert [replacement] = routed_jobs() -- [first]
+    assert {:ok, %{id: _}} = NotificationQualification.admit_monitoring(replacement)
+  end
+
+  test "a recipient-specific Immediate preference reserves a separate queue across pages" do
+    {event, job} = urgent_outage()
     assert job.queue == "monitoring_staging_immediate"
     :ok = NotificationStagingWorker.perform(job)
     assert staging_job(event).queue == job.queue
+    assert [early] = routed_jobs()
+    assert early.args["first_page"] == [0, 0]
+    assert {:ok, %{id: first, encoded: page}} = NotificationQualification.admit_monitoring(early)
+
+    assert %{"initial" => true, "count" => 1} =
+             Jason.decode!(page.payload["webhook_delivery"]["body"])
+
+    assert 1 == Repo.aggregate(Attempt, :count)
+
+    assert {:ok, {:ok, :ok}} =
+             Repo.transaction(fn -> Mondek.MonitoringDispatch.finish(first, :accepted, nil) end)
+
+    :ok = NotificationStagingWorker.perform(staging_job(event))
+    assert [^early] = routed_jobs()
+    :ok = NotificationStagingWorker.perform(staging_job(event))
+    :ok = NotificationStagingWorker.perform(staging_job(event))
+    assert [_, _] = remaining = routed_jobs() -- [early]
+
+    for next <- remaining do
+      assert {:ok, %{id: envelope, encoded: encoded}} =
+               NotificationQualification.admit_monitoring(next)
+
+      doc = Jason.decode!(encoded.payload["webhook_delivery"]["body"])
+
+      if next.queue =~ "immediate" do
+        assert %{"count" => 38, "active_count" => 39} = doc
+      else
+        assert doc["count"] == 39
+        refute Map.has_key?(doc, "active_count")
+      end
+
+      assert {:ok, {:ok, :ok}} =
+               Repo.transaction(fn ->
+                 Mondek.MonitoringDispatch.finish(envelope, :accepted, nil)
+               end)
+    end
+
+    assert 78 == Repo.aggregate(Attempt, :count)
+    assert 78 == Repo.aggregate(from(o in Occurrence, where: o.status == "delivered"), :count)
+    Repo.update_all(ResultStream, set: [retired_at: DateTime.add(at(), 86401)])
+    {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at(), 86402))
+    Repo.transaction(fn -> NotificationStagingWorker.enqueue!(event) end)
+    for _ <- 1..4, do: :ok = NotificationStagingWorker.perform(staging_job(event))
+    assert [_, _] = (routed_jobs() -- remaining) -- [early]
+    assert 78 == Repo.aggregate(from(o in Occurrence, where: o.kind == "resolved"), :count)
   end
 
   test "each interruption and endpoint keeps its obligation, membership and credit across page replay" do

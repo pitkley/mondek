@@ -16,6 +16,73 @@ defmodule Mondek.MonitoringDispatch do
     RoutedNotificationWorker
   }
 
+  # Only the first eligible page for each Immediate audience may go early.
+  # Assigned rows survive job pruning and comparison replays. The staging
+  # transaction owns the loss lock, so the check and assignment are atomic.
+  def early!(event, rows, offset, next) do
+    rows
+    |> Enum.filter(fn o ->
+      p = o.projection
+
+      p["purpose"] == "failure" and p["delivery_class"] == "immediate" and p["event"] == event and
+        is_nil(p["released_by"]) and o.status == "pending"
+    end)
+    |> Enum.group_by(& &1.projection["endpoint"])
+    |> Enum.map(fn {endpoint, members} ->
+      unless announced?(event, endpoint) do
+        # A replay can revisit a parked job. Never take its assignments
+        # for another early page, even if its hold has since ended.
+        ids = Enum.map(members, & &1.id)
+
+        fresh =
+          Repo.all(
+            from o in Occurrence,
+              where: o.id in ^ids and fragment("?.monitoring_dispatch_id IS NULL", o),
+              select: o.id
+          )
+
+        if fresh != [],
+          do: schedule!(Enum.map(fresh, &Ecto.UUID.dump!/1), 0, %{first_page: [offset, next - 1]})
+      end
+    end)
+    |> Enum.any?()
+  end
+
+  # Only an actual attempt or a still runnable initial assignment
+  # precludes a replacement when the first gap disappears or is held.
+  defp announced?(event, endpoint) do
+    Repo.exists?(
+      from o in Occurrence,
+        where:
+          fragment("?.monitoring_dispatch_id IS NOT NULL", o) and
+            fragment(
+              "?->>'event'=? AND ?->>'endpoint'=? AND ?->>'purpose'='failure'",
+              o.projection,
+              ^event,
+              o.projection,
+              ^endpoint,
+              o.projection
+            ) and
+            ((o.status == "pending" and is_nil(o.transport_expires_at) and
+                fragment("?.held_job_id IS NULL", o)) or
+               fragment("EXISTS(SELECT FROM attempts WHERE occurrence_id=?)", o.id))
+    )
+  end
+
+  def snapshot(%{args: %{"first_page" => [first, last], "monitoring_event" => event}}) do
+    Repo.query!(
+      """
+        SELECT kind,owner_id::text,policy_revision,
+          jsonb_build_object('boundary',evidence->'boundary','purpose',evidence->'purpose','facts',jsonb_path_query_array(evidence->'facts', '$[$first to $last]',
+            jsonb_build_object('first',$2::integer,'last',$3::integer)))
+        FROM notification_decision_work WHERE event_id=$1
+      """,
+      [Ecto.UUID.dump!(event), first, last]
+    ).rows
+  end
+
+  def snapshot(_), do: nil
+
   # The last staging page holds the native lock. Give each homogeneous
   # audience a single job. Only the routing anchor goes into Oban.
   def ready!(event) do
@@ -41,9 +108,9 @@ defmodule Mondek.MonitoringDispatch do
     :ok
   end
 
-  defp schedule!([first | _] = ids, delay) do
+  defp schedule!([first | _] = ids, delay, extra \\ %{}) do
     row = Repo.get!(Occurrence, Ecto.UUID.load!(first))
-    args = %{occurrence_id: row.id, monitoring_event: row.projection["event"]}
+    args = Map.merge(extra, %{occurrence_id: row.id, monitoring_event: row.projection["event"]})
     opts = [queue: NotificationQueues.classify(row)]
     opts = if delay > 0, do: Keyword.put(opts, :schedule_in, delay), else: opts
     job = RoutedNotificationWorker.new(args, opts) |> Oban.insert!()
@@ -94,7 +161,21 @@ defmodule Mondek.MonitoringDispatch do
     end
   end
 
-  def rows(job, at) do
+  # The register_named_message trigger freezes these two large JSON
+  # columns. Decode them before acquiring the loss lock. Never reuse
+  # membership, delivery state, permissions or credit from this read.
+  def frozen(job) do
+    Repo.all(
+      from o in Occurrence,
+        where:
+          fragment("?.monitoring_dispatch_id=?", o, ^job.id) and
+            o.status in ~w(pending retrying delivering),
+        select: {o.id, {o.projection, o.payload}}
+    )
+    |> Map.new()
+  end
+
+  def rows(job, at, frozen) do
     [[until]] =
       Repo.query!(
         "SELECT max(retry_at) FROM notification_envelope_members WHERE leader_job_id=$1 AND retry_at>$2",
@@ -104,10 +185,11 @@ defmodule Mondek.MonitoringDispatch do
     if until,
       do:
         {:wait, ceil(NaiveDateTime.diff(until, DateTime.to_naive(at), :microsecond) / 1_000_000)},
-      else: lock_rows(job)
+      else: lock_rows(job, frozen)
   end
 
-  defp lock_rows(job) do
+  @mutable Occurrence.__schema__(:fields) -- [:projection, :payload]
+  defp lock_rows(job, frozen) do
     Repo.all(
       from o in Occurrence,
         join: credit in Mondek.CorrelationCredit,
@@ -117,8 +199,12 @@ defmodule Mondek.MonitoringDispatch do
             o.status in ~w(pending retrying delivering),
         order_by: o.id,
         lock: "FOR UPDATE",
-        select: {o, credit}
+        select: {struct(o, ^@mutable), credit}
     )
+    |> Enum.map(fn {o, credit} ->
+      {projection, payload} = Map.get(frozen, o.id) || Repo.rollback(:changed_dispatch)
+      {%{o | projection: projection, payload: payload}, credit}
+    end)
   end
 
   def admit(c, job, groups) do
@@ -191,13 +277,22 @@ defmodule Mondek.MonitoringDispatch do
     id = Ecto.UUID.generate()
     excerpt = Enum.take(rows, 20) |> Enum.map(& &1.projection["body"])
 
+    scope =
+      cond do
+        job.args["first_page"] -> %{"initial" => true}
+        c.active_count -> %{"active_count" => c.active_count}
+        true -> %{}
+      end
+
     bytes =
-      NotificationProjection.body(%{
-        "kind" => "interruptions",
-        "count" => length(rows),
-        "members" => excerpt,
-        "path" => "/notifications"
-      })
+      NotificationProjection.body(
+        Map.merge(scope, %{
+          "kind" => "interruptions",
+          "count" => length(rows),
+          "members" => excerpt,
+          "path" => "/notifications"
+        })
+      )
 
     with {:ok, encoded} <- NotificationDelivery.render_group(%{first | id: id}, bytes) do
       ids = Enum.map(rows, &Ecto.UUID.dump!(&1.id))
@@ -242,6 +337,7 @@ defmodule Mondek.MonitoringDispatch do
   def finish(id, status, delay) do
     NotificationActivation.lock!()
     MonitoringLoss.lock!()
+    start = System.monotonic_time()
     at = NotificationScheduler.now()
 
     Repo.query!(
@@ -265,6 +361,15 @@ defmodule Mondek.MonitoringDispatch do
     )
 
     if status == :failed, do: Mondek.NotificationEnvelope.defer!(id, delay)
+    measure(:receipt, start)
     {:ok, :ok}
+  end
+
+  def measure(phase, start) do
+    :telemetry.execute(
+      [:mondek, :monitoring_dispatch, :transaction],
+      %{duration: System.monotonic_time() - start},
+      %{phase: phase}
+    )
   end
 end

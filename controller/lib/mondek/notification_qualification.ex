@@ -96,66 +96,101 @@ defmodule Mondek.NotificationQualification do
   def admit_monitoring(job) do
     event = job.args["monitoring_event"]
 
-    transaction(event, nil, fn c ->
-      unless c.kind == "monitoring" and c.live, do: Repo.rollback(:inactive_route)
+    snapshot = Mondek.MonitoringDispatch.snapshot(job)
+    frozen = Mondek.MonitoringDispatch.frozen(job)
 
-      case Mondek.MonitoringDispatch.rows(job, c.at) do
-        {:wait, _} = delay ->
-          delay
+    transaction(
+      event,
+      nil,
+      fn c ->
+        result = admit_dispatch(c, event, job, frozen)
+        Mondek.MonitoringDispatch.measure(:admission, c.native_locked_at)
+        result
+      end,
+      snapshot
+    )
+  end
 
-        [] ->
-          :ended
+  defp admit_dispatch(c, event, job, frozen) do
+    unless c.kind == "monitoring" and c.live, do: Repo.rollback(:inactive_route)
 
-        [{first, _} | _] = members ->
-          p = first.projection
+    case Mondek.MonitoringDispatch.rows(job, c.at, frozen) do
+      {:wait, _} = delay ->
+        delay
 
-          unless p["event"] == event and p["revision"] == c.revision,
-            do: Repo.rollback(:inactive_route)
+      [] ->
+        :ended
 
-          if Enum.any?(members, fn {o, _} -> o.status == "delivering" end) and
-               Repo.exists?(
-                 from a in Attempt,
-                   join: o in Occurrence,
-                   on: o.id == a.occurrence_id,
-                   where:
-                     fragment("?.monitoring_dispatch_id=?", o, ^job.id) and a.status == "started" and
-                       a.started_at > ^DateTime.add(c.at, -60)
-               ) do
-            :busy
-          else
-            opening = p["purpose"] == "failure"
+      [{first, _} | _] = members ->
+        p = first.projection
 
-            actions =
-              if opening,
-                do: Map.new(actions(c), &{{&1["fact_id"], &1["recipient"]}, &1}),
-                else: %{}
+        unless p["event"] == event and p["revision"] == c.revision,
+          do: Repo.rollback(:inactive_route)
 
-            legacy =
-              if opening,
-                do:
-                  Mondek.MonitoringQualification.legacy_attempts(
-                    c.owner,
-                    Enum.map(members, fn {o, _} -> o.projection["fact"] end),
-                    [p["endpoint"]]
+        if Enum.any?(members, fn {o, _} -> o.status == "delivering" end) and
+             Repo.exists?(
+               from a in Attempt,
+                 join: o in Occurrence,
+                 on: o.id == a.occurrence_id,
+                 where:
+                   fragment("?.monitoring_dispatch_id=?", o, ^job.id) and a.status == "started" and
+                     a.started_at > ^DateTime.add(c.at, -60)
+             ) do
+          :busy
+        else
+          opening = p["purpose"] == "failure"
+
+          actions =
+            if opening,
+              do: dispatch_actions(c, p),
+              else: %{}
+
+          legacy =
+            if opening,
+              do:
+                Mondek.MonitoringQualification.legacy_attempts(
+                  c.owner,
+                  Enum.uniq(
+                    Map.keys(actions) ++ Enum.map(members, fn {o, _} -> o.projection["fact"] end)
                   ),
-                else: MapSet.new()
+                  [p["endpoint"]]
+                ),
+              else: MapSet.new()
 
-            members = if opening, do: members, else: refresh_closures(c, job, members)
+          members = if opening, do: members, else: refresh_closures(c, job, members)
 
-            groups =
-              Enum.group_by(
-                members,
-                fn {o, credit} ->
-                  key = {o.projection["fact"], p["recipient"]}
-                  monitoring_state(c, o, credit, actions[key], legacy)
-                end,
-                &elem(&1, 0)
-              )
+          groups =
+            Enum.group_by(
+              members,
+              fn {o, credit} ->
+                key = o.projection["fact"]
+                monitoring_state(c, o, credit, actions[key], legacy)
+              end,
+              &elem(&1, 0)
+            )
 
-            Mondek.MonitoringDispatch.admit(c, job, groups)
-          end
-      end
-    end)
+          totals =
+            if opening and p["delivery_class"] == "immediate" and is_nil(job.args["first_page"]) do
+              Enum.count(actions, fn {id, a} ->
+                a["status"] == "direct" and p["destination"] in a["destinations"] and
+                  id not in c.restored and {id, p["endpoint"]} not in legacy
+              end)
+            end
+
+          Mondek.MonitoringDispatch.admit(Map.put(c, :active_count, totals), job, groups)
+        end
+    end
+  end
+
+  # Loss selectors are shared. Reuse a decision only for identical live
+  # support, including its eligibility and denials. Retain every fact ID.
+  defp dispatch_actions(c, p) do
+    for {fact, ids} <- Enum.group_by(c.evidence["facts"], &Map.delete(&1, "id"), & &1["id"]),
+        a <- actions(%{c | evidence: %{c.evidence | "facts" => [Map.put(fact, "id", hd(ids))]}}),
+        a["recipient"] == p["recipient"],
+        id <- ids,
+        into: %{},
+        do: {id, a}
   end
 
   # A denial at closure leaves an obligation without disclosable bytes.
@@ -480,6 +515,7 @@ defmodule Mondek.NotificationQualification do
         current = NotificationPolicy.snapshot!(NotificationPolicy.active_revision!())
         active = if current, do: NotificationProject.compile!(current.manifest)
         native = NotificationDecisionControls.lock(kind, owner, evidence)
+        native_locked_at = System.monotonic_time()
         row = if id, do: Repo.one!(from o in Occurrence, where: o.id == ^id, lock: "FOR UPDATE")
 
         revision = if row, do: row.projection["revision"], else: revision
@@ -523,6 +559,7 @@ defmodule Mondek.NotificationQualification do
              revision: revision,
              evidence: %{evidence | "facts" => facts},
              native: native,
+             native_locked_at: native_locked_at,
              pinned: pinned,
              project: project,
              current: current,

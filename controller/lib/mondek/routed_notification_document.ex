@@ -43,9 +43,15 @@ defmodule Mondek.RoutedNotificationDocument do
     {"Notification routing", "Review routing issues in Mondek.", "#{count} routing issues"}
   end
 
-  defp describe(%{"kind" => kind, "members" => members, "count" => count}) do
+  defp describe(%{"kind" => kind, "members" => members, "count" => count} = body) do
     title =
       cond do
+        body["initial"] == true ->
+          "Monitoring interruptions (initial page)"
+
+        body["active_count"] ->
+          "Monitoring interruptions (#{body["active_count"]} active)"
+
         kind == "exact_case" ->
           "Related alerts"
 

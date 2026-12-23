@@ -61,11 +61,13 @@ defmodule Mondek.NotificationStagingWorker do
   end
 
   @doc false
-  def schedule!(event, queue, offset, version, terminal \\ nil) do
+  def schedule!(event, queue, offset, version, terminal \\ nil, yield_to_page \\ false) do
     args =
       if is_nil(terminal), do: %{event_id: event}, else: %{event_id: event, terminal: terminal}
 
-    job = new(args, queue: queue) |> Oban.insert!()
+    # Leave the loss lock available to the first Immediate admission.
+    opts = if yield_to_page, do: [schedule_in: 1], else: []
+    job = new(args, [queue: queue] ++ opts) |> Oban.insert!()
 
     Repo.query!(
       """
