@@ -235,6 +235,9 @@ defmodule MondekWeb.NotificationsLive do
   def handle_async(:receiver_check, result, socket) do
     {:noreply,
      assign(socket,
+       routing_health:
+         if(Mondek.NotificationPolicy.live?(), do: Mondek.NotificationRoutingHealth.status()),
+       capacity: Mondek.NotificationTransactions.status(),
        panel: NotificationTests.panel(),
        testing: nil,
        test_feedback: MondekWeb.DestinationTests.feedback(result)
@@ -290,6 +293,9 @@ defmodule MondekWeb.NotificationsLive do
       if socket.assigns.policy_draft, do: socket.assigns.policy, else: FlappingPolicy.current()
 
     assign(socket,
+      routing_health:
+        if(Mondek.NotificationPolicy.live?(), do: Mondek.NotificationRoutingHealth.status()),
+      capacity: Mondek.NotificationTransactions.status(),
       panel: NotificationTests.panel(),
       policy: policy,
       policy_feedback: if(policy == socket.assigns.policy, do: socket.assigns.policy_feedback),
@@ -333,6 +339,15 @@ defmodule MondekWeb.NotificationsLive do
           <p :if={@snapshot["delivery_enabled"] == false} id="notification-delivery-off">
             Notification delivery is off for this installation.
           </p>
+          <p :if={@capacity.degraded} class="preview-caption" id="notification-capacity-warning">
+            Immediate and Routine notifications share one transaction slot. Increase the controller database pool to restore reserved capacity.
+          </p>
+          <div :if={@routing_health} id="notification-routing-health" class="notification-list-note">
+            <strong>Recipient routing active</strong>
+            <span :if={@routing_health.count > 0 || @routing_health.status == "unavailable"}>
+              · {@routing_health.count} routing issues · Operator notice {@routing_health.status}
+            </span>
+          </div>
           <MondekWeb.DestinationTests.panel
             :if={@panel}
             panel={@panel}

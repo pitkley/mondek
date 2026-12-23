@@ -114,9 +114,22 @@ defmodule Mondek.NotificationProjectPreview do
         issues == 0 and is_map(file) and
           mounted != :invalid
 
+      live = Mondek.NotificationPolicy.live?(inventory.revision)
+
+      previous =
+        if live,
+          do:
+            NotificationProject.compile!(
+              Mondek.NotificationPolicy.snapshot!(inventory.revision).manifest
+            )
+
       report =
         Map.merge(review, %{
           status: "Preview only · not active",
+          live: live,
+          missed: if(live, do: Mondek.NotificationMisses.list(page), else: []),
+          routing_health: if(live, do: Mondek.NotificationRoutingHealth.status()),
+          capacity: Mondek.NotificationCapacity.plan(previous, project),
           valid: valid,
           revision: inventory.revision,
           review_token: token || Phoenix.Token.sign(MondekWeb.Endpoint, @salt, digest),

@@ -549,6 +549,48 @@ defmodule MondekWeb.API.Schemas do
         :inventory ->
           ref("InventoryReceipt")
 
+        action when action in [:notification_project_apply, :notification_project_remove] ->
+          record(%{revision: integer(), live: boolean()}, [:revision, :live])
+
+        :notification_project_review_removal ->
+          record(
+            %{
+              revision: integer(),
+              review_token: string(),
+              disclosure: string(),
+              destinations: array(string()),
+              drainers: array(string()),
+              scopes: array(string())
+            },
+            [:revision, :review_token, :disclosure, :destinations, :scopes]
+          )
+
+        action when action in [:notification_project_deny, :notification_project_restore] ->
+          record(%{status: string(), request_id: string()}, [:status, :request_id])
+
+        :notification_project_review_restore ->
+          record(
+            %{
+              revision: integer(),
+              review_token: string(),
+              restriction: object(),
+              affected_scopes: array(object())
+            },
+            [:revision, :review_token, :restriction, :affected_scopes]
+          )
+
+        :notification_project_review_replacement ->
+          record(%{review_token: string(), warning: string()}, [:review_token, :warning])
+
+        :notification_project_replace ->
+          record(%{id: string(), message_version: integer()}, [:id, :message_version])
+
+        :notification_project_review_release ->
+          record(%{status: string(), review_token: string()}, [:status, :review_token])
+
+        :notification_project_release ->
+          record(%{status: string(), id: nullable(string())}, [:status, :id])
+
         :notification_project_preview ->
           MondekWeb.API.NotificationProjectSchemas.response()
 

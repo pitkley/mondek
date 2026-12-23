@@ -65,6 +65,16 @@ defmodule MondekWeb.API.Contract do
     do:
       Map.get(
         %{
+          notification_project_review_release: "reviewNotificationRelease",
+          notification_project_release: "releaseNotificationDecision",
+          notification_project_apply: "applyNotificationProject",
+          notification_project_review_removal: "reviewRemovalNotificationProject",
+          notification_project_remove: "removeNotificationProject",
+          notification_project_deny: "denyNotificationProject",
+          notification_project_review_restore: "reviewRestoreNotificationProject",
+          notification_project_restore: "restoreNotificationProject",
+          notification_project_review_replacement: "reviewReplacementNotificationProject",
+          notification_project_replace: "replaceNotificationProject",
           notification_project_preview: "previewNotificationProject",
           checks: "listResults",
           check: "getResult",
@@ -359,6 +369,44 @@ defmodule MondekWeb.API.Contract do
 
       :notification_project_preview ->
         MondekWeb.API.NotificationProjectSchemas.request()
+
+      a when a in [:notification_project_review_release, :notification_project_release] ->
+        fields =
+          if a == :notification_project_release,
+            do: ~w(id fact recipient destination review_token)a,
+            else: ~w(id fact recipient destination)a
+
+        S.record(Map.new(fields, &{&1, S.string()}), fields)
+
+      :notification_project_apply ->
+        S.record(
+          %{
+            manifest: MondekWeb.API.NotificationProjectSchemas.manifest(),
+            revision: S.integer(),
+            review_token: S.string()
+          },
+          ~w(manifest revision review_token)a
+        )
+
+      :notification_project_review_removal ->
+        S.record(%{})
+
+      :notification_project_remove ->
+        S.record(%{revision: S.integer(), review_token: S.string()}, [:revision, :review_token])
+
+      :notification_project_deny ->
+        S.record(%{request_id: S.string(), recipient: S.string(), scope: S.string()}, [
+          :request_id,
+          :recipient,
+          :scope
+        ])
+
+      a
+      when a in [:notification_project_review_restore, :notification_project_review_replacement] ->
+        S.record(%{id: S.string()}, [:id])
+
+      a when a in [:notification_project_restore, :notification_project_replace] ->
+        S.record(%{id: S.string(), review_token: S.string()}, [:id, :review_token])
 
       :maintenance_project_plan ->
         S.record(%{manifest: S.ref("MaintenanceProjectManifest"), base_revision: S.string()}, [

@@ -67,6 +67,65 @@ defmodule MondekWeb.NotificationProjectTest do
     result
   end
 
+  defp command(action, body, status \\ 200) do
+    conn =
+      build_conn()
+      |> put_req_header("content-type", "application/json")
+      |> post("/api/v1/notification-project/" <> action, Jason.encode!(body))
+
+    result = json_response(conn, status)
+    assert_operation_response(conn)
+    refute conn.resp_body =~ "never-expose"
+    result
+  end
+
+  test "activation requires review, denial persists separately and removal is reviewed" do
+    Mondek.NotificationPolicyFixture.reset!()
+
+    on_exit(fn ->
+      Application.delete_env(:mondek, :routed_notifications)
+      Mondek.NotificationTransactions.reserve(false)
+      Mondek.NotificationPolicyFixture.reset!()
+    end)
+
+    connect()
+    project = manifest()
+    preview = request(project)
+    assert preview["capacity"]["reserve"] == ["b"]
+    refute preview["live"]
+
+    apply = %{
+      manifest: project,
+      revision: preview["revision"],
+      review_token: preview["review_token"]
+    }
+
+    assert command("apply", apply, 409)["error"]["code"] == "routing_disabled"
+    Application.put_env(:mondek, :routed_notifications, true)
+    assert %{"revision" => 1, "live" => true} = command("apply", apply)
+    command("apply", apply, 409)
+    assert request(project)["live"]
+    Application.delete_env(:mondek, :routed_notifications)
+    id = Ecto.UUID.generate()
+
+    assert %{"status" => "pending"} =
+             command("deny", %{recipient: "ops", scope: "*", request_id: id})
+
+    review = command("review-removal", %{})
+    assert review["disclosure"] == "all_installation_scopes"
+    assert review["drainers"] == ["c"]
+    command("remove", Map.take(review, ~w(review_token revision)), 409)
+    restore = command("review-restore", %{id: id})
+
+    assert %{"status" => "cancelled"} =
+             command("restore", %{id: id, review_token: restore["review_token"]})
+
+    review = command("review-removal", %{})
+
+    assert %{"revision" => 2, "live" => false} =
+             command("remove", Map.take(review, ~w(review_token revision)))
+  end
+
   defp snapshot do
     for table <- [
           Occurrence,
