@@ -65,6 +65,14 @@ defmodule MondekWeb.API.Contract do
     do:
       Map.get(
         %{
+          notification_project_review_legacy_recovery: "reviewLegacyRecoveryNotificationProject",
+          notification_project_resolve_legacy_recovery:
+            "resolveLegacyRecoveryNotificationProject",
+          notification_project_list_exhausted: "listExhaustedNotificationProject",
+          notification_project_review_exhausted_destination:
+            "reviewExhaustedDestinationNotificationProject",
+          notification_project_resolve_exhausted_destination:
+            "resolveExhaustedDestinationNotificationProject",
           notification_project_review_exhausted: "reviewExhaustedNotificationProject",
           notification_project_resolve_exhausted: "resolveExhaustedNotificationProject",
           notification_project_review_release: "reviewNotificationRelease",
@@ -372,6 +380,25 @@ defmodule MondekWeb.API.Contract do
       a
       when a in [:notification_project_review_exhausted, :notification_project_resolve_exhausted] ->
         MondekWeb.API.ExhaustedNotificationSchemas.request(a)
+
+      :notification_project_review_legacy_recovery ->
+        MondekWeb.API.LegacyRecoverySchemas.request(:notification_project_review_legacy_recovery)
+
+      :notification_project_resolve_legacy_recovery ->
+        MondekWeb.API.LegacyRecoverySchemas.request(:notification_project_resolve_legacy_recovery)
+
+      :notification_project_list_exhausted ->
+        MondekWeb.API.ExhaustedNotificationSchemas.request(:notification_project_list_exhausted)
+
+      :notification_project_review_exhausted_destination ->
+        MondekWeb.API.ExhaustedNotificationSchemas.request(
+          :notification_project_review_exhausted_destination
+        )
+
+      :notification_project_resolve_exhausted_destination ->
+        MondekWeb.API.ExhaustedNotificationSchemas.request(
+          :notification_project_resolve_exhausted_destination
+        )
 
       :notification_project_preview ->
         MondekWeb.API.NotificationProjectSchemas.request()

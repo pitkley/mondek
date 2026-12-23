@@ -189,6 +189,26 @@ defmodule MondekWeb.Router do
     get "/runners", API.V1.RunnersController, :runners
     get "/runners/:id", API.V1.RunnersController, :runner
 
+    post "/notification-project/review-legacy-recovery",
+         API.V1.LegacyRecoveryController,
+         :notification_project_review_legacy_recovery, log: false
+
+    post "/notification-project/resolve-legacy-recovery",
+         API.V1.LegacyRecoveryController,
+         :notification_project_resolve_legacy_recovery, log: false
+
+    post "/notification-project/list-exhausted",
+         API.V1.ExhaustedNotificationsController,
+         :notification_project_list_exhausted, log: false
+
+    post "/notification-project/review-exhausted-destination",
+         API.V1.ExhaustedNotificationsController,
+         :notification_project_review_exhausted_destination, log: false
+
+    post "/notification-project/resolve-exhausted-destination",
+         API.V1.ExhaustedNotificationsController,
+         :notification_project_resolve_exhausted_destination, log: false
+
     post "/notification-project/review-exhausted",
          API.V1.ExhaustedNotificationsController,
          :notification_project_review_exhausted, log: false
