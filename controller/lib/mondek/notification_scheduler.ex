@@ -83,6 +83,41 @@ defmodule Mondek.NotificationScheduler do
     )
   end
 
+  # The acknowledgement writer already holds the incident and occurrence
+  # locks. Park never-started, immediately available individual failures here
+  # so a large set of acknowledgements does not occupy the receiver even
+  # once. Leave executing jobs, receipts, retries, and shared decisions to
+  # native admission. SKIP LOCKED lets a concurrent dispatch take that path.
+  def acknowledged!(incident, at, until) do
+    Repo.query!(
+      """
+      WITH waiting AS MATERIALIZED (
+        SELECT o.id, j.id AS job_id, o.gate_revision FROM occurrences o
+        JOIN oban_jobs j ON j.args @> jsonb_build_object('occurrence_id',o.id::text)
+        WHERE o.incident_id=$1 AND o.attention_revision=$2 AND o.status='pending'
+          AND o.projection->>'purpose'='failure' AND o.message_version=1
+          AND o.transport_expires_at IS NULL AND o.held_job_id IS NULL
+          AND j.worker='Mondek.RoutedNotificationWorker' AND j.state='available'
+          AND j.attempt=0 AND NOT (j.args ? 'receipt')
+        FOR UPDATE OF j SKIP LOCKED
+      ), parked AS (
+        UPDATE oban_jobs j SET state='scheduled', scheduled_at=$3,
+          args=j.args || jsonb_build_object('mondek_hold_revision', w.gate_revision)
+        FROM waiting w WHERE j.id=w.job_id RETURNING w.*
+      )
+      UPDATE occurrences o SET held_job_id=p.job_id, processed_revision=p.gate_revision,
+        hold_reasons=ARRAY['acknowledgement'], next_due_at=$4
+      FROM parked p WHERE o.id=p.id
+      """,
+      [
+        Ecto.UUID.dump!(incident.id),
+        incident.attention_revision,
+        until || DateTime.add(at, 86_400),
+        until
+      ]
+    )
+  end
+
   # Bind the job to the exact version that held it, including a successor
   # reached via the original obligation. Control edits after this commit
   # invalidate the recorded revision even before Oban commits the snooze.

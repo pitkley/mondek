@@ -70,6 +70,33 @@ defmodule Mondek.NotificationRoutedHoldsTest do
     })
   end
 
+  test "acknowledgement parks still available failures without occupying either receiver" do
+    assert disposition(ingest(measurement("CRIT"))) == "current"
+    stage = Repo.one!(from j in Oban.Job, where: j.worker == ^inspect(NotificationStagingWorker))
+    :ok = NotificationStagingWorker.perform(stage)
+    jobs = Repo.all(from j in Oban.Job, where: j.worker == ^inspect(RoutedNotificationWorker))
+    assert length(jobs) == 2
+    id = Repo.one!(Incident).id
+    now = NotificationScheduler.now()
+    {:ok, _} = reviewed_acknowledgement_fixture(id, 3600, "Hold", now)
+
+    for job <- jobs do
+      parked = Repo.reload!(job)
+      assert parked.state == "scheduled"
+      assert parked.scheduled_at == DateTime.add(now, 3600)
+      assert parked.attempt == 0
+
+      assert parked.args["mondek_hold_revision"] ==
+               Repo.get!(Occurrence, job.args["occurrence_id"]).gate_revision
+    end
+
+    refute Repo.exists?(Attempt)
+    assert {:ok, {0, _}} = NotificationScheduler.wake(now)
+    {:ok, _} = reviewed_acknowledgement_fixture(id, 0, "Resume", now)
+    assert {:ok, {2, _}} = NotificationScheduler.wake(now)
+    assert Enum.all?(jobs, &(Repo.reload!(&1).state == "available"))
+  end
+
   test "an acknowledgement cancelled between admission and snooze wakes the same Immediate job once" do
     assert disposition(ingest(measurement("CRIT"))) == "current"
     job = start_job("webhook:a")
@@ -86,7 +113,9 @@ defmodule Mondek.NotificationRoutedHoldsTest do
     {:ok, _} = Monitoring.acknowledge(incident.id, options, "Investigating", now)
     assert {:snooze, 86_400} = RoutedNotificationWorker.perform(job)
     {:ok, _} = reviewed_acknowledgement_fixture(incident.id, 0, "Resume", now)
-    assert {:ok, {0, _}} = NotificationScheduler.wake(now)
+    # The sibling is already parked by the acknowledgement writer.
+    assert {:ok, {1, _}} = NotificationScheduler.wake(now)
+    assert Repo.reload!(job).state == "executing"
     :ok = Oban.Engines.Basic.snooze_job(Oban.config(), job, 86_400)
     assert {:ok, {1, _}} = NotificationScheduler.wake(now)
     assert {:ok, {0, _}} = NotificationScheduler.wake(now)
@@ -111,7 +140,7 @@ defmodule Mondek.NotificationRoutedHoldsTest do
     :ok = Oban.Engines.Basic.snooze_job(Oban.config(), job, delay)
     due = DateTime.add(now, 7200)
     assert {:ok, {0, _}} = NotificationScheduler.wake(DateTime.add(due, -1, :microsecond))
-    assert {:ok, {1, _}} = NotificationScheduler.wake(due)
+    assert {:ok, {2, _}} = NotificationScheduler.wake(due)
     refute Repo.exists?(Attempt)
   end
 
@@ -153,7 +182,8 @@ defmodule Mondek.NotificationRoutedHoldsTest do
     :ok = Oban.Engines.Basic.snooze_job(Oban.config(), awake, 30)
     assert_receive {:received, "/b", _}
     {:ok, _} = reviewed_acknowledgement_fixture(incident.id, 120, "Pause", now)
-    assert {:ok, {0, _}} = NotificationScheduler.wake(now)
+    # Only the sibling held by the first acknowledgement wakes here.
+    assert {:ok, {1, _}} = NotificationScheduler.wake(now)
     assert Repo.reload!(job).state == "scheduled"
   end
 end

@@ -1516,6 +1516,10 @@ defmodule Mondek.Monitoring do
 
           request_gate_wake!(incident.id)
 
+          if not ended? and is_nil(incident.condition_incident_id) do
+            Mondek.NotificationScheduler.acknowledged!(incident, at, until)
+          end
+
           incident
           |> change(%{
             acknowledgement_mode: if(ended?, do: nil, else: mode),
