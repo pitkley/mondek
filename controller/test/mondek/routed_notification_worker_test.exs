@@ -309,6 +309,31 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     assert_receive {:request, _, "/a", %{"kind" => "resolved"}, _, _}
   end
 
+  test "sibling legacy items reuse the same decision across unchanged readings", ctx do
+    ingest(measurement("CRIT"))
+    [a, b] = Repo.all(from o in Occurrence, order_by: o.destination)
+    activate(ctx)
+    alias Mondek.NotificationQualification, as: Q
+    item = %{"id" => b.id, "fact" => "legacy", "recipient" => "ops", "destination" => "a"}
+    assert {:ok, %{review_token: token}} = Q.release(item, "operator")
+
+    assert {:ok, %{status: "reserved"}} =
+             Q.release(Map.put(item, "review_token", token), "operator")
+
+    assert Repo.reload!(a).status == "superseded"
+    assert Repo.reload!(b).status == "pending"
+    ingest(measurement("CRIT", 2))
+    assert {:error, :not_pending} = Q.release(item, "operator")
+    second = %{item | "recipient" => "support", "destination" => "b"}
+    assert {:ok, %{review_token: token}} = Q.release(second, "operator")
+
+    assert {:ok, %{status: "reserved"}} =
+             Q.release(Map.put(second, "review_token", token), "operator")
+
+    assert Repo.reload!(b).status == "superseded"
+    assert [_, _] = jobs(RoutedNotificationWorker)
+  end
+
   test "accepted installation openings and their blocked closures stay visible", ctx do
     ingest(measurement("CRIT"))
     [job | _] = jobs(Mondek.NotificationWorker)
