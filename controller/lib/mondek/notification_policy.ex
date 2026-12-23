@@ -229,7 +229,21 @@ defmodule Mondek.NotificationPolicy do
             EXISTS (SELECT FROM incidents WHERE id=o.incident_id AND status='open') OR
             EXISTS (SELECT FROM condition_incidents WHERE id=o.condition_incident_id AND status='open') OR
             EXISTS (SELECT FROM monitoring_incidents WHERE id=o.monitoring_incident_id AND status='open') OR
-            EXISTS (SELECT FROM correlation_reservations WHERE occurrence_id=o.id AND status='reserved')
+            EXISTS (SELECT FROM correlation_reservations WHERE occurrence_id=o.id AND status='reserved') OR
+            -- Native closure can commit before the terminal message is staged.
+            -- One closure settles an endpoint, except for monitoring where
+            -- every attempted interruption requires its own restoration.
+            (o.projection IS NOT NULL AND n.purpose='failure'
+             AND EXISTS (SELECT FROM attempts WHERE occurrence_id=o.id)
+             AND NOT EXISTS (
+               SELECT FROM notification_obligations debt
+               JOIN occurrences terminal ON terminal.obligation_id=debt.id
+               WHERE debt.owner_kind=n.owner_kind AND debt.owner_id=n.owner_id
+                 AND debt.destination_identity=n.destination_identity AND debt.recipient=n.recipient
+                 AND debt.purpose='closure' AND terminal.status IN ('delivered','expired')
+                 AND debt.evidence_key=CASE WHEN n.owner_kind='monitoring'
+                   THEN n.evidence_key ELSE 'closure' END
+             ))
           )
         ) OR EXISTS (
           SELECT FROM correlation_batches WHERE mondek_recipient(destination,payload)=x.destination_identity

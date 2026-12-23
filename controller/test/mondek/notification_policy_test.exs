@@ -10,6 +10,7 @@ defmodule Mondek.NotificationPolicyTest do
     NotificationPolicy,
     NotificationPolicyFixture,
     NotificationProjectPreview,
+    NotificationQualification,
     NotificationRestrictions,
     NotificationWorker,
     ResultStream
@@ -144,6 +145,84 @@ defmodule Mondek.NotificationPolicyTest do
     assert Repo.aggregate(Attempt, :count) == 1
   end
 
+  # Keep the named endpoint independent of both legacy receivers.
+  defp named(recipient) do
+    manifest(recipient)
+    |> put_in(["recipients", Access.at(0), "destinations"], ["c"])
+    |> put_in(["recipients", Access.at(0), "fallback"], "c")
+    |> put_in(["operator", "destination"], "c")
+  end
+
+  defp accept(row) do
+    assert {:ok, {_, attempt, _}} = NotificationQualification.admit(row.id)
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+  end
+
+  test "a delivered failure keeps its endpoint between native closure and terminal staging" do
+    connect()
+    assert {:ok, 1} = install(named("ops"))
+    ingest(measurement("CRIT"))
+    [[event]] = Repo.query!("SELECT event_id::text FROM notification_decision_work").rows
+    assert {:ok, [opening]} = NotificationQualification.stage(event)
+    accept(opening)
+    ingest(measurement("OK", 2))
+
+    assert {:error, :outstanding_endpoint} = install(named("other"))
+    assert {:ok, [closure]} = NotificationQualification.stage(event)
+    assert {:error, :outstanding_endpoint} = install(named("other"))
+    accept(closure)
+    assert {:ok, 2} = install(named("other"))
+  end
+
+  test "one restored interruption does not release another's terminal debt on the same endpoint" do
+    previous = Application.get_env(:mondek, :monitoring_loss_grace_seconds)
+    Application.put_env(:mondek, :monitoring_loss_grace_seconds, 5)
+    on_exit(fn -> Application.put_env(:mondek, :monitoring_loss_grace_seconds, previous) end)
+    connect()
+    assert {:ok, 1} = install(named("ops"))
+    [first | others] = Repo.all(from a in Assignment, order_by: a.id)
+    for check <- [first | others], do: sample(check, "UNKNOWN", 1)
+    assert {:ok, _} = Mondek.MonitoringLoss.reconcile(DateTime.add(at(), 6))
+
+    [[event]] =
+      Repo.query!("SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring'").rows
+
+    assert {:ok, [_, _, _] = rows} = NotificationQualification.stage(event)
+    Enum.each(rows, &accept/1)
+
+    sample(first, "OK", 8)
+    assert {:ok, partial} = NotificationQualification.stage(event)
+    [restored] = Enum.filter(partial, &(&1.kind == "resolved"))
+    accept(restored)
+    for check <- others, do: sample(check, "OK", 9)
+    assert Repo.one!(Mondek.MonitoringIncident).status == "closed"
+
+    assert {:error, :outstanding_endpoint} = install(named("other"))
+    assert {:ok, terminal} = NotificationQualification.stage(event)
+    [a, b] = Enum.reject(terminal, &(&1.id == restored.id))
+    accept(a)
+    Monitoring.change(b, %{transport_expires_at: DateTime.add(Monitoring.now(), -1)})
+    assert {:ok, :expired} = NotificationQualification.admit(b.id)
+    assert {:ok, 2} = install(named("other"))
+  end
+
+  defp sample(check, health, second) do
+    now = DateTime.add(at(), second)
+    time = Monitoring.iso(now)
+    [stream] = Repo.all(from s in ResultStream, where: s.assignment_id == ^check.id)
+
+    report =
+      measurement(health, second, %{
+        "evaluated_at" => time,
+        "started_at" => time,
+        "assignment_id" => check.id
+      })
+      |> put_in(["results", Access.at(0), "source_at"], time)
+      |> put_in(["results", Access.at(0), "key"], stream.result_key)
+
+    assert disposition(ingest(report, now)) == "current"
+  end
+
   test "renaming a receiver and normalizing its URL cannot bypass ownership of an open delivery" do
     connect()
     ingest(measurement("CRIT"))
@@ -153,13 +232,7 @@ defmodule Mondek.NotificationPolicyTest do
     file = %{file | active: "c", active_ids: ["c"], destinations: %{"c" => renamed}}
     Application.put_env(:mondek, :notification_destinations, file)
 
-    moved =
-      manifest("new")
-      |> put_in(["recipients", Access.at(0), "destinations"], ["c"])
-      |> put_in(["recipients", Access.at(0), "fallback"], "c")
-      |> put_in(["operator", "destination"], "c")
-
-    assert {:error, :outstanding_endpoint} = install(moved)
+    assert {:error, :outstanding_endpoint} = install(named("new"))
   end
 
   test "stale cancellation cannot restore access under a changed comparison policy" do
