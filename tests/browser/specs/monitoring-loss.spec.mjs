@@ -222,13 +222,27 @@ test('real monitoring failures debounce, group by runner, hold original delivery
     expect(current.current.session_id).toBe(baseline.current.session_id);
     expect((await snapshot(request)).incidents.some((row) => row.assignment_id === consumerId && row.status === 'open' && row.health === 'WARN')).toBe(true);
     await expect.poll(async () => (await occurrence(request, episode.id, 'resolved'))?.status).toBe('delivered');
-    // The receipt also identifies the exact interruption that this receiver saw.
+    // The consumer may recover before the last runner member. Match the
+    // receiver's interruption to its own retained observation in either order.
     const resolved = await occurrence(request, episode.id, 'resolved');
     const interrupted = opening.payload.member_snapshot[0];
     expect(interrupted.since_at).toBeTruthy();
-    const restored = ended.closing_evidence.find(row => row.stream_id === interrupted.stream_id);
-    expect(restored).toBeDefined();
-    expect(resolved.payload.closing_evidence).toEqual([{ ...restored, since_at: interrupted.since_at }]);
+    expect(resolved.payload.closing_evidence).toHaveLength(1);
+    const [restored] = resolved.payload.closing_evidence;
+    const evidence = await request.get(`/api/v1/results/${interrupted.stream_id}/evidence/${restored.observation_id}`);
+    expect(evidence.ok()).toBeTruthy();
+    const report = await evidence.json().then(unpackAPI);
+    expect(report).toMatchObject({
+      assignment_id: consumerId, result: { key: baseline.result_key },
+      session_id: baseline.current.session_id, disposition: 'current', complete: true,
+    });
+    expect(Date.parse(report.result.source_at)).toBeGreaterThan(Date.parse(interrupted.since_at));
+    expect(restored).toEqual({
+      stream_id: interrupted.stream_id, since_at: interrupted.since_at, knowledge: 'fresh',
+      label: interrupted.label, target: interrupted.target, environment: interrupted.environment,
+      observation_id: report.id, generation: report.generation,
+      source_at: report.result.source_at, health: report.result.health,
+    });
     await page.setViewportSize({ width: 1280, height: 900 });
     await checkpoint(page, testInfo, 'monitoring-restored-with-warning-target');
     await attachState(request, testInfo, 'monitoring-loss-delivery-and-restoration');

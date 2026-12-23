@@ -386,6 +386,7 @@ class ConsumerAcceptance(NumericMetricsMixin, ParityAcceptance):
         }
 
     def file_failures(self) -> dict[str, Any]:
+        self.wait_for_file_baseline(self.file_target)
         results = []
         try:
             for mode, text in (
