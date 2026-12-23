@@ -86,13 +86,15 @@ defmodule Mondek.ExhaustedNotifications do
          budget = budget(action),
          context = {actor, destination, action, page.revision, budget},
          true <- claim == fingerprint({context, page.digest}) do
-      results =
-        for item <- page.items do
-          operation = {:member, item, page.revision, budget}
+      ids = Enum.map(page.items, & &1["id"])
+      operation = {:members, Map.new(page.items, &{&1["id"], &1}), page.revision, budget}
+      outcomes = change(ids, action, actor, operation)
 
-          case change(item["id"], action, actor, operation) do
+      results =
+        for id <- ids do
+          case Map.fetch!(outcomes, id) do
             {:ok, result} -> result
-            {:error, reason} -> %{id: item["id"], status: "skipped", reason: to_string(reason)}
+            {:error, reason} -> %{id: id, status: "skipped", reason: to_string(reason)}
           end
         end
 
@@ -161,10 +163,12 @@ defmodule Mondek.ExhaustedNotifications do
   def review(id, action, actor), do: change(id, action, actor, :review)
   def resolve(id, action, token, actor), do: change(id, action, actor, {:resolve, token})
 
-  defp change(id, action, actor, operation) when action in ~w(retry abandon) do
+  defp change(selection, action, actor, operation) when action in ~w(retry abandon) do
     NotificationPolicy.validate_actor!(actor)
 
-    NotificationQualification.with_exhausted(id, action, fn row, revision, state ->
+    NotificationQualification.with_exhausted(selection, action, fn row, revision, state ->
+      id = row.id
+
       credit =
         Repo.one!(from c in CorrelationCredit, where: c.occurrence_id == ^id, lock: "FOR UPDATE")
 
@@ -202,7 +206,9 @@ defmodule Mondek.ExhaustedNotifications do
 
           apply_member(row, details, actor, revision, jobs)
 
-        {:member, item, expected_revision, expected_budget} ->
+        {:members, items, expected_revision, expected_budget} ->
+          item = Map.fetch!(items, id)
+
           unless revision == expected_revision and budget == expected_budget and
                    item["destination"] == details.destination and item["epoch"] == details.epoch and
                    item["spent"] == details.spent,

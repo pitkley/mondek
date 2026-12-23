@@ -18,7 +18,7 @@ defmodule Mondek.RoutedNotificationWorkerTest do
 
   def init(owner), do: owner
 
-  def call(conn, owner) do
+  def call(conn, {owner, responses}) do
     {:ok, bytes, conn} = Plug.Conn.read_body(conn)
     [id] = Plug.Conn.get_req_header(conn, "x-mondek-occurrence")
     attempt = Repo.get_by(Attempt, occurrence_id: id, status: "started") || %{id: nil}
@@ -29,11 +29,24 @@ defmodule Mondek.RoutedNotificationWorkerTest do
        NotificationTransactions.status()}
     )
 
-    Plug.Conn.send_resp(conn, if(conn.request_path == "/b", do: 503, else: 204), "")
+    code =
+      Agent.get_and_update(responses, fn
+        [code | rest] -> {code, rest}
+        [] -> {if(conn.request_path == "/b", do: 503, else: 204), []}
+      end)
+
+    conn = if code == 429, do: Plug.Conn.put_resp_header(conn, "retry-after", "65"), else: conn
+    Plug.Conn.send_resp(conn, code, "")
   end
 
   setup %{tmp_dir: dir} do
-    pid = start_supervised!({Bandit, plug: {__MODULE__, self()}, port: 0, ip: {127, 0, 0, 1}})
+    responses = start_supervised!({Agent, fn -> [] end})
+
+    pid =
+      start_supervised!(
+        {Bandit, plug: {__MODULE__, {self(), responses}}, port: 0, ip: {127, 0, 0, 1}}
+      )
+
     {:ok, {_, port}} = ThousandIsland.listener_info(pid)
     NotificationFanout.configure(dir, "http://127.0.0.1:#{port}")
     connect()
@@ -51,7 +64,7 @@ defmodule Mondek.RoutedNotificationWorkerTest do
 
     manifest = NotificationPolicy.snapshot!(1).manifest
     {:ok, preview} = NotificationProjectPreview.review(%{"manifest" => manifest})
-    %{manifest: manifest, token: preview.review_token}
+    %{manifest: manifest, token: preview.review_token, responses: responses}
   end
 
   defp activate(ctx) do
@@ -351,7 +364,7 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     assert {:ok, _} = Mondek.MonitoringLoss.reconcile(at())
     assert {:ok, _} = Mondek.MonitoringLoss.reconcile(DateTime.add(at(), 86400))
     jobs = stage()
-    assert length(jobs) == 3
+    assert length(jobs) == 1
     for job <- jobs, do: assert(:ok == RoutedNotificationWorker.perform(job))
 
     assert_receive {:request, _, "/a",
@@ -365,7 +378,7 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     Mondek.NotificationComparisonFixture.compare!()
     for job <- jobs(NotificationStagingWorker), do: NotificationStagingWorker.perform(job)
     closures = jobs(RoutedNotificationWorker) -- jobs
-    assert length(closures) == 3
+    assert length(closures) == 1
     for job <- closures, do: assert(:ok == RoutedNotificationWorker.perform(job))
 
     assert_receive {:request, _, "/a",
@@ -418,33 +431,165 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     assert wait in 1..30
     refute_receive {:request, _, _, _, _, _}
     assert 4 == Repo.aggregate(Attempt, :count)
-  end
+    make_due()
+    assert {:snooze, 60} = RoutedNotificationWorker.perform(b2)
+    assert_receive {:request, _, "/b", %{"kind" => "exact_case", "count" => 2}, _, _}
+    assert {:snooze, seconds} = RoutedNotificationWorker.perform(b)
+    assert seconds in 59..60
+    refute_receive {:request, _, _, _, _, _}
+    assert 6 == Repo.aggregate(Attempt, :count)
 
-  test "a delayed group receipt fences peers past the attempt timeout", ctx do
-    activate(ctx)
-    assert {:ok, _} = Mondek.MonitoringLoss.reconcile(at())
-    assert {:ok, _} = Mondek.MonitoringLoss.reconcile(DateTime.add(at(), 86400))
-    [leader, peer | _] = stage()
-    ids = for job <- [leader, peer], do: job.args["occurrence_id"]
-    assert {:ok, envelope} = Mondek.NotificationQualification.admit_routed_group(ids)
-    Mondek.NotificationEnvelope.bind!(envelope.id, leader.id)
+    make_due()
+
+    assert {:ok, envelope} =
+             Mondek.NotificationQualification.admit_routed_group([
+               b.args["occurrence_id"],
+               b2.args["occurrence_id"]
+             ])
+
+    Mondek.NotificationEnvelope.bind!(envelope.id, b.id)
     receipt = %{"group" => envelope.id, "class" => "routine", "accepted" => true}
-
-    leader =
-      Repo.update!(Ecto.Changeset.change(leader, args: Map.put(leader.args, "receipt", receipt)))
-
-    o = Repo.get!(Occurrence, peer.args["occurrence_id"])
+    leader = Repo.update!(Ecto.Changeset.change(b, args: Map.put(b.args, "receipt", receipt)))
+    o = Repo.get!(Occurrence, b2.args["occurrence_id"])
 
     assert Mondek.NotificationEnvelope.wait(
              o,
              DateTime.add(Mondek.NotificationScheduler.now(), 3600)
            ) == 1
 
-    assert {:snooze, 1} = RoutedNotificationWorker.perform(peer)
+    assert {:snooze, 1} = RoutedNotificationWorker.perform(b2)
     assert :ok = RoutedNotificationWorker.perform(leader)
-    assert :ok = RoutedNotificationWorker.perform(peer)
+    assert :ok = RoutedNotificationWorker.perform(b2)
     refute_receive {:request, _, _, _, _, _}
-    assert Repo.reload!(o).status == "delivered"
+  end
+
+  defp make_due do
+    Repo.query!(
+      "UPDATE notification_envelope_members SET retry_at=clock_timestamp()-interval '1 second' WHERE retry_at IS NOT NULL"
+    )
+  end
+
+  defp outage_job(ctx) do
+    activate(ctx)
+    assert {:ok, _} = Mondek.MonitoringLoss.reconcile(at())
+    assert {:ok, _} = Mondek.MonitoringLoss.reconcile(DateTime.add(at(), 86400))
+    [leader] = stage()
+    leader
+  end
+
+  for {code, delay} <- [{503, 30}, {429, 65}] do
+    test "a #{code} retries once for the entire authorized outage", ctx do
+      job = outage_job(ctx)
+      Agent.update(ctx.responses, fn _ -> [unquote(code)] end)
+      assert {:snooze, unquote(delay)} = RoutedNotificationWorker.perform(job)
+      assert_receive {:request, _, "/a", %{"count" => 3}, _, _}
+      assert {:snooze, seconds} = RoutedNotificationWorker.perform(job)
+      assert seconds > unquote(delay) - 2
+      make_due()
+      assert :ok = RoutedNotificationWorker.perform(job)
+      assert_receive {:request, _, "/a", %{"count" => 3}, _, _}
+      refute_receive {:request, _, _, _, _, _}
+      assert [2, 2, 2] == Repo.all(from c in Mondek.CorrelationCredit, select: c.spent)
+      assert 3 == Repo.aggregate(from(a in Attempt, where: a.status == "accepted"), :count)
+    end
+  end
+
+  test "a newly acknowledged member is held separately on retry", ctx do
+    job = outage_job(ctx)
+    Agent.update(ctx.responses, fn _ -> [503] end)
+    assert {:snooze, 30} = RoutedNotificationWorker.perform(job)
+    assert_receive {:request, _, "/a", %{"count" => 3, "members" => [first | _]}, _, _}
+    gap = first["fact_id"]
+    loss = Repo.one!(Mondek.MonitoringIncident)
+
+    opts = %{
+      "revision" => 0,
+      "attention_revision" => loss.attention_revision,
+      "scope" => "selected",
+      "gap_ids" => [gap],
+      "mode" => "until_incident_ends"
+    }
+
+    assert {:ok, _} =
+             Mondek.MonitoringLoss.acknowledge(
+               loss.id,
+               opts,
+               "Investigating",
+               DateTime.add(at(), 86401)
+             )
+
+    make_due()
+    assert :ok = RoutedNotificationWorker.perform(job)
+    assert_receive {:request, _, "/a", %{"count" => 2, "members" => members}, _, _}
+    refute Enum.any?(members, &(&1["fact_id"] == gap))
+    [held] = jobs(RoutedNotificationWorker) -- [job]
+    assert {:snooze, _} = RoutedNotificationWorker.perform(held)
+    refute_receive {:request, _, _, _, _, _}
+  end
+
+  test "a recovery blocked during staging can be rendered after reviewed restoration", ctx do
+    job = outage_job(ctx)
+    assert :ok = RoutedNotificationWorker.perform(job)
+    assert_receive {:request, _, "/a", %{"count" => 3}, _, _}
+    id = Ecto.UUID.generate()
+    assert {:ok, "pending"} = NotificationRestrictions.deny(id, "ops", "*", "operator")
+    Repo.update_all(Mondek.ResultStream, set: [retired_at: DateTime.add(at(), 86401)])
+    assert {:ok, _} = Mondek.MonitoringLoss.reconcile(DateTime.add(at(), 86402))
+    Mondek.NotificationComparisonFixture.compare!()
+    for stage <- jobs(NotificationStagingWorker), do: NotificationStagingWorker.perform(stage)
+    [closure] = jobs(RoutedNotificationWorker) -- [job]
+    assert {:snooze, 30} = RoutedNotificationWorker.perform(closure)
+    assert {:ok, review} = NotificationRestrictions.review_restore(id)
+
+    assert {:ok, "cancelled"} =
+             NotificationRestrictions.cancel(id, review.review_token, "operator")
+
+    assert :ok = RoutedNotificationWorker.perform(closure)
+    assert_receive {:request, _, "/a", %{"count" => 3, "members" => members}, _, _}
+    assert Enum.all?(members, &(&1["kind"] == "withdrawal"))
+    assert 6 == Repo.aggregate(Attempt, :count)
+  end
+
+  test "a lost receipt retries the group and late acceptance settles a newer failure", ctx do
+    job = outage_job(ctx)
+    assert {:ok, first} = Mondek.NotificationQualification.admit_monitoring(job)
+    assert {:ok, _} = Mondek.NotificationDelivery.deliver_named(first.encoded)
+    assert_receive {:request, _, "/a", %{"count" => 3}, _, _}
+    assert {:snooze, 1} = RoutedNotificationWorker.perform(job)
+
+    Repo.query!(
+      "UPDATE attempts SET started_at=started_at-interval '61 seconds' WHERE status='started'"
+    )
+
+    Agent.update(ctx.responses, fn _ -> [503] end)
+    assert {:snooze, 60} = RoutedNotificationWorker.perform(job)
+    assert_receive {:request, _, "/a", %{"count" => 3}, _, _}
+
+    assert {:ok, {:ok, :ok}} =
+             Repo.transaction(fn ->
+               Mondek.MonitoringDispatch.finish(first.id, :accepted, nil)
+             end)
+
+    make_due()
+    assert :ok = RoutedNotificationWorker.perform(job)
+    assert 3 == Repo.aggregate(from(o in Occurrence, where: o.status == "delivered"), :count)
+    assert 6 == Repo.aggregate(Attempt, :count)
+    refute_receive {:request, _, _, _, _, _}
+  end
+
+  test "a delayed outage receipt can be replayed without sending again", ctx do
+    leader = outage_job(ctx)
+    assert {:ok, envelope} = Mondek.NotificationQualification.admit_monitoring(leader)
+    assert {:snooze, 1} = RoutedNotificationWorker.perform(leader)
+    receipt = %{"monitoring" => envelope.id, "class" => "routine", "accepted" => true}
+
+    saved =
+      Repo.update!(Ecto.Changeset.change(leader, args: Map.put(leader.args, "receipt", receipt)))
+
+    assert :ok = RoutedNotificationWorker.perform(saved)
+    assert :ok = RoutedNotificationWorker.perform(saved)
+    assert 3 == Repo.aggregate(from(a in Attempt, where: a.status == "accepted"), :count)
+    refute_receive {:request, _, _, _, _, _}
   end
 
   test "transport backoff follows spent credits across Oban snoozes", ctx do

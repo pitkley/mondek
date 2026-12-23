@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.RoutedNotificationWorker do
   @moduledoc """
-  One durable job per named obligation. Resolve successors under the same
+  One job per named obligation or monitoring audience. Resolve successors under the same
   budget. Wait for the admission commit before sending and release the
   transaction permit for the entire network call.
   """
@@ -29,6 +29,44 @@ defmodule Mondek.RoutedNotificationWorker do
 
   defp execute(%{args: %{"receipt" => receipt}} = job) do
     finish(job, receipt)
+  end
+
+  defp execute(%{args: %{"monitoring_event" => _, "occurrence_id" => id}} = job) do
+    row = Repo.get!(Occurrence, id)
+    class = NotificationQueues.delivery_class(row)
+
+    case NotificationTransactions.transaction(class, fn ->
+           NotificationQualification.admit_monitoring(job)
+         end) do
+      {:ok, {:ok, %{encoded: encoded, id: group, member: member}}} ->
+        result = NotificationDelivery.deliver_named(encoded)
+
+        finish(job, %{
+          "monitoring" => group,
+          "class" => Atom.to_string(class),
+          "accepted" => accepted?(result),
+          "wait" => retry_after(result),
+          "message" => member
+        })
+
+      {:ok, {:ok, :ended}} ->
+        :ok
+
+      {:ok, {:ok, {why, seconds}}} when why in [:held, :wait] ->
+        {:snooze, seconds}
+
+      {:ok, {:ok, :blocked}} ->
+        {:snooze, 30}
+
+      {:ok, {:ok, :busy}} ->
+        {:snooze, 1}
+
+      {:error, _} ->
+        {:snooze, 1}
+
+      _ ->
+        {:error, :admission_failed}
+    end
   end
 
   defp execute(%{args: %{"occurrence_id" => id}} = job) do
@@ -136,16 +174,24 @@ defmodule Mondek.RoutedNotificationWorker do
     class = if receipt["class"] == "immediate", do: :immediate, else: :routine
     status = if receipt["accepted"], do: :accepted, else: :failed
 
-    case NotificationTransactions.transaction(class, fn ->
-           if receipt["group"] do
-             with {:ok, :ok} <- NotificationQualification.finish_group(receipt["group"], status) do
-               if status == :failed,
-                 do: Mondek.NotificationEnvelope.defer!(receipt["group"], receipt["wait"])
+    delay =
+      if status == :failed, do: max(receipt["wait"] || 0, backoff_for_message(receipt["message"]))
 
-               {:ok, :ok}
-             end
-           else
-             NotificationQualification.finish(receipt["attempt"], status)
+    case NotificationTransactions.transaction(class, fn ->
+           cond do
+             receipt["monitoring"] ->
+               Mondek.MonitoringDispatch.finish(receipt["monitoring"], status, delay)
+
+             receipt["group"] ->
+               with {:ok, :ok} <- NotificationQualification.finish_group(receipt["group"], status) do
+                 if status == :failed,
+                   do: Mondek.NotificationEnvelope.defer!(receipt["group"], delay)
+
+                 {:ok, :ok}
+               end
+
+             true ->
+               NotificationQualification.finish(receipt["attempt"], status)
            end
          end) do
       {:ok, {:ok, :ok}} ->
@@ -153,7 +199,7 @@ defmodule Mondek.RoutedNotificationWorker do
           :ok
         else
           if job.args["receipt"], do: update_args(job, Map.delete(job.args, "receipt"))
-          {:snooze, max(receipt["wait"] || 0, backoff_for_message(receipt["message"]))}
+          {:snooze, delay}
         end
 
       _ ->

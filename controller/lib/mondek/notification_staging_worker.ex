@@ -61,8 +61,11 @@ defmodule Mondek.NotificationStagingWorker do
   end
 
   @doc false
-  def schedule!(event, queue, offset, version) do
-    job = new(%{event_id: event}, queue: queue) |> Oban.insert!()
+  def schedule!(event, queue, offset, version, terminal \\ nil) do
+    args =
+      if is_nil(terminal), do: %{event_id: event}, else: %{event_id: event, terminal: terminal}
+
+    job = new(args, queue: queue) |> Oban.insert!()
 
     Repo.query!(
       """

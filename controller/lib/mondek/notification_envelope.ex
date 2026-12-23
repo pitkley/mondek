@@ -34,15 +34,7 @@ defmodule Mondek.NotificationEnvelope do
         []
 
       row.monitoring_incident_id ->
-        peers(
-          row,
-          from(o in Occurrence,
-            where:
-              o.monitoring_incident_id == ^row.monitoring_incident_id and
-                fragment("?->>'event'=?", o.projection, ^p["event"]) and
-                fragment("?->>'boundary'=?", o.projection, ^p["boundary"])
-          )
-        )
+        []
 
       p["exact_case_eligible"] && p["purpose"] == "failure" ->
         type = if row.incident_id, do: "individual", else: "condition"
@@ -69,6 +61,28 @@ defmodule Mondek.NotificationEnvelope do
       true ->
         []
     end
+  end
+
+  # A retry may only collect members of the same previous attempt.
+  # Each member still has its own job in case the case is split or held.
+  def candidates(%Occurrence{monitoring_incident_id: nil, status: state} = row)
+      when state in ["retrying", "delivering"] do
+    for [id] <-
+          Repo.query!(
+            """
+              SELECT o.id FROM notification_envelope_members m
+              JOIN attempts a ON a.id=m.attempt_id JOIN occurrences o ON o.id=a.occurrence_id
+              WHERE m.envelope_id=(
+                SELECT prev.envelope_id FROM attempts last
+                LEFT JOIN notification_envelope_members prev ON prev.attempt_id=last.id
+                WHERE last.occurrence_id=$1 ORDER BY last.started_at DESC LIMIT 1
+              ) AND o.id<>$1 AND o.status IN ('retrying','delivering')
+              AND NOT EXISTS (SELECT FROM attempts newer WHERE newer.occurrence_id=o.id AND newer.started_at>a.started_at)
+              ORDER BY m.position
+            """,
+            [Ecto.UUID.dump!(row.id)]
+          ).rows,
+        do: Ecto.UUID.load!(id)
   end
 
   def candidates(_), do: []
@@ -101,7 +115,7 @@ defmodule Mondek.NotificationEnvelope do
 
   def admit(ids, prepare, live) when is_list(ids) and length(ids) in 2..100 do
     Repo.transaction(fn ->
-      {kind, rows} = lock!(ids)
+      {kind, rows} = lock!(ids, live)
       unless compatible?(rows, kind), do: Repo.rollback(:incompatible)
       [first | _] = rows
       contexts = if live, do: prepare.(rows), else: Enum.map(rows, prepare)
@@ -193,7 +207,7 @@ defmodule Mondek.NotificationEnvelope do
     end)
   end
 
-  defp lock!(ids) do
+  defp lock!(ids, live) do
     NotificationActivation.lock!()
     Maintenance.lock!(:shared)
     Correlations.lock!(:shared)
@@ -227,11 +241,19 @@ defmodule Mondek.NotificationEnvelope do
         "exact_case"
       end
 
+    retry = live and kind == "exact_case" and first.status in ["retrying", "delivering"]
+
+    if retry and Enum.sort(ids) != Enum.sort([first.id | candidates(first)]),
+      do: Repo.rollback(:incompatible)
+
     for o <- rows do
       credit = Repo.get(CorrelationCredit, o.id)
 
-      unless credit && credit.epoch == 1 && credit.spent == 0 && credit.limit >= 2 &&
-               o.status == "pending",
+      unless credit && credit.spent < credit.limit &&
+               ((retry and o.status in ["retrying", "delivering"] and
+                   wait(o, NotificationScheduler.now()) == 0) or
+                  (credit.epoch == 1 and credit.spent == 0 and credit.limit >= 2 and
+                     o.status == "pending")),
              do: Repo.rollback(:incompatible)
     end
 
