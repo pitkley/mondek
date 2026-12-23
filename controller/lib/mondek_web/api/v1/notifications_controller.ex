@@ -28,12 +28,11 @@ defmodule MondekWeb.API.V1.NotificationsController do
   def notification_project_preview(conn, params),
     do: respond(conn, Mondek.NotificationProjectPreview.review(params))
 
-  # No deployment switch until the cutover evidence has been reviewed.
+  # A denial cannot protect installation-wide delivery before the first apply.
   defp manage(conn, action, p) do
     cond do
-      not Application.get_env(:mondek, :routed_notifications, false) and
-          (action == :notification_project_apply or not NotificationPolicy.ever_live?()) ->
-        error(conn, 409, "routing_disabled", "Reviewed routing is disabled.")
+      action != :notification_project_apply and not NotificationPolicy.ever_live?() ->
+        error(conn, 409, "inactive_route", "No routing project has been applied.")
 
       Enum.any?(~w(id request_id), fn key ->
         Map.has_key?(p, key) and Ecto.UUID.cast(p[key]) != {:ok, p[key]}

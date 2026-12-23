@@ -51,14 +51,8 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     NotificationFanout.configure(dir, "http://127.0.0.1:#{port}")
     connect()
     NotificationComparisonFixture.install!()
-    original = Application.fetch_env(:mondek, :routed_notifications)
 
     on_exit(fn ->
-      case original do
-        :error -> Application.delete_env(:mondek, :routed_notifications)
-        {:ok, value} -> Application.put_env(:mondek, :routed_notifications, value)
-      end
-
       NotificationTransactions.reserve(false)
     end)
 
@@ -68,8 +62,6 @@ defmodule Mondek.RoutedNotificationWorkerTest do
   end
 
   defp activate(ctx) do
-    Application.put_env(:mondek, :routed_notifications, true)
-
     assert {:ok, 2} =
              NotificationPolicy.install(ctx.manifest, ctx.token, 1, "operator", live: true)
 
@@ -245,9 +237,8 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     assert_receive {:request, ^id, "/b", _, _, _}
   end
 
-  test "a comparison revision alone never selects the new worker", ctx do
-    assert {:error, :live_disabled} =
-             NotificationPolicy.install(ctx.manifest, ctx.token, 1, "operator", live: true)
+  test "a comparison revision alone never selects the new worker" do
+    refute NotificationPolicy.live?()
 
     ingest(measurement("CRIT"))
     assert length(jobs(Mondek.NotificationWorker)) == 2

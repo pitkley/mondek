@@ -41,7 +41,7 @@ defmodule MondekWeb.LegacyRecoveryTest do
     NotificationComparisonFixture.install!()
 
     saved =
-      for key <- [:routed_notifications, :monitoring_loss_grace_seconds],
+      for key <- [:monitoring_loss_grace_seconds],
           do: {key, Application.fetch_env(:mondek, key)}
 
     on_exit(fn ->
@@ -55,7 +55,6 @@ defmodule MondekWeb.LegacyRecoveryTest do
       NotificationTransactions.reserve(false)
     end)
 
-    Application.put_env(:mondek, :routed_notifications, true)
     Application.put_env(:mondek, :monitoring_loss_grace_seconds, 5)
     :ok
   end
