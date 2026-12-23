@@ -12,7 +12,7 @@ defmodule Mondek.NotificationComparisonFixture do
 
   import Ecto.Query
 
-  def install! do
+  def install!(protected_warn \\ false) do
     NotificationPolicyFixture.reset!()
     ExUnit.Callbacks.on_exit(&NotificationPolicyFixture.reset!/0)
     runner = Mondek.Fixtures.control()["installation_id"]
@@ -53,6 +53,24 @@ defmodule Mondek.NotificationComparisonFixture do
           }
         )
     }
+
+    manifest =
+      if protected_warn do
+        route = %{
+          "id" => "protected-warning",
+          "recipient" => "ops",
+          "priority" => 2,
+          "match" => %{"kind" => "health", "urgency" => "routine", "output_key" => "capacity"},
+          "destinations" => ["a"],
+          "protected" => true
+        }
+
+        manifest
+        |> put_in(["defaults", "warn"], "routine")
+        |> Map.update!("routes", &[route | &1])
+      else
+        manifest
+      end
 
     {:ok, %{valid: true} = preview} = NotificationProjectPreview.review(%{"manifest" => manifest})
     {:ok, 1} = NotificationPolicy.install(manifest, preview.review_token, 0, "operator")
