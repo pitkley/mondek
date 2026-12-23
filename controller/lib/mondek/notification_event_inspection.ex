@@ -24,7 +24,7 @@ defmodule Mondek.NotificationEventInspection do
       query(
         """
           WITH linked AS (
-            SELECT m.occurrence_id,f.event_id,e.inserted_at,
+            SELECT m.occurrence_id,f.event_id,e.inserted_at,NULL::text AS purpose,
               bool_or(f.outcome <> 'covered' OR f.reason='coalesced_member') AS own
             FROM notification_event_messages m JOIN notification_event_facts f ON f.id=m.fact_id
             JOIN notification_events e ON e.id=f.event_id
@@ -36,28 +36,37 @@ defmodule Mondek.NotificationEventInspection do
                     AND n.gap_id=CASE WHEN f.reason='coalesced' THEN f.native_id::uuid END)))
             GROUP BY m.occurrence_id,f.event_id,e.inserted_at
             UNION ALL
-            SELECT o.id,e.id,e.inserted_at,true
+            SELECT o.id,e.id,e.inserted_at,CASE WHEN p.live THEN o.projection->>'purpose' END,true
             FROM occurrences o JOIN notification_events e ON e.id=(o.projection->>'event')::uuid
+            JOIN notification_policy_snapshots p ON p.revision=(o.projection->>'revision')::bigint
             WHERE o.id=ANY($1::uuid[]) AND o.projection IS NOT NULL
           ), ranked AS (
             SELECT *,row_number() OVER (PARTITION BY occurrence_id ORDER BY own DESC,inserted_at,event_id) AS position
             FROM linked
           )
-          SELECT occurrence_id::text,event_id::text FROM ranked WHERE own OR position=1 ORDER BY position
+          SELECT occurrence_id::text,event_id::text,purpose FROM ranked WHERE own OR position=1 ORDER BY position
         """,
         [Enum.map(ids, &Ecto.UUID.dump!/1)]
       )
 
-    events = links |> Enum.map(& &1["event_id"]) |> Enum.uniq() |> events(at, mode, inspected)
+    events = links |> Enum.map(&event_key/1) |> Enum.uniq() |> events(at, mode, inspected)
 
     links
-    |> Enum.group_by(& &1["occurrence_id"], &events[&1["event_id"]])
+    |> Enum.group_by(& &1["occurrence_id"], &events[event_key(&1)])
     |> Map.new(fn {id, rows} -> {id, Enum.reject(rows, &is_nil/1)} end)
   end
 
+  # Named recoveries retain the original failure event for disclosure checks.
+  # Count their receipts separately. A skipped native witness captures routing
+  # input only and is never a receiver of a live projected message.
+  defp event_key(row), do: {row["event_id"], row["purpose"]}
+
   defp events([], _, _, _), do: %{}
 
-  defp events(ids, at, mode, inspected) do
+  defp events(keys, at, mode, inspected) do
+    native = for {id, nil} <- keys, do: Ecto.UUID.dump!(id)
+    {named, purposes} = keys |> Enum.reject(&is_nil(elem(&1, 1))) |> Enum.unzip()
+
     # Collapse large interruption memberships before consulting receipts.
     rows =
       query(
@@ -65,13 +74,22 @@ defmodule Mondek.NotificationEventInspection do
           WITH messages AS MATERIALIZED (
             SELECT DISTINCT f.event_id,f.destination_identity,f.destination_id,
               CASE WHEN f.reason='coalesced_member' THEN 'created' ELSE f.outcome END AS outcome,
-              m.occurrence_id
+              m.occurrence_id,NULL::text AS purpose
             FROM notification_event_facts f
             LEFT JOIN notification_event_messages m ON m.fact_id=f.id
             WHERE f.event_id=ANY($1::uuid[])
+            UNION ALL
+            SELECT target.event_id::uuid,o.projection->>'endpoint',o.projection->>'destination',
+              'created',o.id,target.purpose
+            FROM unnest($2::text[], $3::text[]) AS target(event_id,purpose)
+            JOIN occurrences o ON o.projection IS NOT NULL
+              AND o.projection->>'event'=target.event_id
+              AND o.projection->>'purpose'=target.purpose
+            JOIN notification_policy_snapshots p ON p.revision=(o.projection->>'revision')::bigint
+              AND p.live
           )
-          SELECT m.event_id::text,m.destination_identity,m.destination_id,m.outcome,
-            m.occurrence_id::text,o.message_version,o.status,o.inserted_at,
+          SELECT m.event_id::text,m.purpose,m.destination_identity,m.destination_id,m.outcome,
+            m.occurrence_id::text,o.obligation_id,o.message_version,o.status,o.inserted_at,
             o.transport_expires_at,c."limit"-c.spent AS remaining,c.handover_until,
             mondek_condition_receipt(o.id) AS accepted,
             s.id IS NOT NULL AS waiting,
@@ -89,21 +107,21 @@ defmodule Mondek.NotificationEventInspection do
           LEFT JOIN correlation_credits c ON c.occurrence_id=o.id
           ORDER BY o.inserted_at DESC,o.message_version DESC,o.attention_revision DESC,o.id
         """,
-        [Enum.map(ids, &Ecto.UUID.dump!/1)]
+        [native, named, purposes]
       )
 
     live = live_work(rows, at, mode, inspected)
 
     projected =
       rows
-      |> Enum.group_by(& &1["event_id"])
-      |> Map.new(fn {id, members} ->
+      |> Enum.group_by(&event_key/1)
+      |> Map.new(fn {{id, _} = key, members} ->
         destinations =
           members
           |> Enum.group_by(& &1["destination_identity"])
           |> Enum.map(fn {key, items} -> destination(key, items, live, mode) end)
 
-        {id, event(id, destinations, mode)}
+        {key, event(id, destinations, mode)}
       end)
 
     projected = Mondek.NotificationComparisonInspection.attach(projected)
@@ -111,18 +129,20 @@ defmodule Mondek.NotificationEventInspection do
   end
 
   defp live_work(rows, at, mode, inspected) do
-    ids =
-      for %{"status" => s, "occurrence_id" => id, "outcome" => outcome} <- rows,
+    work =
+      for %{"status" => s, "occurrence_id" => id, "outcome" => outcome} = row <- rows,
           s in ["pending", "retrying"],
           outcome != "covered",
           mode == :summary or not Map.has_key?(inspected, id),
           uniq: true,
-          do: id
+          do: {id, row["purpose"]}
 
-    case mode do
-      :summary -> summary_gates(ids, at)
-      :detail -> detail_gates(ids, at, inspected)
-    end
+    # Off-page named siblings can span thousands of interruption messages.
+    # Inspect the compact control snapshot instead of loading their private
+    # payloads and evaluating the native dispatcher for every interruption.
+    compact = for {id, purpose} <- work, mode == :summary or not is_nil(purpose), do: id
+    detailed = for {id, nil} <- work, mode == :detail, do: id
+    detail_gates(detailed, at, inspected) |> Map.merge(summary_gates(compact, at))
   end
 
   # Use the same snapshot for every row of an event, even when its siblings
@@ -237,12 +257,22 @@ defmodule Mondek.NotificationEventInspection do
       work
       |> Enum.filter(& &1["occurrence_id"])
       |> Enum.uniq_by(& &1["occurrence_id"])
-      |> Enum.map(fn row ->
-        gate = live[row["occurrence_id"]]
-        if mode == :summary, do: %{"status" => state(row, gate)}, else: message(row, gate)
-      end)
 
-    status = destination_status(rows, messages)
+    # An ambiguous predecessor and an accepted replacement settle one debt.
+    # Preserve both versions in the history while counting the obligation once.
+    current =
+      if first["purpose"] do
+        messages
+        |> Enum.group_by(& &1["obligation_id"])
+        |> Enum.map(fn {_, versions} ->
+          Enum.find(versions, & &1["accepted"]) || Enum.max_by(versions, & &1["message_version"])
+        end)
+      else
+        messages
+      end
+
+    states = Enum.map(current, &state(&1, live[&1["occurrence_id"]]))
+    status = destination_status(rows, states)
 
     if mode == :summary do
       %{"status" => status}
@@ -254,7 +284,10 @@ defmodule Mondek.NotificationEventInspection do
         "label" => label(key, id),
         "status" => status,
         "reason" => reason(status),
-        "messages" => Enum.take(messages, @message_limit),
+        "messages" =>
+          messages
+          |> Enum.take(@message_limit)
+          |> Enum.map(&message(&1, live[&1["occurrence_id"]])),
         "more_messages" => length(messages) > @message_limit
       }
     end
@@ -298,7 +331,7 @@ defmodule Mondek.NotificationEventInspection do
     # Superseded parents describe historical work. A receipt on one split
     # child cannot stand in for the other children.
     states =
-      messages |> Enum.map(& &1["status"]) |> Enum.reject(&(&1 == "superseded")) |> Enum.uniq()
+      messages |> Enum.reject(&(&1 == "superseded")) |> Enum.uniq()
 
     case states do
       [] ->
