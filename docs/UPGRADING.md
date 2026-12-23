@@ -12,9 +12,11 @@ After 0.0.17, `/health` checks database access and the controller’s active not
 
 ## Notification comparison after 0.0.18
 
-Back up PostgreSQL and the matching destination file, then stop previous controllers and workers before upgrading. Packaged startup runs migrations `20261223010000` through `20261223040000`. Allow time and space for an additional unique index on notification obligations. It checks owner, evidence, frozen endpoint and purpose independently of recipient. An unexpected collision stops migration. Preserve the affected data for investigation. Never delete or relabel historical obligations to force migration through.
+Back up PostgreSQL and the matching destination file, then stop previous controllers and workers before upgrading. Packaged startup runs migrations `20261223010000` through `20261223070000`. Allow time and space for an additional unique index on notification obligations. It checks owner, evidence, frozen endpoint and purpose independently of recipient. An unexpected collision stops migration. Preserve the affected data for investigation. Never delete or relabel historical obligations to force migration through.
 
-The last two migrations retain frozen choices and expose decision fact links through a view. Existing explicit links remain intact. For installations testing earlier comparison builds, work without a stored choice reports a null choice until evaluated again. Completed history is left untouched.
+Migrations `20261223030000` and `20261223040000` retain frozen choices and expose decision fact links through a view. Existing explicit links remain intact. For installations testing earlier comparison builds, work without a stored choice reports a null choice until evaluated again. Completed history is left untouched.
+
+The last three migrations add a nullable private recipient projection, separate named registration and immutable version checks, a partial event-reference index and exact envelope membership for qualification. Allow for the occurrence index scan. Existing rows keep a null projection. The interrupted upgrade profile verifies this explicitly. A downgrade across named history requires restoring the matching backup.
 
 The initial revision has no comparison policy. Existing delivery stays on the installation selection. No historical events, proposed decisions, attempts or credits are synthesized. Startup adds the comparison queue and control invalidations. Keep the matching database backup for binary rollback after new writes. Removing an internal [comparison policy](NOTIFICATION-COMPARISON.md) leaves the database schema and historical decisions in place.
 
