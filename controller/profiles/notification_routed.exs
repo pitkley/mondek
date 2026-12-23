@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs 2 10
 # Arguments: endpoint slots (2 or 3) and offered reports per second (10 or 40),
-# --outage routine|immediate|changing|coverage 10|40 for a 5,000-output loss and dispatch timings,
+# --outage routine|immediate|changing|coverage|healthy|double 10|40 for a 5,000-output loss and dispatch timings,
 # --urgent-loss 10|40 during a 5,000-interruption outage with Routine workers,
 # --groups [5000|retry] for receiver counts across opening and withdrawal,
 # --stage for a 5,000-interruption two-destination staging probe, or
@@ -127,7 +127,10 @@ defmodule NotificationRoutedProfile do
              match?(["--outage", "changing", _], System.argv()),
            do: NotificationIngestion.seed!()
 
-      install(loss)
+      second =
+        if match?(["--outage", "double", _], System.argv()), do: NotificationIngestion.seed!()
+
+      install(loss, second)
       %{limit: 4, reserved: true} = NotificationTransactions.status()
 
       result =
@@ -152,8 +155,9 @@ defmodule NotificationRoutedProfile do
             urgent_loss(loss, String.to_integer(rate))
 
           ["--outage", kind, rate]
-          when kind in ["routine", "immediate", "changing", "coverage"] and rate in ["10", "40"] ->
-            outage(kind, String.to_integer(rate), loss)
+          when kind in ["routine", "immediate", "changing", "coverage", "double", "healthy"] and
+                 rate in ["10", "40"] ->
+            outage(kind, String.to_integer(rate), loss, second)
 
           ["--stage"] ->
             stage(1)
@@ -196,7 +200,7 @@ defmodule NotificationRoutedProfile do
     Application.put_env(:mondek, :routed_notifications, true)
   end
 
-  defp install(probe) do
+  defp install(probe, second) do
     runner = Fixtures.control()["installation_id"]
 
     health = %{
@@ -247,6 +251,27 @@ defmodule NotificationRoutedProfile do
         route.("outage", 1, Map.put(loss, "urgency", urgency), ~w(sink peer))
       ]
     }
+
+    manifest =
+      if second do
+        {%{"installation_id" => runner}, assignment} = second
+        match = %{"kind" => "runner", "runner_id" => runner}
+        mapping = %{"id" => "second", "recipient" => "ops", "match" => match}
+
+        health_mapping = %{
+          "id" => "second-source",
+          "recipient" => "ops",
+          "match" => %{"kind" => "health", "runner_id" => runner, "source_id" => assignment}
+        }
+
+        route = route.("second-route", 1, Map.put(match, "urgency", urgency), ~w(sink peer))
+
+        manifest
+        |> Map.update!("mappings", &[mapping, health_mapping | &1])
+        |> Map.update!("routes", &[route | &1])
+      else
+        manifest
+      end
 
     manifest =
       if probe do
@@ -581,26 +606,137 @@ defmodule NotificationRoutedProfile do
     end
   end
 
-  # Warm producers before the transition. A second assignment on this same
-  # runner lets each withdrawal use the ordinary assignment-scoped reducer.
-  defp outage(kind, rate, probe) do
-    # Exercise the conservative coverage writer guard even when neither
-    # runner owns the unrelated gap. Only runner reductions run here.
-    if kind == "coverage" do
-      Repo.insert!(%Mondek.MonitoringGap{
-        key: "profile-gap",
-        scope_key: "coverage:profile-gap",
-        details: %{"coverage_id" => "profile-gap"},
-        since_at: Fixtures.at(),
-        ready_at: Fixtures.at()
-      })
-    end
+  # Run the production loss pass on its normal completion-relative cadence.
+  # Keep the other Sweeper housekeeping out of the isolated benchmark.
+  defp start_sweeps do
+    Task.async(fn ->
+      event = [:mondek, :monitoring_loss, :coverage]
+      :ok = :telemetry.attach({__MODULE__, self()}, event, &__MODULE__.coverage_time/4, self())
 
+      try do
+        sweeps([])
+      after
+        :telemetry.detach({__MODULE__, self()})
+      end
+    end)
+  end
+
+  def coverage_time(_, %{duration: duration}, _, pid) when pid == self(),
+    do: send(pid, {:coverage, System.convert_time_unit(duration, :native, :microsecond) / 1000})
+
+  def coverage_time(_, _, _, _), do: :ok
+
+  defp sweeps(samples) do
+    receive do
+      :stop -> samples
+    after
+      1000 ->
+        {us, {:ok, _}} = :timer.tc(fn -> MonitoringLoss.reconcile() end)
+
+        receive do
+          {:coverage, ms} -> sweeps([{us / 1000, ms} | samples])
+        after
+          0 -> raise "missing coverage timing"
+        end
+    end
+  end
+
+  defp stop_sweeps(task) do
+    send(task.pid, :stop)
+    [_ | _] = rows = Task.await(task, 60_000)
+    {all, coverage} = Enum.unzip(rows)
+    median = fn times -> Enum.at(Enum.sort(times), div(length(times), 2)) end
+
+    %{
+      passes: length(rows),
+      median_ms: median.(all),
+      coverage_median_ms: median.(coverage),
+      coverage_max_ms: Enum.max(coverage)
+    }
+  end
+
+  defp declarations(excluded) do
+    revision = String.duplicate("a", 64)
+
+    inventory =
+      Repo.insert!(%Mondek.SourceInventory{
+        runner_id: Fixtures.control()["installation_id"],
+        source_id: "controller-fixture-source",
+        revision: 1,
+        source_revision: revision,
+        payload: %{},
+        received_at: Fixtures.at(),
+        coverage_version: 1,
+        coverage_revision: 1,
+        coverage_received_at: Fixtures.at(),
+        coverage_source_revision: revision,
+        coverage_code_revision: revision,
+        coverage_runtime_revision: revision,
+        coverage_context: %{},
+        coverage_confirmed: true
+      })
+
+    %Postgrex.Result{num_rows: @gaps} =
+      Repo.query!(
+        """
+          INSERT INTO coverage_declarations(source_inventory_id, runner_id, source_id, source_key,
+            result_key, scope_id, target_kind, target_key, target_label, check_label, result_label,
+            selected, scope_resolved, definition_revision, assignment_id, exclusion_reason)
+          SELECT $1, a.runner_id, a.source_id, a.source_key, s.result_key, replace(s.id::text, '-', '') || repeat('0',32),
+            s.target->>'kind', s.target->>'key', s.target->>'label', a.label, s.label,
+            NOT omitted, true, a.definition_revision, CASE WHEN NOT omitted THEN a.id END,
+            CASE WHEN omitted THEN 'excluded' END
+          FROM result_streams s JOIN assignments a ON a.id=s.assignment_id
+          CROSS JOIN LATERAL (SELECT ($2::boolean AND s.result_key='capacity') AS omitted) e
+          WHERE a.runner_id=$3
+        """,
+        [inventory.id, excluded, Ecto.UUID.dump!(inventory.runner_id)]
+      )
+  end
+
+  defp outage("healthy", rate, _, _) do
+    add_outputs("backlog", "healthy", @gaps - 3)
+    declarations(false)
+    Repo.query!("UPDATE runners SET last_seen_at=now()")
+    Repo.query!("UPDATE assignments SET freshness_seconds=120, authorized_generation=1")
+
+    Repo.query!(
+      """
+        UPDATE result_streams SET current=jsonb_build_object('generation',1,'session_id',r.session_id,
+          'knowledge','fresh','health','OK','source_at',$1::text,'confirmed_observation_id',gen_random_uuid())
+        FROM runners r
+      """,
+      [Mondek.Monitoring.iso(Mondek.Monitoring.now())]
+    )
+
+    started = now()
+    probes = for _ <- 1..div(rate, 10), do: NotificationIngestion.start()
+    sweeper = start_sweeps()
+    Process.sleep(15_000)
+    ingestion = stats(probes, started)
+    sweep = stop_sweeps(sweeper)
+    false = Repo.exists?(Mondek.MonitoringGap)
+    false = Repo.exists?(Mondek.MonitoringIncident)
+    %{kind: "healthy", offered: rate, ingestion: ingestion, sweep: sweep}
+  end
+
+  defp outage(kind, rate, probe, second) do
     add_outputs("readiness", "withdraw", @withdrawable)
     # The fixture already includes three outputs across its assignments.
     add_outputs("backlog", "stable", @gaps - @withdrawable - 3)
+    declarations(kind == "coverage")
+
+    if second do
+      {runner, _} = second
+      add_outputs("probe", "second", @gaps - 1)
+
+      Repo.update_all(from(r in Mondek.Runner, where: r.id == ^runner["installation_id"]),
+        set: [last_seen_at: Fixtures.at()]
+      )
+    end
+
     reconcile_runner(Fixtures.at(), nil)
-    due = DateTime.add(Fixtures.at(), 86_400)
+    due = Mondek.Monitoring.now()
 
     :ok =
       :telemetry.attach_many(
@@ -615,13 +751,29 @@ defmodule NotificationRoutedProfile do
 
     try do
       workers(2, fn ->
-        reconcile_runner(due, nil)
+        if second do
+          {:ok, _} = MonitoringLoss.reconcile(due)
+        else
+          reconcile_runner(due, nil)
+        end
+
         eligible = now()
-        wait(fn -> Mondek.NotificationComparison.tick() == {:ok, 1} end)
+        expected_events = if second, do: 2, else: 1
+
+        wait(fn ->
+          {:ok, _} = Mondek.NotificationComparison.tick()
+
+          [[expected_events]] ==
+            Repo.query!(
+              "SELECT count(DISTINCT args->>'event_id') FROM oban_jobs WHERE worker='Mondek.NotificationComparison'"
+            ).rows
+        end)
+
         started = now()
+        sweeper = start_sweeps()
         probes = for _ <- 1..div(rate, 10), do: NotificationIngestion.start()
         changes = if kind in ["changing", "coverage"], do: Task.async(fn -> withdraw(due, 0) end)
-        count = if kind == "immediate", do: 4, else: 2
+        count = if kind in ["immediate", "double"], do: 4, else: 2
         urgent = if probe, do: during_admission(probe)
 
         calls =
@@ -644,7 +796,7 @@ defmodule NotificationRoutedProfile do
 
         [[version]] =
           Repo.query!(
-            "SELECT staging_version FROM notification_decision_work WHERE kind='monitoring'"
+            "SELECT max(staging_version) FROM notification_decision_work WHERE kind='monitoring'"
           ).rows
 
         if changes, do: true = withdrawals > 0 and version > 2
@@ -667,6 +819,7 @@ defmodule NotificationRoutedProfile do
 
         elapsed = (now() - eligible) / 1000
         ingestion = stats(probes, started)
+        sweep = stop_sweeps(sweeper)
 
         # No opening may appear in more than one accepted envelope.
         # Include every attempted opening, even outside the expected calls.
@@ -688,6 +841,9 @@ defmodule NotificationRoutedProfile do
               [first, rest] = totals
               true = first in 1..16 and first + rest == @gaps
 
+            "double" ->
+              [@gaps, @gaps] = totals
+
             _ ->
               [total] = totals
               true = total in (@gaps - withdrawals)..@gaps
@@ -701,6 +857,7 @@ defmodule NotificationRoutedProfile do
           kind: kind,
           offered: rate,
           ingestion: ingestion,
+          sweep: sweep,
           urgent_health: urgent,
           withdrawals: withdrawals,
           version: version,

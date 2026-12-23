@@ -16,7 +16,7 @@ defmodule Mondek.Sweeper do
   def handle_info(:tick, count) do
     at = Monitoring.now()
     Mondek.MaintenanceSchedules.refill_due(at)
-    MonitoringLoss.reconcile(at)
+    MonitoringLoss.reconcile()
     Monitoring.notify()
     Mondek.ConsumerState.cleanup()
 

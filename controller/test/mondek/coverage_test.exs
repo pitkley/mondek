@@ -37,6 +37,29 @@ defmodule Mondek.CoverageTest do
     assert {:error, {:invalid, _}} = Coverage.validate(explicit_null)
   end
 
+  test "loss discovery considers confirmed publishers together and retains restoration candidates" do
+    excluded = F.publication([F.candidate(F.check(), false)])
+    selected = F.publication([F.candidate(F.check())])
+    assert {:ok, _} = Monitoring.inventory(excluded, at())
+    assert Coverage.potential_loss?()
+    assert [%{"id" => id, "status" => "missing"}] = Coverage.loss_scopes(at(), [])
+
+    assert {:ok, _} = Monitoring.inventory(selected, at())
+    refute Coverage.potential_loss?()
+    assert [] == Coverage.loss_scopes(at(), [])
+    assert [%{"id" => ^id, "selected" => 1}] = Coverage.loss_scopes(at(), [id])
+
+    Repo.update_all(
+      from(p in SourceInventory, where: p.runner_id == ^selected["installation_id"]),
+      set: [coverage_confirmed: false]
+    )
+
+    assert Coverage.potential_loss?()
+    assert [%{"id" => ^id, "status" => "missing"}] = Coverage.loss_scopes(at(), [])
+    Repo.update_all(SourceInventory, set: [coverage_confirmed: false])
+    refute Coverage.potential_loss?()
+  end
+
   test "zero-selected catalogues expose concrete missing scopes and unresolved templates" do
     remote = F.candidate(F.check("node-b", "production", "never-installed-node"), false)
 

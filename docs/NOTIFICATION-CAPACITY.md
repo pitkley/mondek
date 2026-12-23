@@ -133,9 +133,11 @@ Both Immediate calls arrived before the Routine event finished staging and withi
 
 On a freshly populated database the original qualification join across gaps, streams and assignments sometimes exceeded the 15-second database timeout. Large runner events now load eligible gaps and check their stream and assignment IDs separately under the same loss lock. The 5,000-member opening and withdrawal run completed without a timeout after that change. Keep the ingestion target open and repeat on representative hardware before cutover.
 
+The following two sections record earlier runs **without the periodic loss sweep**. Use the [sweep measurements](#outages-with-the-periodic-loss-sweep) for the current workload. The earlier results isolate contention during dispatch.
+
 ### Changing outages and large Immediate alerts
 
-Run the routed profile with `--outage immediate 10`, `--outage routine 10` or `--outage changing 10`. Each uses 5,000 interruptions, two loopback destinations, real queues and a separate runner offering 10 reports/s. Time starts when the loss transaction commits. The changing run withdraws an output about every two seconds until both receivers have an opening. It reached staging version 11 with nine withdrawals. Both receivers got one opening covering 4,991 interruptions.
+The original `--outage immediate 10`, `--outage routine 10` and `--outage changing 10` runs each used 5,000 interruptions, two loopback destinations, real queues and a separate runner offering 10 reports/s. Time starts when the loss transaction commits. The changing run withdraws an output about every two seconds until both receivers have an opening. It reached staging version 11 with nine withdrawals. Both receivers got one opening covering 4,991 interruptions.
 
 | Scenario | First call per receiver ms | Ingest p95 ms | Reports / achieved per s | Large admission ms | Large receipt ms |
 | --- | --- | --- | --- | --- | --- |
@@ -155,7 +157,7 @@ Three of these four runs missed the 50 ms ingestion p95 target. A repeat with th
 
 The [runner lock protocol](TRANSACTIONS-AND-LOCKS.md) keeps admission and receipt atomic for the entire authorized group. Unrelated runners can now submit reports during those transactions. The same runner still waits. A sweep, a coverage delivery or a queued exclusive writer can also delay reports. Keep the 50 ms ingestion, 5 ms checkout and 250 ms healthy first-call targets.
 
-Repeat with `--outage changing 10` and `--outage changing 40`. Each now submits an independent CRIT report when the first large admission has locked its members. The profile waits for the Immediate health call and its durable receipt. Urgent timing starts just before constructing the report and includes controller ingestion through commit. Background ingestion timing excludes report construction. Neither includes HTTP ingress. At 10 and 40 offered reports/s respectively the calls took 152.68 and 125.68 ms from report start, including 39.11 and 27.50 ms for ingestion. Both runs withdrew 11 outputs. The two receivers got 4,991 and 4,990 members as the authorized set changed between admissions. The profile checks accepted membership and rejects duplicate attempts.
+The subsequent `--outage changing 10` and `--outage changing 40` runs each submitted an independent CRIT report when the first large admission has locked its members. The profile waits for the Immediate health call and its durable receipt. Urgent timing starts just before constructing the report and includes controller ingestion through commit. Background ingestion timing excludes report construction. Neither includes HTTP ingress. At 10 and 40 offered reports/s respectively the calls took 152.68 and 125.68 ms from report start, including 39.11 and 27.50 ms for ingestion. Both runs withdrew 11 outputs. The two receivers got 4,991 and 4,990 members as the authorized set changed between admissions. The profile checks accepted membership and rejects duplicate attempts.
 
 | Scenario | Offered / achieved per s | Reports | Ingest p95 ms | Checkout p95 ms | Loss lock SQL p95 / max ms | Large admission ms | Large receipt ms |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -171,3 +173,36 @@ Loss lock SQL measures the sum of monitoring advisory query durations per backgr
 The first four rows were measured before the final coverage refinement. The first version serialized all runner changes when any coverage gap existed. Adding a synthetic unrelated gap to the changing workload (`--outage coverage 10`, without the urgent report) pushed ingestion p95 to 55.87 and 105.49 ms. The revised coverage guard permits concurrent runner changes unless a runner can trigger coverage reconciliation.
 
 A final repeat of `--outage changing 40` with that guard measured 25.56 ms ingestion p95, 1.19 ms advisory SQL p95 and 0.08 ms checkout p95 over 1,039 reports at 39.45/s. The urgent call arrived in 134.83 ms including 36.44 ms for ingestion. Large admissions took 602 and 641 ms and receipts took 213 and 203 ms. These local runs exercise unrelated runners. They do not establish latency for the outage runner, concurrent cross-source restoration or two simultaneous large outages.
+
+### Outages with the periodic loss sweep
+
+Independent review measured 311–347 ms ingestion p95 at 10 reports/s after adding the periodic sweep to the single-outage runs. This also affected an existing outage with no routing activity (338 ms). The sweep held one exclusive monitoring lock across every runner. It now commits each runner separately and checks for coverage work before requesting the exclusive lock. This matters because a queued exclusive request behind a large admission also blocks later shared requests. In a preliminary changing run the longest ingestion lock queries reached 394 ms even after separating the runner transactions.
+
+Use the same routed profile with `--outage KIND RATE` where RATE is 10 or 40 and KIND is listed below. The profile runs `MonitoringLoss.reconcile/0` with the production one-second pause after each pass. It leaves other housekeeping disabled. A synthetic catalogue supplies 5,000 confirmed output declarations. In `healthy` all 5,000 outputs have fresh evidence and the profile checks that no gaps or incidents exist after 15 seconds. In `coverage` one excluded declaration adds a missing scope during withdrawals. In `double` a second runner adds another 5,000 interruptions. Each receiver must accept both complete groups. Other runs use one 5,000-output outage.
+
+The ingestion target applies to separate reporting runners. Sweep duration includes the runner transactions. Coverage time includes the shared check, any wait for exclusive access and the reconciliation transaction when needed. The lock column measures the maximum summed advisory SQL duration for one background report. All times are milliseconds.
+
+| Kind | Offered / achieved per s | Reports | Ingestion p95 | Checkout p95 | Lock max | Sweeps | Sweep median | Coverage median / max |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| healthy | 10 / 9.91 | 149 | 33.89 | 0.12 | 1.71 | 12 | 253.99 | 10.47 / 13.43 |
+| routine | 10 / 9.86 | 255 | 29.58 | 0.15 | 3.95 | 18 | 362.74 | 10.80 / 14.78 |
+| immediate | 10 / 9.89 | 264 | 29.56 | 0.14 | 5.93 | 19 | 343.39 | 11.46 / 20.12 |
+| changing | 10 / 9.91 | 293 | 34.56 | 0.09 | 8.71 | 20 | 366.81 | 11.12 / 15.02 |
+| changing | 40 / 39.53 | 1,191 | 33.19 | 0.09 | 15.89 | 20 | 407.18 | 10.74 / 32.32 |
+| double | 10 / 9.87 | 550 | 37.41 | 0.10 | 18.84 | 33 | 628.28 | 12.08 / 17.75 |
+| coverage | 10 / 9.74 | 292 | 38.29 | 0.14 | 139.52 | 20 | 384.56 | 40.75 / 186.57 |
+| coverage | 40 / 39.26 | 1,177 | 41.50 | 0.10 | 165.93 | 20 | 439.19 | 34.15 / 180.09 |
+
+The Immediate first calls arrived in 151 and 158 ms. The two Routine calls arrived in 23.3 and 24.6 seconds. During changes at 10 and 40 reports/s, the urgent health call took 128 and 133 ms from report start, including 34 and 32 ms for ingestion. With two simultaneous outages, both receivers had accepted both groups by 55.7 seconds after the initial sweep finished. That clock excludes time between the first and second runner commits.
+
+The first active coverage run at 10 reports/s measured 84.21 ms ingestion p95. The simulated withdrawal still used the same exclusive coverage lock as a report that could restore coverage. The final coverage runs use shared ownership reads for withdrawals. Reports which can restore coverage still serialize with those reads.
+
+### Independent sweep measurements
+
+The independent review of `869b12b..42d23f2` repeated the sweep workload with real workers and loopback receivers. Ingestion p95 was 28–35 ms for the healthy, changing, Routine, Immediate and two-outage runs. With 300 idle runners the median sweep took 1,635 ms and ingestion p95 was 29 ms at 10 reports/s. The sweep interval is measured from completion, so longer sweeps also delay the next pass.
+
+**Simultaneous coverage loss exceeded the ingestion target.** During a changing outage at 10 reports/s, 1,000 outputs lost coverage together. Ingestion p95 reached 56 ms against the 50 ms target. One coverage step took 1.7 seconds and one report waited 1.6 seconds. Subsequent coverage steps took about 68 ms. Recheck initial gap creation and steady-state processing separately before deployments with thousands of simultaneous exclusions.
+
+**Same-runner contention can delay summaries.** Across five outage runs, delivery reached its 60 ms lock timeout 43 times while competing with that runner’s sweep and staging. Each timeout deferred the attempt by one second. Every message was delivered. The Immediate first calls arrived in 146 and 158 ms, and an urgent health report reached its receiver in 124 ms from report start.
+
+These are individual local runs. Keep the 50 ms ingestion p95 target for unrelated reporting runners and the 250 ms healthy Immediate call target. Neither is a bound on individual waits.

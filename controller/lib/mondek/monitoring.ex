@@ -909,8 +909,7 @@ defmodule Mondek.Monitoring do
 
     # Reduce every admitted report in order. A recovery followed by another
     # failure in one upload is two episodes, never one continuous gap.
-    Mondek.MonitoringLoss.reconcile_runner!(a.runner_id, at, a.id)
-    if a.source_id, do: Mondek.MonitoringLoss.observe_coverage!(a.source_id, at)
+    Mondek.MonitoringLoss.reconcile_report!(a, at)
   end
 
   defp project(a, o, at) do
