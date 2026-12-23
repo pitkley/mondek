@@ -28761,13 +28761,13 @@
                     }
                   },
                   "required": [
-                    "id",
-                    "warning",
                     "action",
+                    "contributors",
                     "destination",
-                    "review_token",
+                    "id",
                     "recipient",
-                    "contributors"
+                    "review_token",
+                    "warning"
                   ],
                   "type": "object"
                 }
