@@ -976,7 +976,7 @@ defmodule Mondek.MonitoringLoss do
     covered = incident.covered_gap_ids && MapSet.new(incident.covered_gap_ids)
 
     Map.new(gaps, fn gap ->
-      {gap.identity, delivery_holds([gap], incident, at, lookup, covered)}
+      {gap.identity, delivery_holds([gap], incident, at, lookup, covered, mode)}
     end)
   end
 
@@ -1013,7 +1013,7 @@ defmodule Mondek.MonitoringLoss do
     )
   end
 
-  defp delivery_holds(gaps, incident, at, lookup, covered) do
+  defp delivery_holds(gaps, incident, at, lookup, covered, mode \\ :comparison) do
     active = Monitoring.acknowledgement_active?(incident, at)
 
     uncovered =
@@ -1036,7 +1036,12 @@ defmodule Mondek.MonitoringLoss do
 
       until =
         unless uncovered == [] and is_nil(incident.acknowledged_until) do
-          ([DateTime.add(at, 60)] ++
+          # Named jobs wake on edits. Keep the installation worker's
+          # periodic repair and recheck deferrals that can expire early.
+          repair =
+            if mode == :qualification and deferrals == [], do: [], else: [DateTime.add(at, 60)]
+
+          (repair ++
              Enum.map(windows, & &1.ends_at) ++
              deferrals ++
              if(ack && incident.acknowledged_until, do: [incident.acknowledged_until], else: []))

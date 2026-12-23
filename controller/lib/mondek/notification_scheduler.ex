@@ -83,6 +83,66 @@ defmodule Mondek.NotificationScheduler do
     )
   end
 
+  # Bind the job to the exact version that held it, including a successor
+  # reached via the original obligation. Control edits after this commit
+  # invalidate the recorded revision even before Oban commits the snooze.
+  def routed_result(_, nil, result), do: result
+
+  def routed_result(c, job, :held) do
+    fact = c.row.projection["fact"]
+    gates = for %{fact: ^fact} = gate <- c.gates, do: gate
+    reasons = Enum.uniq(Enum.map(gates, & &1.reason))
+    reasons = if reasons == [], do: ["routing_support"], else: reasons
+    deadlines = for %{until: %DateTime{} = until} <- gates, do: until
+    due = Enum.min(deadlines, DateTime, fn -> nil end)
+
+    args =
+      Map.merge(job.args, %{
+        "occurrence_id" => c.row.id,
+        "mondek_hold_revision" => c.row.gate_revision
+      })
+
+    # Never overwrite a newer execution or a receipt awaiting persistence.
+    result =
+      Repo.query!(
+        """
+        UPDATE oban_jobs SET args=$1
+        WHERE id=$2 AND worker='Mondek.RoutedNotificationWorker' AND args=$3
+          AND attempted_at IS NOT DISTINCT FROM $4
+          AND state IN ('available','executing','scheduled','retryable')
+        """,
+        [args, job.id, job.args, job.attempted_at]
+      )
+
+    if result.num_rows != 1, do: Repo.rollback(:stale_job)
+    record!(c.row, job, c.at, reasons, due, false)
+
+    seconds =
+      if due, do: max(1, ceil(DateTime.diff(due, c.at, :microsecond) / 1_000_000)), else: 86_400
+
+    {:held, min(seconds, 86_400)}
+  end
+
+  # Oban can release a timed snooze itself before the scheduler runs. Clear
+  # that hold before transport so a later edit cannot shorten retry backoff.
+  def routed_result(
+        _,
+        %{args: %{"mondek_hold_revision" => revision, "occurrence_id" => id}} = job,
+        result
+      ) do
+    Repo.query!(
+      """
+      UPDATE occurrences SET held_job_id=NULL,next_due_at=NULL,hold_reasons=NULL
+      WHERE id=$1 AND held_job_id=$2 AND processed_revision=$3
+      """,
+      [Ecto.UUID.dump!(id), job.id, revision]
+    )
+
+    result
+  end
+
+  def routed_result(_, _, result), do: result
+
   # No scheduler claim survives this statement. Concurrent reconcilers skip
   # locked rows, and rollback releases both locks without losing the deadline.
   def wake(at) do
@@ -93,12 +153,16 @@ defmodule Mondek.NotificationScheduler do
           SELECT o.id, j.id AS job_id FROM occurrences o
           JOIN oban_jobs j ON j.id = o.held_job_id
           WHERE o.next_due_at <= $1 AND j.state IN ('scheduled', 'retryable')
-            AND j.worker = 'Mondek.NotificationWorker'
+            AND ((j.worker = 'Mondek.NotificationWorker' AND o.projection IS NULL)
+              OR (j.worker = 'Mondek.RoutedNotificationWorker' AND o.projection IS NOT NULL
+                  AND NOT (j.args ? 'receipt')))
             AND j.args->>'occurrence_id' = o.id::text
             AND j.args->>'mondek_hold_revision' = o.processed_revision::text
           ORDER BY o.next_due_at, o.id LIMIT 1000 FOR UPDATE OF o, j SKIP LOCKED
         ), released AS (
-          UPDATE oban_jobs j SET scheduled_at = $1, state = 'available'
+          UPDATE oban_jobs j SET scheduled_at = $1, state = 'available',
+            args = CASE WHEN j.worker = 'Mondek.RoutedNotificationWorker'
+                   THEN j.args - 'mondek_hold_revision' ELSE j.args END
           FROM due WHERE j.id = due.job_id RETURNING due.id, j.queue
         )
         UPDATE occurrences o SET held_job_id = NULL, next_due_at = NULL, hold_reasons = NULL

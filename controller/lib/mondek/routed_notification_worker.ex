@@ -45,7 +45,7 @@ defmodule Mondek.RoutedNotificationWorker do
                      limit: 1
                  )
 
-               NotificationQualification.admit_routed(current.id)
+               NotificationQualification.admit_routed(current.id, job)
              end) do
           {:ok, {:ok, {message, attempt, bytes}}} ->
             result = NotificationDelivery.deliver_projection(message, bytes)
@@ -60,7 +60,10 @@ defmodule Mondek.RoutedNotificationWorker do
 
             finish(job, receipt)
 
-          {:ok, {:ok, result}} when result in [:held, :busy, :blocked, :replaced] ->
+          {:ok, {:ok, {:held, seconds}}} ->
+            {:snooze, seconds}
+
+          {:ok, {:ok, result}} when result in [:busy, :blocked, :replaced] ->
             {:snooze, if(result == :blocked, do: 30, else: 1)}
 
           {:ok, {:ok, result}} when result in [:ended, :exhausted, :delivered, :expired] ->
@@ -69,6 +72,7 @@ defmodule Mondek.RoutedNotificationWorker do
           {:error, reason}
           when reason in [
                  :notification_lock_timeout,
+                 :stale_job,
                  :stale_notification_config,
                  :inactive_route,
                  :rollback

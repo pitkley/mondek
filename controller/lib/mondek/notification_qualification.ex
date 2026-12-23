@@ -46,7 +46,7 @@ defmodule Mondek.NotificationQualification do
 
   def admit(id), do: message(id, &admission/1)
 
-  def admit_routed(id) do
+  def admit_routed(id, job \\ nil) do
     message(id, fn c ->
       p = c.row.projection
 
@@ -55,7 +55,8 @@ defmodule Mondek.NotificationQualification do
 
       # A reviewed replacement may win the owner lock after the worker
       # looked up the latest version. Keep its only job alive in that case.
-      if NotificationObligation.current?(c.row), do: admission(c), else: :replaced
+      result = if NotificationObligation.current?(c.row), do: admission(c), else: :replaced
+      NotificationScheduler.routed_result(c, job, result)
     end)
   end
 
