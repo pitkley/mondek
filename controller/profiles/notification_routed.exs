@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs 2 10
 # Arguments: endpoint slots (2 or 3) and offered reports per second (10 or 40),
-# or --stage for a 5,000-interruption two-destination staging probe.
+# --stage for a 5,000-interruption two-destination staging probe, or
+# --held 0|100|400 for a new page alongside acknowledged Immediate messages.
 Code.require_file("notification_ingestion.exs", __DIR__)
 
 defmodule NotificationRoutedProfile do
@@ -92,6 +93,9 @@ defmodule NotificationRoutedProfile do
 
       result =
         case System.argv() do
+          ["--held", count] when count in ["0", "100", "400"] ->
+            held(String.to_integer(count))
+
           ["--locks"] ->
             locks()
 
@@ -210,7 +214,7 @@ defmodule NotificationRoutedProfile do
 
     # Disabling plugins also disables Oban's leader and scheduled-job staging.
     opts =
-      if System.argv() == ["--locks"],
+      if hd(System.argv()) in ["--locks", "--held"],
         do: Keyword.merge(opts, plugins: [], peer: {Oban.Peers.Isolated, leader?: true}),
         else: opts
 
@@ -287,11 +291,11 @@ defmodule NotificationRoutedProfile do
     end
   end
 
-  defp backlog(slots, rate) do
+  defp seed_backlog(size, health) do
     assignments =
-      for _ <- 1..@backlog do
+      for _ <- 1..size//1 do
         {:ok, a} =
-          Fixtures.create_source_fixture("python", "Routine", %{
+          Fixtures.create_source_fixture("python", "Queued alert", %{
             "path" => "/",
             "warn_percent" => 80,
             "crit_percent" => 90
@@ -302,14 +306,58 @@ defmodule NotificationRoutedProfile do
 
     prepared = Map.merge(Fixtures.control()["prepared"], Map.new(assignments, &{&1, 1}))
     {:ok, _} = Fixtures.connect(%{"prepared" => prepared})
-    for id <- assignments, do: sample(id, "capacity", "WARN")
+    for id <- assignments, do: sample(id, "capacity", health)
     # Build the entire waiting population before releasing any transport.
     for job <- Repo.all(from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker") do
       :ok = Mondek.NotificationStagingWorker.perform(job)
     end
 
     Repo.delete_all(from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker")
-    @backlog = Repo.aggregate(Occurrence, :count)
+    ^size = Repo.aggregate(Occurrence, :count)
+  end
+
+  defp held(count) do
+    seed_backlog(count, "CRIT")
+
+    for row <- Repo.all(Occurrence) do
+      {:ok, _} =
+        Fixtures.reviewed_acknowledgement_fixture(
+          row.incident_id,
+          3600,
+          "Held alert",
+          DateTime.utc_now()
+        )
+    end
+
+    # Measure the initial admission pass separately from steady-state
+    # latency. Keep Oban's stager running beyond two old snooze intervals.
+    workers(2, fn ->
+      started = now()
+
+      parked = fn ->
+        Repo.query!("""
+        SELECT count(*), coalesce(sum(coalesce((j.meta->>'snoozed')::int,0)),0)::bigint
+        FROM occurrences o JOIN oban_jobs j ON j.id=o.held_job_id
+        WHERE j.state='scheduled' AND j.worker='Mondek.RoutedNotificationWorker'
+          AND o.next_due_at > now() AND j.scheduled_at > now() + interval '1 minute'
+        """).rows
+      end
+
+      wait(fn -> match?([[^count, _]], parked.()) end, 60_000)
+      parked_ms = (now() - started) / 1000
+      before = parked.()
+      Process.sleep(2200)
+      ^before = parked.()
+      0 = Repo.aggregate(Attempt, :count)
+      urgent = probe("10000000-0000-4000-8000-000000000001", "capacity", "/sink")
+      ^before = parked.()
+      1 = Repo.aggregate(Attempt, :count)
+      %{held: count, initial_pass_ms: parked_ms, urgent: urgent}
+    end)
+  end
+
+  defp backlog(slots, rate) do
+    seed_backlog(@backlog, "WARN")
     started = now()
     probes = for _ <- 1..div(rate, 10), do: NotificationIngestion.start()
 
