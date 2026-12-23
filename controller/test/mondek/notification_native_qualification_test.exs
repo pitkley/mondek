@@ -56,7 +56,7 @@ defmodule Mondek.NotificationNativeQualificationTest do
     :ok
   end
 
-  defp sample(h, t, output \\ "capacity") do
+  defp sample(h, t, output \\ "capacity", impacts \\ []) do
     now = DateTime.add(at(), t)
     time = Monitoring.iso(now)
 
@@ -72,6 +72,7 @@ defmodule Mondek.NotificationNativeQualificationTest do
       |> put_in(["results", Access.at(0), "source_at"], time)
       |> put_in(["results", Access.at(0), "key"], output)
 
+    r = if impacts == [], do: r, else: put_in(r, ["results", Access.at(0), "impacts"], impacts)
     assert disposition(ingest(r, now)) == "current"
     r["id"]
   end
@@ -141,6 +142,24 @@ defmodule Mondek.NotificationNativeQualificationTest do
              from o in Occurrence,
                where: is_nil(o.projection) and o.destination in ["webhook:c", "webhook:d"]
            )
+  end
+
+  test "the severity ceiling and the latest accepted impacts advance independently" do
+    for {h, t} <- Enum.with_index(~w(WARN OK WARN OK)), do: sample(h, t)
+    [first, second] = stage(event(sample("CRIT", 4)))
+    assert {:ok, {_, late, _}} = Qualification.admit(first.id)
+    deliver(second, :accepted)
+    writes = [%{"key" => "writes", "label" => "Writes blocked"}]
+    reads = [%{"key" => "reads", "label" => "Reads blocked"}]
+    for row <- stage(event(sample("WARN", 5, "capacity", writes))), do: deliver(row, :accepted)
+    assert {:ok, _} = Qualification.finish(late.id, :accepted)
+    assert stage(event(sample("CRIT", 6, "capacity", writes))) == []
+    [left, right] = stage(event(sample("WARN", 7, "capacity", reads)))
+    deliver(left, :accepted)
+    deliver(right, :failed)
+    [changed] = stage(event(sample("WARN", 8, "capacity", writes)))
+    assert changed.destination == left.destination
+    assert deliver(changed, :accepted)["impacts"] == [%{"key" => "writes"}]
   end
 
   test "a delayed temporary recovery expires on a fresh failure without settling the final closure" do
