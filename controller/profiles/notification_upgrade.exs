@@ -211,7 +211,7 @@ defmodule NotificationUpgrade do
     saved = history()
 
     for _ <- 1..2 do
-      :ignore = Mondek.NotificationActivation.start_link([])
+      {:ok, {_generation, 1}} = Mondek.NotificationActivation.activate()
       assert history.() == before
       assert Enum.drop(history(), -1) == Enum.drop(saved, -1)
       assert [[0]] == Repo.query!("SELECT count(*) FROM notification_events").rows
@@ -477,4 +477,285 @@ defmodule NotificationUpgrade do
   end
 end
 
+defmodule NotificationCutover do
+  import Ecto.Query
+  import ExUnit.Assertions
+
+  alias Mondek.{
+    Fixtures,
+    Monitoring,
+    NotificationDelivery,
+    NotificationDestinations,
+    NotificationOwnership,
+    NotificationPolicy,
+    NotificationProjectPreview,
+    NotificationWorker,
+    Occurrence,
+    Release,
+    Repo
+  }
+
+  def init(owner), do: owner
+
+  def call(conn, owner) do
+    {:ok, body, conn} = Plug.Conn.read_body(conn)
+    [id] = Plug.Conn.get_req_header(conn, "x-mondek-occurrence")
+    send(owner, {:receipt, conn.request_path, id, Jason.decode!(body)["notification"]["id"]})
+    Plug.Conn.send_resp(conn, 204, "")
+  end
+
+  def verify do
+    :test = Mix.env()
+    nil = System.get_env("DATABASE_URL")
+    nil = System.get_env("MONDEK_NOTIFICATION_CONFIG_FILE")
+    :manual = Application.fetch_env!(:mondek, Oban)[:testing]
+    false = Application.fetch_env!(:mondek, :sweep_enabled)
+    nil = Process.whereis(Repo)
+    {:ok, _} = Application.ensure_all_started(:bandit)
+    {:ok, server} = Bandit.start_link(plug: {__MODULE__, self()}, ip: {127, 0, 0, 1}, port: 0)
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    database = "mondek_cutover_" <> String.replace(Ecto.UUID.generate(), "-", "")
+    path = Path.join(System.tmp_dir!(), database <> ".json")
+
+    config =
+      Repo.config()
+      |> Keyword.delete(:url)
+      |> Keyword.merge(database: database, pool: DBConnection.ConnectionPool)
+
+    Application.put_env(:mondek, Repo, config)
+    Application.put_env(:mondek, :routed_notifications, true)
+    Application.put_env(:mondek, :public_url, "http://127.0.0.1:#{port}")
+    :ok = Repo.__adapter__().storage_up(config)
+
+    try do
+      configure(path, port, 1, ~w(a b))
+
+      {:ok, {id, saved}, _} =
+        Ecto.Migrator.with_repo(Repo, fn _ ->
+          Ecto.Migrator.run(Repo, :up, to: 20_261_222_210_000, log: false)
+          {seed(), history()}
+        end)
+
+      for _ <- 1..2 do
+        Release.migrate()
+        {:ok, _} = Application.ensure_all_started(:mondek)
+        assert saved == history()
+        :ok = Application.stop(:mondek)
+      end
+
+      configure(path, port, 2, ["b"])
+      {:ok, _} = Application.ensure_all_started(:mondek)
+      install()
+      assert {:snooze, 30} = NotificationWorker.perform(job(id))
+      :ok = Application.stop(:mondek)
+      {:ok, _} = Application.ensure_all_started(:mondek)
+      assert {:snooze, 30} = NotificationWorker.perform(job(id))
+      assert saved == history()
+      {:ok, review} = NotificationPolicy.review_removal()
+      assert {:ok, 2} = NotificationPolicy.remove(review.review_token, 1, "profile", live: true)
+      assert saved == history()
+      deliver(id)
+      assert Repo.get!(Mondek.CorrelationCredit, id).spent == 2
+
+      {:ok, _} = Fixtures.connect()
+      assert "current" == Fixtures.disposition(Fixtures.ingest(Fixtures.measurement("OK", 2)))
+      recovery = Repo.get_by!(Occurrence, kind: "resolved")
+      assert recovery.destination == "webhook:a"
+      deliver(recovery.id)
+      assert Repo.get!(Mondek.CorrelationCredit, recovery.id).spent == 1
+      refute_receive {:receipt, _, _, _}
+
+      IO.puts(
+        "0.0.18 upgrade, live adoption, reviewed policy rollback and original loopback receipts passed"
+      )
+    after
+      Application.stop(:mondek)
+      Supervisor.stop(server)
+      File.rm(path)
+      :ok = Repo.__adapter__().storage_down(config)
+    end
+  end
+
+  # Manual Oban keeps scheduling deterministic. Exercise the real persisted
+  # job and transport, including the inactive destination's drain slot.
+  defp job(id) do
+    Repo.one!(
+      from j in Oban.Job,
+        where:
+          j.worker == "Mondek.NotificationWorker" and
+            fragment("?->>'occurrence_id' = ?", j.args, ^id)
+    )
+  end
+
+  defp deliver(id) do
+    job = job(id)
+    assert job.queue == "notification_drain_1"
+    assert :ok = NotificationWorker.perform(job)
+    assert_receive {:receipt, "/a", ^id, ^id}, 1000
+    assert Repo.get!(Occurrence, id).status == "delivered"
+    assert :ok = NotificationWorker.perform(job)
+  end
+
+  defp configure(path, port, revision, active) do
+    entries =
+      for id <- ~w(a b),
+          do: %{id: id, label: id, type: "webhook", url: "http://127.0.0.1:#{port}/#{id}"}
+
+    File.write!(path, Jason.encode!(%{revision: revision, active: active, destinations: entries}))
+    File.chmod!(path, 0o600)
+    config = NotificationDestinations.load!(path)
+    Application.put_env(:mondek, :notification_destinations, config)
+    Application.put_env(:mondek, :notification_adapter, :webhook)
+    Application.put_env(:mondek, :webhook, config.webhook)
+  end
+
+  defp install do
+    runner = Fixtures.control()["installation_id"]
+
+    manifest = %{
+      "version" => 1,
+      "operator" => %{"recipient" => "ops", "destination" => "b"},
+      "recipients" => [%{"id" => "ops", "destinations" => ~w(a b), "fallback" => "b"}],
+      "mappings" => [
+        %{
+          "id" => "health",
+          "recipient" => "ops",
+          "match" => %{
+            "kind" => "health",
+            "runner_id" => runner,
+            "source_id" => "controller-fixture-source"
+          }
+        },
+        %{
+          "id" => "loss",
+          "recipient" => "ops",
+          "match" => %{"kind" => "runner", "runner_id" => runner}
+        }
+      ],
+      "routes" => []
+    }
+
+    {:ok, %{valid: true} = review} = NotificationProjectPreview.review(%{"manifest" => manifest})
+
+    assert {:ok, 1} =
+             NotificationPolicy.install(manifest, review.review_token, 0, "profile", live: true)
+  end
+
+  # Exercise the published schema with frozen webhook bytes, without
+  # running a newer controller against that old schema.
+  defp seed do
+    Fixtures.seed_source_checks()
+
+    [[owner]] =
+      Repo.query!(
+        """
+        INSERT INTO incidents(id, assignment_id, stream_id, result_key, health, opened_at, opening_generation, attention_revision)
+        SELECT gen_random_uuid(),assignment_id,id,result_key,'CRIT',$1,1,1 FROM result_streams WHERE result_key='capacity'
+        RETURNING id
+        """,
+        [Fixtures.at()]
+      ).rows
+
+    [id, _] =
+      for target <- NotificationDelivery.active_targets() do
+        id = Ecto.UUID.generate()
+
+        content = %{
+          "occurrence_id" => id,
+          "incident_id" => Ecto.UUID.load!(owner),
+          "kind" => "firing",
+          "health" => "CRIT",
+          "created_at" => Monitoring.iso(Fixtures.at())
+        }
+
+        {payload, destination} =
+          NotificationDelivery.snapshot(content, "Capacity", "Disk full", "CRIT", target)
+
+        retry = destination == "webhook:a"
+
+        Repo.insert_all("occurrences", [
+          %{
+            id: Ecto.UUID.dump!(id),
+            incident_id: owner,
+            kind: "firing",
+            attention_revision: 1,
+            payload: payload,
+            destination: destination,
+            status: if(retry, do: "retrying", else: "pending"),
+            inserted_at: Fixtures.at(),
+            transport_expires_at: unless(retry, do: DateTime.add(Monitoring.now(), 3600))
+          }
+        ])
+
+        Repo.query!(
+          "INSERT INTO correlation_credits(occurrence_id,epoch,\"limit\",spent) VALUES ($1,1,3,$2)",
+          [Ecto.UUID.dump!(id), if(retry, do: 1, else: 0)]
+        )
+
+        id
+      end
+
+    Repo.query!(
+      """
+      INSERT INTO attempts(id,occurrence_id,status,started_at,finished_at)
+      VALUES (gen_random_uuid(),$1,'failed_or_ambiguous',now(),now())
+      """,
+      [Ecto.UUID.dump!(id)]
+    )
+
+    Repo.query!(
+      """
+      INSERT INTO oban_jobs(worker,queue,args,state,attempt,max_attempts)
+      VALUES ('Mondek.NotificationWorker','notifications',
+        jsonb_build_object('occurrence_id',$1::text,'delivery_channel','webhook_http'),'retryable',1,100)
+      """,
+      [id]
+    )
+
+    target = NotificationDelivery.active_target()
+    key = NotificationOwnership.key(target)
+    episode = Ecto.UUID.generate()
+
+    [[event]] =
+      Repo.query!("""
+      INSERT INTO notification_events(id,owner_id,kind,replay_key,inserted_at,generation)
+      SELECT gen_random_uuid(),id,'individual',gen_random_uuid()::text,now(),1 FROM result_streams WHERE result_key='backlog'
+      RETURNING id
+      """).rows
+
+    Repo.query!(
+      """
+      INSERT INTO notification_event_facts(event_id,destination_identity,destination_id,native_id,outcome,reason)
+      VALUES ($1,$2,'a',$3,'deferred','sustain')
+      """,
+      [event, key, "episode:" <> episode]
+    )
+
+    Repo.query!("UPDATE result_streams SET flap_delivery=$1 WHERE result_key='backlog'", [
+      %{
+        "deferred" => "started",
+        "deferred_targets" => %{key => target},
+        "deferred_event_id" => Ecto.UUID.load!(event),
+        "deferred_episode" => episode
+      }
+    ])
+
+    id
+  end
+
+  defp history do
+    for table <-
+          ~w(notification_obligations attempts correlation_credits notification_events notification_event_facts) do
+      Repo.query!("SELECT to_jsonb(t) FROM #{table} t ORDER BY 1").rows
+    end ++
+      [
+        Repo.query!("SELECT id,flap_delivery FROM result_streams ORDER BY id").rows,
+        Repo.query!(
+          "SELECT id,obligation_id,status,payload,transport_expires_at FROM occurrences ORDER BY id"
+        ).rows
+      ]
+  end
+end
+
 NotificationUpgrade.verify()
+NotificationCutover.verify()
