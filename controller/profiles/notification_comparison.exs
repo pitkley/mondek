@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_comparison.exs
 # Append --outage (optionally followed by 16 for full fan-out) to race a 5,000-interruption job against three real writers.
+# Append --stage to race named staging and replay against real recipient denials.
 defmodule NotificationComparisonProfile do
   @moduledoc """
   A fresh individual CRIT per sample, followed by observation and job replay.
@@ -21,6 +22,7 @@ defmodule NotificationComparisonProfile do
     NotificationPolicy,
     NotificationPolicyFixture,
     NotificationProjectPreview,
+    NotificationQualification,
     NotificationRestrictions,
     Occurrence,
     Repo
@@ -74,6 +76,9 @@ defmodule NotificationComparisonProfile do
 
           ["--outage", "16"] ->
             outage(path, 16, false)
+
+          ["--stage"] ->
+            stage_outage(path)
 
           ["--acknowledged"] ->
             outage(path, 16, true)
@@ -299,6 +304,69 @@ defmodule NotificationComparisonProfile do
     {job, report}
   end
 
+  defp stage_outage(path) do
+    install(path, 1)
+    {:ok, _} = Fixtures.connect()
+
+    # Give each interruption a distinct active stream. The loss reducer
+    # creates the actual gaps, memberships, legacy notices and event.
+    Repo.query!(
+      """
+      WITH sample AS (SELECT * FROM result_streams WHERE retired_at IS NULL ORDER BY id LIMIT 1)
+      INSERT INTO result_streams(id,assignment_id,result_key,label,target,environment)
+      SELECT gen_random_uuid(),assignment_id,'extra-' || n,label,target,environment
+      FROM sample CROSS JOIN generate_series(1, $1 - (SELECT count(*) FROM result_streams WHERE retired_at IS NULL)) n
+      """,
+      [@interruptions]
+    )
+
+    {:ok, _} = MonitoringLoss.reconcile(Fixtures.at())
+    {:ok, _} = MonitoringLoss.reconcile(DateTime.add(Fixtures.at(), 86_400))
+    [[@interruptions]] = Repo.query!("SELECT count(*) FROM monitoring_interruptions").rows
+
+    [[event]] =
+      Repo.query!("SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring'").rows
+
+    # A different runner conflicts on the same guard, but leaves all
+    # 5,000 facts eligible. Revoke this runner during the replay.
+    {rows, first} = race_stage(event, "runner:" <> Ecto.UUID.generate())
+    @interruptions = length(rows)
+    ids = MapSet.new(rows, & &1.id)
+    @interruptions = MapSet.size(ids)
+    @interruptions = MapSet.size(MapSet.new(rows, & &1.projection["fact"]))
+
+    {replayed, second} = race_stage(event, "*")
+    true = length(replayed) in 1..(@interruptions - 1)
+    true = Enum.all?(replayed, &(&1.id in ids))
+
+    @interruptions =
+      Repo.aggregate(from(o in Occurrence, where: not is_nil(o.projection)), :count)
+
+    {:ok, :blocked} = NotificationQualification.admit(hd(rows).id)
+
+    %{interruptions: @interruptions, staging: first, replay: second}
+  end
+
+  defp race_stage(event, scope) do
+    request = Ecto.UUID.generate()
+    task = contender(fn -> NotificationRestrictions.deny(request, "ops", scope, "profile") end)
+    Process.put(:stage_contender, task.pid)
+    started = System.monotonic_time(:microsecond)
+    {:ok, rows} = NotificationQualification.stage(event)
+    finished = System.monotonic_time(:microsecond)
+    {start, duration, {:ok, "pending"}} = Task.await(task)
+    true = start >= started and start + duration < finished
+    %{status: "pending"} = NotificationRestrictions.fetch(request)
+
+    {rows,
+     %{
+       elapsed_ms: (finished - started) / 1_000,
+       rows: length(rows),
+       denial_start_ms: (start - started) / 1_000,
+       denial_ms: duration / 1_000
+     }}
+  end
+
   defp outage(path, count, held) do
     {_, manifest} = install(path, count, held)
     recipients = length(manifest["recipients"])
@@ -419,6 +487,11 @@ defmodule NotificationComparisonProfile do
 
     # Trigger each writer once its conflicting lock has actually been acquired.
     # Never sleep or pause the worker to manufacture contention.
+    if String.contains?(sql, "notification_recipient_guards") and
+         String.contains?(sql, "FOR SHARE") do
+      if pid = Process.delete(:stage_contender), do: send(pid, :start)
+    end
+
     if contenders = Process.get(:contenders) do
       cond do
         String.contains?(sql, "pg_advisory_xact_lock(774015)") ->

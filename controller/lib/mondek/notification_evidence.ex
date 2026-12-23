@@ -13,6 +13,10 @@ defmodule Mondek.NotificationEvidence do
     ConditionIncident,
     Incident,
     MonitoringIncident,
+    NotificationDecision,
+    NotificationPolicy,
+    NotificationProject,
+    NotificationRestrictions,
     NotificationReviewInventory,
     Repo,
     ResultStream
@@ -24,6 +28,9 @@ defmodule Mondek.NotificationEvidence do
     evidence =
       Map.put(snapshot(kind, owner, ids, outcomes, transition), :event_id, Ecto.UUID.load!(event))
 
+    {evidence, members} =
+      if kind == "condition", do: cycles(owner, revision, evidence), else: {evidence, nil}
+
     Repo.query!(
       """
       INSERT INTO notification_decision_work(event_id,kind,owner_id,policy_revision,evidence,due_at)
@@ -32,7 +39,66 @@ defmodule Mondek.NotificationEvidence do
       [event, kind, Ecto.UUID.dump!(owner), revision, evidence]
     )
 
+    if members do
+      Repo.query!(
+        """
+        INSERT INTO notification_condition_heads(owner_id,event_id,cycles,members) VALUES ($1,$2,$3,$4)
+        ON CONFLICT(owner_id) DO UPDATE SET event_id=excluded.event_id,cycles=excluded.cycles,members=excluded.members
+        """,
+        [Ecto.UUID.dump!(owner), event, evidence.cycles, members]
+      )
+    end
+
     Repo.query!("SELECT pg_notify('public.oban_mondek_due','{}')")
+  end
+
+  # Advance continuity at capture, even if nobody stages the zero-support
+  # event. Holds and revoked grants cannot turn a still failing output into
+  # a recovery. Remember membership only for continuity, never for disclosure.
+  defp cycles(owner, revision, evidence) do
+    {previous, members} =
+      case Repo.query!(
+             "SELECT cycles,members FROM notification_condition_heads WHERE owner_id=$1",
+             [Ecto.UUID.dump!(owner)]
+           ).rows do
+        [[cycles, members]] -> {cycles, members}
+        [] -> {%{}, %{}}
+      end
+
+    project = NotificationPolicy.snapshot!(revision).manifest |> NotificationProject.compile!()
+    supporters = evidence.facts |> Enum.flat_map(& &1.supporters) |> Enum.uniq_by(& &1.id)
+    live = MapSet.new(supporters, & &1.id)
+    retained = for {recipient, ids} <- members, id <- ids, id in live, do: {recipient, id}
+
+    denied = NotificationRestrictions.by_scope(Map.keys(project.recipients))
+
+    visible =
+      for s <- supporters,
+          scope = NotificationRestrictions.scope_key(s.id, s.selector),
+          recipient <- NotificationDecision.recipients(project, s.selector),
+          recipient not in Map.get(denied, "*", []),
+          recipient not in Map.get(denied, scope, []),
+          do: {recipient, s.id}
+
+    # A hidden member can retain its own blocked work, but cannot extend
+    # coverage to a different output that starts failing after a visible gap.
+    prior = members
+    authorized = Enum.group_by(visible, &elem(&1, 0), &elem(&1, 1))
+    members = Enum.group_by(retained, &elem(&1, 0), &elem(&1, 1)) |> Map.merge(authorized)
+
+    cycles =
+      Map.new(members, fn {recipient, _} ->
+        continuing =
+          not Map.has_key?(authorized, recipient) or
+            not MapSet.disjoint?(
+              MapSet.new(authorized[recipient]),
+              MapSet.new(Map.get(prior, recipient, []))
+            )
+
+        {recipient, if(continuing, do: previous[recipient], else: evidence.event_id)}
+      end)
+
+    {Map.put(evidence, :cycles, cycles), members}
   end
 
   defp snapshot("individual", stream, ids, outcomes, transition) do

@@ -201,20 +201,88 @@ defmodule Mondek.NotificationProjectionTest do
                NotificationProjection.recovery(broken, policy(), "ops", %{})
     end
 
-    many =
-      for i <- 1..2500,
-          do: %{
-            @first
-            | "id" => "output:#{i}",
-              "selector" => %{@public | "check_key" => "volume-#{i}"}
-          }
-
-    oversized = %{@fact | "supporters" => many}
+    oversized = %{@fact | "supporters" => contributors(5001)}
 
     assert {:error, :projection_too_large} =
              NotificationProjection.project(
                %{"facts" => [oversized], "purpose" => "support"},
                action(oversized, policy())
              )
+  end
+
+  defp contributors(count) do
+    for i <- 1..count do
+      suffix = String.pad_leading(to_string(i), 12, "0")
+
+      %{
+        @first
+        | "id" => "output:41c9ee22-9179-4ba5-a6c8-" <> suffix,
+          "selector" => %{
+            @public
+            | "check_key" => "production/datastore/replica-" <> suffix,
+              "output_key" => "replication-lag"
+          }
+      }
+    end
+  end
+
+  test "a large shared condition counts only authorized contributors and rechecks every hidden dependency" do
+    sources = contributors(5000)
+    hidden = put_in(@second, ["selector", "source_id"], "secret")
+    {payload, manifest} = project(%{@fact | "supporters" => [hidden | sources]})
+    assert %{"count" => 5000, "summary" => "5000 contributors (20 shown)"} = payload
+    assert payload["contributors"] == Enum.map(Enum.take(sources, 20), & &1["selector"])
+    assert length(manifest["contributors"]) == 5000
+    assert manifest["supporter_ids"] == Enum.map(sources, & &1["id"])
+    assert byte_size(NotificationProjection.body(payload)) < 8192
+    encoded = NotificationProjection.body(manifest)
+    refute encoded =~ "secret"
+    manifest = Jason.decode!(encoded)
+    assert NotificationProjection.permitted?(manifest, policy(), "ops", %{})
+
+    last = List.last(sources)
+    denied = %{NotificationRestrictions.scope_key(last["id"], last["selector"]) => ["ops"]}
+    refute NotificationProjection.permitted?(manifest, policy(), "ops", denied)
+
+    assert {:ok, terminal, remaining} =
+             NotificationProjection.recovery(manifest, policy(), "ops", denied)
+
+    assert terminal["contributors"] == payload["contributors"]
+    assert terminal["count"] == 4999
+    refute last["id"] in remaining["supporter_ids"]
+    assert NotificationProjection.permitted?(remaining, policy(), "ops", denied)
+    assert NotificationProjection.matches?(remaining, terminal)
+  end
+
+  test "an equal-sized change outside the excerpt changes the private scope binding only" do
+    sources = contributors(21)
+    {payload, manifest} = project(%{@fact | "supporters" => sources})
+    changed = put_in(sources, [Access.at(-1), "selector", "check_key"], "changed")
+    {^payload, replacement} = project(%{@fact | "supporters" => changed})
+    assert manifest["body_sha256"] == replacement["body_sha256"]
+    refute manifest["manifest_sha256"] == replacement["manifest_sha256"]
+    invalid = Map.put(manifest, "contributors", replacement["contributors"])
+    refute NotificationProjection.permitted?(invalid, policy(), "ops", %{})
+
+    assert {:error, :unknown_provenance} =
+             NotificationProjection.recovery(invalid, policy(), "ops", %{})
+  end
+
+  test "older complete lists still verify and may settle through a bounded recovery" do
+    {payload, manifest} = project(%{@fact | "supporters" => contributors(21)})
+    selectors = Enum.map(manifest["contributors"], & &1["selector"])
+    full = %{payload | "contributors" => selectors, "summary" => "21 contributors"}
+    digest = Base.encode16(:crypto.hash(:sha256, NotificationProjection.body(full)), case: :lower)
+
+    prior =
+      manifest
+      |> Map.delete("manifest_sha256")
+      |> Map.merge(%{"version" => 1, "body_sha256" => digest})
+
+    assert NotificationProjection.permitted?(prior, policy(), "ops", %{})
+    assert NotificationProjection.matches?(prior, full)
+    assert {:ok, recovery, _} = NotificationProjection.recovery(prior, policy(), "ops", %{})
+    assert recovery["count"] == 21
+    assert length(recovery["contributors"]) == 20
   end
 end

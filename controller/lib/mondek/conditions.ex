@@ -359,15 +359,17 @@ defmodule Mondek.Conditions do
     )
     |> Enum.each(&end_fact!(&1, "condition_ended", at))
 
-    if Mondek.NotificationDelivery.enabled?() do
-      outcomes =
+    outcomes =
+      if NotificationDelivery.enabled?() do
         for original <- NotificationOwnership.attempted(:condition_incident_id, group.id) do
           notice = create_occurrence!(group, nil, closing_member, nil, at, original)
           {original, :created, "attempted_failure", group.id, notice}
         end
+      else
+        []
+      end
 
-      NotificationEvent.record!("condition", group.id, observation_id || group.id, at, outcomes)
-    end
+    NotificationEvent.record!("condition", group.id, observation_id || group.id, at, outcomes)
 
     request_gate_wake!(group.id)
     group
@@ -404,28 +406,30 @@ defmodule Mondek.Conditions do
           create_fact!(group, kind, key, label, Enum.find(members, &supports?(&1, kind, key)), at)
       end)
 
-    if NotificationDelivery.enabled?() do
-      outcomes = request_facts!(group, members, facts, at)
-      # Inventory retirement has no observation. A support set may recur
-      # across retirements, so include the IDs of all ended contributions.
-      replay_key =
-        if observation do
-          observation.id
-        else
-          retired =
-            Repo.all(
-              from i in Incident,
-                where: i.condition_incident_id == ^group.id and i.status == "closed",
-                order_by: i.id,
-                select: i.id
-            )
+    # A pause stops legacy requests. Comparison still needs the transition
+    # to distinguish a recovery and recurrence between two admissions.
+    outcomes =
+      if NotificationDelivery.enabled?(), do: request_facts!(group, members, facts, at), else: []
 
-          :crypto.hash(:sha256, [group.support_fingerprint | retired])
-          |> Base.encode16(case: :lower)
-        end
+    # Inventory retirement has no observation. A support set may recur
+    # across retirements, so include the IDs of all ended contributions.
+    replay_key =
+      if observation do
+        observation.id
+      else
+        retired =
+          Repo.all(
+            from i in Incident,
+              where: i.condition_incident_id == ^group.id and i.status == "closed",
+              order_by: i.id,
+              select: i.id
+          )
 
-      NotificationEvent.record!("condition", group.id, replay_key, at, outcomes)
-    end
+        :crypto.hash(:sha256, [group.support_fingerprint | retired])
+        |> Base.encode16(case: :lower)
+      end
+
+    NotificationEvent.record!("condition", group.id, replay_key, at, outcomes)
   end
 
   defp request_facts!(group, members, facts, at) do

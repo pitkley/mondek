@@ -61,7 +61,8 @@ defmodule Mondek.NotificationDecision do
     |> Enum.sort_by(&elem(&1, 0))
   end
 
-  defp recipients(project, selector) do
+  @doc false
+  def recipients(project, selector) do
     if MapSet.member?(project.blocks, block_selector(selector)) do
       MapSet.new()
     else

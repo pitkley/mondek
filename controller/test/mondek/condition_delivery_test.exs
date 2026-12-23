@@ -731,6 +731,429 @@ defmodule Mondek.ConditionDeliveryTest do
              ).rows
   end
 
+  for {prior, spent} <- [pending: 0, failed: 1] do
+    @tag :tmp_dir
+    test "new support replaces a #{prior} alert even after the only original output recovers", %{
+      tmp_dir: dir
+    } do
+      [visible, original] = routed_checks(dir, "routine")
+      event = shared_sample(original, "WARN", 1)
+      assert {:ok, [message]} = NotificationQualification.stage(event)
+      assert message.projection["recipient"] == "ops"
+
+      if unquote(prior) == :failed do
+        assert {:ok, {_, attempt, bytes}} = NotificationQualification.admit(message.id)
+        assert bytes =~ original.source_key
+        refute bytes =~ visible.source_key
+        assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :failed)
+      end
+
+      send_sample(visible, "WARN", 1, at())
+      latest = shared_sample(original, "OK", 2)
+      assert {:ok, rows} = NotificationQualification.stage(latest)
+      assert [ops, limited] = Enum.sort_by(rows, & &1.destination)
+      assert ops.id == message.id
+      assert limited.projection["recipient"] == "limited"
+      assert limited.condition_fact_id == ops.condition_fact_id
+      assert {:ok, {_, _, bytes}} = NotificationQualification.admit(limited.id)
+      assert bytes =~ visible.source_key
+      refute bytes =~ original.source_key
+
+      assert_support_successor(message, latest, visible, original, unquote(spent))
+    end
+  end
+
+  for hold <- [:maintenance, :acknowledgement] do
+    @tag :tmp_dir
+    test "a failed shared retry keeps its bytes across individual #{hold}", %{tmp_dir: dir} do
+      [a, b] = routed_checks(dir, "routine")
+      send_sample(a, "WARN", 1, at())
+      event = shared_sample(b, "WARN", 1)
+      assert {:ok, rows} = NotificationQualification.stage(event)
+      message = Enum.find(rows, &(&1.projection["recipient"] == "ops"))
+      id = message.id
+      assert {:ok, {_, first, bytes}} = NotificationQualification.admit(id)
+      assert %{"count" => 2} = Jason.decode!(bytes)
+      assert {:ok, :ok} = NotificationQualification.finish(first.id, :failed)
+
+      for enabled <- [true, false] do
+        toggle_hold(unquote(hold), b, enabled)
+
+        assert {:ok, {%{id: ^id, transport_expires_at: nil}, attempt, ^bytes}} =
+                 NotificationQualification.admit(id)
+
+        assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :failed)
+      end
+
+      assert Repo.get!(CorrelationCredit, id).spent == 3
+    end
+  end
+
+  @tag :tmp_dir
+  test "lifting a hold after an attempted narrow alert preserves the original excerpt", %{
+    tmp_dir: dir
+  } do
+    [a, b] = routed_checks(dir, "routine")
+    send_sample(a, "WARN", 1, at())
+    event = shared_sample(b, "WARN", 1)
+    toggle_hold(:maintenance, b, true)
+    assert {:ok, rows} = NotificationQualification.stage(event)
+    id = Enum.find(rows, &(&1.projection["recipient"] == "ops")).id
+    assert {:ok, {_, first, bytes}} = NotificationQualification.admit(id)
+    assert %{"count" => 1} = Jason.decode!(bytes)
+    assert {:ok, :ok} = NotificationQualification.finish(first.id, :failed)
+    toggle_hold(:maintenance, b, false)
+    assert {:ok, {%{id: ^id}, _, ^bytes}} = NotificationQualification.admit(id)
+  end
+
+  defp toggle_hold(:maintenance, b, enabled) do
+    assert {:ok, _} =
+             reviewed_maintenance_fixture(b.id, if(enabled, do: 3600, else: 0), "Control test")
+  end
+
+  defp toggle_hold(:acknowledgement, b, enabled) do
+    i = Repo.get_by!(Mondek.Incident, assignment_id: b.id)
+    mode = if enabled, do: "until_incident_ends", else: "end"
+    assert {:ok, _} = Monitoring.acknowledge(i.id, ack(i, mode), "Control test", at())
+  end
+
+  @tag :tmp_dir
+  test "an ordinary recovery narrows a failed shared retry without manual disclosure review", %{
+    tmp_dir: dir
+  } do
+    [remaining, recovered] = routed_checks(dir, "routine")
+    send_sample(remaining, "WARN", 1, at())
+    event = shared_sample(recovered, "WARN", 1)
+    assert {:ok, rows} = NotificationQualification.stage(event)
+    message = Enum.find(rows, &(&1.projection["recipient"] == "ops"))
+    assert {:ok, {_, attempt, bytes}} = NotificationQualification.admit(message.id)
+    assert %{"count" => 2} = Jason.decode!(bytes)
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :failed)
+    latest = shared_sample(recovered, "OK", 2)
+    assert_support_successor(message, latest, remaining, recovered, 1)
+  end
+
+  @tag :tmp_dir
+  test "a later recovery cannot authorize automatic replacement of a denied attempted supporter",
+       %{tmp_dir: dir} do
+    {_, denied, remaining, message, _} = shared_stage(dir)
+    assert {:ok, {_, attempt, bytes}} = NotificationQualification.admit(message.id)
+    assert bytes =~ denied.source_key
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :failed)
+    revoke(denied)
+    assert {:ok, :blocked} = NotificationQualification.admit(message.id)
+    deadline = Repo.reload!(message).transport_expires_at
+    assert deadline
+
+    event = shared_sample(denied, "OK", 2)
+    assert {:ok, _} = NotificationQualification.stage(event)
+    assert {:ok, :blocked} = NotificationQualification.admit(message.id)
+    assert Repo.reload!(message).transport_expires_at == deadline
+    assert Repo.get!(CorrelationCredit, message.id).spent == 1
+    assert {:ok, %{token: token}} = NotificationQualification.review(message.id)
+    assert {:ok, replacement} = NotificationQualification.replace(message.id, token, "operator")
+    assert replacement.transport_expires_at == deadline
+    assert {:ok, {_, _, body}} = NotificationQualification.admit(replacement.id)
+    assert body =~ remaining.source_key
+    refute body =~ denied.source_key
+    assert Repo.get!(CorrelationCredit, replacement.id).spent == 2
+  end
+
+  for timing <- [:before, :after, :delayed] do
+    @tag :tmp_dir
+    test "revocation #{timing} recovery cannot hide a new visible failure", %{tmp_dir: dir} do
+      assert_revoked_recovery(dir, unquote(timing))
+    end
+  end
+
+  defp assert_revoked_recovery(dir, timing) do
+    {initial, a, b, ops, _} = accepted_pair(dir)
+
+    if timing == :before do
+      revoke(b)
+      assert {:ok, rows} = NotificationQualification.stage(initial)
+      refute Enum.any?(rows, &(&1.kind == "resolved"))
+    end
+
+    recovered = shared_sample(a, "OK", 2)
+    if timing != :before, do: revoke(b)
+
+    if timing != :delayed do
+      assert {:ok, rows} = NotificationQualification.stage(recovered)
+      assert Enum.any?(rows, &(&1.kind == "resolved" and &1.destination == ops.destination))
+    end
+
+    returned = shared_sample(a, "WARN", 3)
+    assert {:ok, rows} = NotificationQualification.stage(returned)
+
+    assert [next] =
+             Enum.filter(rows, &(&1.kind == "firing" and &1.projection["recipient"] == "ops"))
+
+    refute next.projection["cycle"] == ops.projection["cycle"]
+    assert {:ok, {_, attempt, page}} = NotificationQualification.admit(next.id)
+    assert page =~ a.source_key
+    refute page =~ b.source_key
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+
+    assert [terminal] =
+             Enum.filter(rows, &(&1.kind == "resolved" and &1.destination == ops.destination))
+
+    [[request]] =
+      Repo.query!("SELECT request_id::text FROM notification_restrictions WHERE recipient='ops'").rows
+
+    assert {:ok, restore} = Mondek.NotificationRestrictions.review_restore(request)
+
+    assert {:ok, _} =
+             Mondek.NotificationRestrictions.cancel(request, restore.review_token, "operator")
+
+    assert {:ok, {_, _, body}} = NotificationQualification.admit(terminal.id)
+    assert body =~ a.source_key
+    refute body =~ b.source_key
+    assert {:ok, :delivered} = NotificationQualification.admit(next.id)
+  end
+
+  @tag :tmp_dir
+  test "a supporter denied before its failure never keeps another output's alert open", %{
+    tmp_dir: dir
+  } do
+    [visible, hidden] = routed_checks(dir)
+    send_sample(hidden, "OK", 1, at())
+    revoke(hidden)
+    send_sample(visible, "WARN", 1, at())
+    event = shared_sample(hidden, "WARN", 2)
+    assert {:ok, rows} = NotificationQualification.stage(event)
+    message = Enum.find(rows, &(&1.projection["recipient"] == "ops"))
+    assert {:ok, {_, attempt, page}} = NotificationQualification.admit(message.id)
+    assert %{"count" => 1} = Jason.decode!(page)
+    refute page =~ hidden.source_key
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+
+    recovered = shared_sample(visible, "OK", 2)
+    assert Repo.one!(ConditionIncident).status == "open"
+    assert {:ok, [terminal]} = NotificationQualification.stage(recovered)
+    assert terminal.kind == "resolved"
+    assert terminal.destination == message.destination
+    assert {:ok, {_, _, body}} = NotificationQualification.admit(terminal.id)
+    assert %{"count" => 1} = Jason.decode!(body)
+    assert body =~ visible.source_key
+    refute body =~ hidden.source_key
+  end
+
+  @tag :tmp_dir
+  test "restoring a grant on the current event joins the next support change", %{tmp_dir: dir} do
+    [visible, hidden] = routed_checks(dir)
+    request = Ecto.UUID.generate()
+
+    assert {:ok, "pending"} =
+             Mondek.NotificationRestrictions.deny(request, "ops", "*", "operator")
+
+    event = shared_sample(hidden, "WARN", 1)
+    assert {:ok, []} = NotificationQualification.stage(event)
+    assert {:ok, restore} = Mondek.NotificationRestrictions.review_restore(request)
+
+    assert {:ok, _} =
+             Mondek.NotificationRestrictions.cancel(request, restore.review_token, "operator")
+
+    assert {:ok, [message]} = NotificationQualification.stage(event)
+    assert message.projection["cycle"] == event
+    assert {:ok, {_, attempt, _}} = NotificationQualification.admit(message.id)
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+
+    joined = shared_sample(visible, "WARN", 1)
+    assert {:ok, rows} = NotificationQualification.stage(joined)
+    assert [same] = Enum.filter(rows, &(&1.destination == message.destination))
+    assert same.id == message.id
+  end
+
+  @tag :tmp_dir
+  test "pausing delivery through a recovery preserves the next recipient cycle", %{tmp_dir: dir} do
+    {_, visible, _, ops, limited} = accepted_pair(dir)
+    before = Repo.aggregate(Occurrence, :count)
+    set_notification_adapter(:off)
+    send_sample(visible, "OK", 2, at())
+    assert Repo.aggregate(Occurrence, :count) == before
+    Application.put_env(:mondek, :notification_adapter, :webhook)
+    returned = shared_sample(visible, "WARN", 3)
+    assert {:ok, rows} = NotificationQualification.stage(returned)
+    private = Enum.filter(rows, &(&1.destination == limited.destination))
+    assert [next, terminal] = Enum.sort_by(private, & &1.kind)
+    assert terminal.kind == "resolved"
+    assert next.kind == "firing"
+    refute next.obligation_id == limited.obligation_id
+    assert {:ok, {_, _, _}} = NotificationQualification.admit(terminal.id)
+    assert {:ok, {_, _, _}} = NotificationQualification.admit(next.id)
+    assert {:ok, :delivered} = NotificationQualification.admit(ops.id)
+  end
+
+  @tag :tmp_dir
+  test "a recipient's last visible recovery and next failure are independent of ongoing shared support",
+       %{tmp_dir: dir} do
+    {initial, visible, hidden, ops, limited} = accepted_pair(dir)
+
+    # A hold makes the only visible failure ineligible, without resolving it.
+    assert {:ok, _} = reviewed_maintenance_fixture(visible.id, 3600, "Maintenance")
+    assert {:ok, held} = NotificationQualification.stage(initial)
+    refute Enum.any?(held, &(&1.kind == "resolved"))
+    assert {:ok, _} = reviewed_maintenance_fixture(visible.id, 0, "Resume alerts")
+
+    recovered = shared_sample(visible, "OK", 2)
+    assert Repo.one!(ConditionIncident).status == "open"
+    assert {:ok, rows} = NotificationQualification.stage(recovered)
+    assert [terminal] = Enum.filter(rows, &(&1.kind == "resolved"))
+    assert terminal.destination == limited.destination
+    assert {:ok, {_, attempt, recovery}} = NotificationQualification.admit(terminal.id)
+
+    assert %{"kind" => "resolved", "count" => 1, "summary" => "1 contributor"} =
+             Jason.decode!(recovery)
+
+    assert recovery =~ visible.source_key
+    refute recovery =~ hidden.source_key
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+
+    returned = shared_sample(visible, "WARN", 3)
+    assert {:ok, rows} = NotificationQualification.stage(returned)
+
+    assert [next] =
+             Enum.filter(rows, &(&1.destination == limited.destination and &1.kind == "firing"))
+
+    assert next.condition_fact_id == limited.condition_fact_id
+    refute next.obligation_id == limited.obligation_id
+    assert Repo.get!(CorrelationCredit, next.id).spent == 0
+    assert {:ok, {_, _, page}} = NotificationQualification.admit(next.id)
+    assert %{"count" => 1, "health" => "WARN"} = Jason.decode!(page)
+    assert page =~ visible.source_key
+    refute page =~ hidden.source_key
+    assert {:ok, :delivered} = NotificationQualification.admit(ops.id)
+    assert {:ok, _} = NotificationQualification.stage(returned)
+    assert {:ok, _} = NotificationQualification.stage(recovered)
+    assert Repo.aggregate(from(o in Occurrence, where: not is_nil(o.projection)), :count) == 4
+  end
+
+  @tag :tmp_dir
+  test "a delayed worker preserves a recipient's recovery between two failures", %{tmp_dir: dir} do
+    {_, visible, hidden, ops, limited} = accepted_pair(dir)
+    recovered = shared_sample(visible, "OK", 2)
+    returned = shared_sample(visible, "WARN", 3)
+
+    # The worker may see the later transition first. Replaying both events
+    # must leave one new opening and one terminal debt for the prior cycle.
+    for event <- [returned, recovered, returned, recovered] do
+      assert {:ok, _} = NotificationQualification.stage(event)
+    end
+
+    named = Repo.all(from o in Occurrence, where: not is_nil(o.projection))
+    assert length(named) == 4
+    assert [terminal] = Enum.filter(named, &(&1.kind == "resolved"))
+    assert terminal.destination == limited.destination
+    assert {:ok, {_, _, recovery}} = NotificationQualification.admit(terminal.id)
+    assert %{"count" => 1, "kind" => "resolved"} = Jason.decode!(recovery)
+    assert recovery =~ visible.source_key
+    refute recovery =~ hidden.source_key
+
+    assert [next] =
+             Enum.filter(
+               named,
+               &(&1.kind == "firing" and &1.destination == limited.destination and
+                   &1.id != limited.id)
+             )
+
+    refute next.obligation_id == limited.obligation_id
+    assert {:ok, {_, _, page}} = NotificationQualification.admit(next.id)
+    assert %{"count" => 1, "health" => "WARN"} = Jason.decode!(page)
+    refute page =~ hidden.source_key
+    assert {:ok, :delivered} = NotificationQualification.admit(ops.id)
+  end
+
+  @tag :tmp_dir
+  test "a recipient projection failure leaves an issue while the other audience can still receive",
+       %{tmp_dir: dir} do
+    [visible, hidden] = routed_checks(dir)
+    send_sample(visible, "WARN", 1, at())
+    event = shared_sample(hidden, "WARN", 1)
+
+    # Inject a scope above the private manifest limit without changing
+    # either grant. Only ops can see these additional supporters.
+    [[evidence]] =
+      Repo.query!("SELECT evidence FROM notification_decision_work WHERE event_id=$1", [
+        Ecto.UUID.dump!(event)
+      ]).rows
+
+    oversized =
+      update_in(evidence, ["facts", Access.at(0), "supporters"], fn supporters ->
+        source = Enum.find(supporters, &(&1["selector"]["check_key"] == hidden.source_key))
+        extras = for _ <- 1..4_999, do: %{source | "id" => "output:" <> Ecto.UUID.generate()}
+        supporters ++ extras
+      end)
+
+    Repo.query!("UPDATE notification_decision_work SET evidence=$2 WHERE event_id=$1", [
+      Ecto.UUID.dump!(event),
+      oversized
+    ])
+
+    assert {:ok, [limited]} = NotificationQualification.stage(event)
+    assert limited.projection["recipient"] == "limited"
+    assert {:ok, {_, _, body}} = NotificationQualification.admit(limited.id)
+    assert %{"count" => 1} = Jason.decode!(body)
+    refute body =~ hidden.source_key
+    assert {:ok, _} = NotificationQualification.stage(event)
+
+    assert [
+             %{
+               id: ^event,
+               recipient: "ops",
+               status: "blocked",
+               reason: "projection_too_large",
+               destination: "b"
+             }
+           ] = NotificationQualification.issues()
+
+    assert Repo.aggregate(from(o in Occurrence, where: not is_nil(o.projection)), :count) == 1
+  end
+
+  defp accepted_pair(dir) do
+    {_, _, _, ops, limited} = pair = shared_stage(dir)
+
+    for row <- [ops, limited] do
+      assert {:ok, {_, attempt, _}} = NotificationQualification.admit(row.id)
+      assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+    end
+
+    pair
+  end
+
+  defp shared_sample(assignment, health, sequence) do
+    events = fn ->
+      Repo.query!("SELECT event_id::text FROM notification_decision_work WHERE kind='condition'").rows
+    end
+
+    before = events.()
+    send_sample(assignment, health, sequence, at())
+    [[id]] = events.() -- before
+    id
+  end
+
+  defp assert_support_successor(message, event, remaining, recovered, spent) do
+    credit = Repo.get!(CorrelationCredit, message.id)
+    assert credit.spent == spent
+    assert {:ok, {successor, attempt, bytes}} = NotificationQualification.admit(message.id)
+    assert successor.message_version == 2
+    assert successor.obligation_id == message.obligation_id
+    assert successor.condition_fact_id == message.condition_fact_id
+    assert successor.projection["event"] == event
+    refute successor.transport_expires_at
+    assert %{"count" => 1, "summary" => "1 contributor"} = Jason.decode!(bytes)
+    assert bytes =~ remaining.source_key
+    refute bytes =~ recovered.source_key
+    assert Repo.reload!(message).status == "superseded"
+    assert Repo.reload!(message).projection == message.projection
+    refute Repo.get(CorrelationCredit, message.id)
+    carried = Repo.get!(CorrelationCredit, successor.id)
+    assert carried.limit == credit.limit
+    assert carried.spent == spent + 1
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+    assert {:ok, :delivered} = NotificationQualification.admit(successor.id)
+  end
+
   @tag :tmp_dir
   test "a preattempt denial replaces the shared count under the original obligation",
        %{tmp_dir: dir} do
@@ -945,7 +1368,7 @@ defmodule Mondek.ConditionDeliveryTest do
     {event, first, peer, ops, limited}
   end
 
-  defp routed_checks(dir) do
+  defp routed_checks(dir, peer_urgency \\ "immediate") do
     alias Mondek.{
       NotificationPolicy,
       NotificationPolicyFixture,
@@ -972,7 +1395,7 @@ defmodule Mondek.ConditionDeliveryTest do
           "id" => "page-peer",
           "source_id" => "delivery-tests",
           "check_key" => peer.source_key,
-          "warn" => "immediate"
+          "warn" => peer_urgency
         }
       ],
       "mappings" => [
