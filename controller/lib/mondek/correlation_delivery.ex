@@ -185,6 +185,7 @@ defmodule Mondek.CorrelationDelivery do
           (o.incident_id in ^ids or o.condition_incident_id in ^groups) and o.status == "pending" and
             o.kind not in ["resolved", "flapping_recovery"] and cr.limit - cr.spent >= 2 and
             is_nil(cr.handover_until) and is_nil(o.transport_expires_at),
+        where: is_nil(o.projection),
         where: fragment("?->>'flapping' IS NULL", o.payload),
         where: fragment("NOT EXISTS (SELECT 1 FROM attempts t WHERE t.occurrence_id=?)", o.id),
         order_by: o.id,
@@ -294,7 +295,8 @@ defmodule Mondek.CorrelationDelivery do
   defp maybe_batch!(o, id, at) do
     c = Repo.get!(CorrelationCase, id)
 
-    if c.batching_enabled and compatible?(o) and Mondek.NotificationDelivery.available?(o) and
+    if is_nil(o.projection) and c.batching_enabled and compatible?(o) and
+         Mondek.NotificationDelivery.available?(o) and
          is_nil(o.payload["flapping"]) and
          o.kind not in ["resolved", "flapping_recovery"] and
          native_eligibility(o, at) == :eligible do
@@ -464,7 +466,7 @@ defmodule Mondek.CorrelationDelivery do
           valid =
             DateTime.compare(at, b.deadline) == :lt and c.revision == b.topology_revision and
               c.batching_enabled and not CaseControls.data(c.id, at).active and
-              Enum.all?(os, &(native_eligibility(&1, at) == :eligible)) and
+              Enum.all?(os, &(is_nil(&1.projection) and native_eligibility(&1, at) == :eligible)) and
               Enum.all?(rs, fn r ->
                 cr = Repo.get!(CorrelationCredit, r.occurrence_id)
                 r.status == "reserved" and r.epoch == cr.epoch and cr.spent < cr.limit - 1
