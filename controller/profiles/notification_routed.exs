@@ -1,0 +1,484 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+# MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs 2 10
+# Arguments: endpoint slots (2 or 3) and offered reports per second (10 or 40),
+# or --stage for a 5,000-interruption two-destination staging probe.
+Code.require_file("notification_ingestion.exs", __DIR__)
+
+defmodule NotificationRoutedProfile do
+  @moduledoc """
+  A fresh isolated database and real staging, Oban workers, HTTP and receipt
+  transactions. A named Oban instance holds the experimental queue limits
+  constant independently of the controller's capacity reconciliation loop.
+
+  The first wave of Routine calls stays busy for ten seconds. Measure the
+  oldest queued job at the next arrival, then release the remaining calls
+  immediately and verify every receipt. The outage mode runs staging and
+  Immediate producers only to isolate staging cost from Routine transport.
+  """
+  import Ecto.Query
+
+  alias Mondek.{
+    Attempt,
+    CorrelationCase,
+    Fixtures,
+    MonitoringLoss,
+    NotificationDestinations,
+    NotificationPolicy,
+    NotificationProjectPreview,
+    NotificationQueues,
+    NotificationTransactions,
+    Occurrence,
+    Repo
+  }
+
+  @backlog 40
+  @gaps 5000
+  @peer "10000000-0000-4000-8000-000000000002"
+
+  def init(owner), do: owner
+
+  def call(conn, owner) do
+    {:ok, body, conn} = Plug.Conn.read_body(conn)
+    [id] = Plug.Conn.get_req_header(conn, "x-mondek-occurrence")
+    %{"urgency" => urgency} = Jason.decode!(body)
+    send(owner, {urgency, self(), conn.request_path, id, now()})
+
+    if urgency == "routine" do
+      receive do
+        :release -> :ok
+      after
+        20_000 -> raise "Receiver barrier timeout"
+      end
+    end
+
+    Plug.Conn.send_resp(conn, 204, "")
+  end
+
+  def run do
+    :test = Mix.env()
+    nil = System.get_env("DATABASE_URL")
+    nil = System.get_env("MONDEK_NOTIFICATION_CONFIG_FILE")
+    nil = Process.whereis(Repo)
+    :manual = Application.fetch_env!(:mondek, Oban)[:testing]
+    false = Application.fetch_env!(:mondek, :sweep_enabled)
+    Logger.configure(level: :warning)
+    for app <- [:ecto_sql, :postgrex, :bandit], do: {:ok, _} = Application.ensure_all_started(app)
+    {:ok, sink} = Bandit.start_link(plug: {__MODULE__, self()}, ip: {127, 0, 0, 1}, port: 0)
+    {:ok, {_, port}} = ThousandIsland.listener_info(sink)
+    database = "mondek_routed_" <> String.replace(Ecto.UUID.generate(), "-", "")
+    path = Path.join(System.tmp_dir!(), database <> ".json")
+
+    config =
+      Repo.config()
+      |> Keyword.delete(:url)
+      |> Keyword.merge(database: database, pool: DBConnection.ConnectionPool, pool_size: 12)
+
+    Application.put_env(:mondek, Repo, config)
+    :ok = Repo.__adapter__().storage_up(config)
+
+    try do
+      {:ok, _, _} =
+        Ecto.Migrator.with_repo(Repo, fn _ ->
+          Ecto.Migrator.run(Repo, :up, all: true, log: false)
+          Fixtures.seed_source_checks()
+        end)
+
+      configure(path, port)
+      {:ok, _} = Application.ensure_all_started(:mondek)
+      {:ok, _} = Fixtures.connect()
+      install()
+      %{limit: 4, reserved: true} = NotificationTransactions.status()
+
+      result =
+        case System.argv() do
+          ["--stage"] ->
+            stage()
+
+          [slots, rate] when slots in ["2", "3"] and rate in ["10", "40"] ->
+            backlog(String.to_integer(slots), String.to_integer(rate))
+        end
+
+      IO.puts(Jason.encode!(result))
+    after
+      Application.stop(:mondek)
+      File.rm(path)
+      :ok = Repo.__adapter__().storage_down(config)
+      Supervisor.stop(sink)
+    end
+  end
+
+  defp configure(path, port) do
+    ids = ~w(sink peer)
+
+    entries =
+      for id <- ids,
+          do: %{
+            id: id,
+            label: id,
+            type: "webhook",
+            url: "http://127.0.0.1:#{port}/#{id}",
+            timeout_ms: 30_000
+          }
+
+    File.write!(path, Jason.encode!(%{active: ids, destinations: entries, revision: 1}))
+    File.chmod!(path, 0o600)
+    file = NotificationDestinations.load!(path)
+    Application.put_env(:mondek, :notification_adapter, :webhook)
+    Application.put_env(:mondek, :notification_destinations, file)
+    Application.put_env(:mondek, :webhook, file.webhook)
+    Application.put_env(:mondek, :routed_notifications, true)
+  end
+
+  defp install do
+    runner = Fixtures.control()["installation_id"]
+
+    health = %{
+      "kind" => "health",
+      "runner_id" => runner,
+      "source_id" => "controller-fixture-source"
+    }
+
+    loss = %{"kind" => "runner", "runner_id" => runner}
+
+    route = fn id, priority, match, destinations ->
+      %{
+        "id" => id,
+        "priority" => priority,
+        "recipient" => "ops",
+        "match" => match,
+        "destinations" => destinations
+      }
+    end
+
+    manifest = %{
+      "version" => 1,
+      "defaults" => %{"warn" => "routine", "crit" => "immediate", "loss" => "routine"},
+      "recipients" => [
+        %{
+          "id" => "ops",
+          "destinations" => ~w(sink peer),
+          "interrupting" => ~w(sink peer),
+          "fallback" => "sink"
+        }
+      ],
+      "operator" => %{"recipient" => "ops", "destination" => "sink"},
+      "mappings" => [
+        %{"id" => "source", "recipient" => "ops", "match" => health},
+        %{"id" => "offline", "recipient" => "ops", "match" => loss}
+      ],
+      "routes" => [
+        route.("primary", 1, %{"kind" => "health", "urgency" => "immediate"}, ["sink"]),
+        route.(
+          "secondary",
+          2,
+          Map.merge(health, %{"check_key" => @peer, "urgency" => "immediate"}),
+          ["peer"]
+        ),
+        route.("outage", 1, Map.put(loss, "urgency", "routine"), ~w(sink peer))
+      ]
+    }
+
+    {:ok, %{valid: true, review_token: token}} =
+      NotificationProjectPreview.review(%{"manifest" => manifest})
+
+    {:ok, 1} = NotificationPolicy.install(manifest, token, 0, "capacity-profile", live: true)
+  end
+
+  defp workers(slots, fun) do
+    opts =
+      NotificationQueues.oban_options(
+        repo: Repo,
+        name: ProfileWorkers,
+        queues: [notifications: 4, notification_staging: 2, notification_control: 1],
+        plugins: false,
+        stage_interval: 100
+      )
+
+    producers =
+      NotificationQueues.producers(Application.fetch_env!(:mondek, :notification_destinations))
+
+    queues =
+      Enum.reduce(producers, opts[:queues], fn {_, {routine, _}}, acc ->
+        if slots == 0,
+          do: Keyword.delete(acc, routine),
+          else: Keyword.put(acc, routine, slots - 1)
+      end)
+
+    {:ok, pid} = Oban.start_link(Keyword.put(opts, :queues, queues))
+
+    try do
+      fun.()
+    after
+      Supervisor.stop(pid)
+    end
+  end
+
+  defp backlog(slots, rate) do
+    assignments =
+      for _ <- 1..@backlog do
+        {:ok, a} =
+          Fixtures.create_source_fixture("python", "Routine", %{
+            "path" => "/",
+            "warn_percent" => 80,
+            "crit_percent" => 90
+          })
+
+        a["id"]
+      end
+
+    prepared = Map.merge(Fixtures.control()["prepared"], Map.new(assignments, &{&1, 1}))
+    {:ok, _} = Fixtures.connect(%{"prepared" => prepared})
+    for id <- assignments, do: sample(id, "capacity", "WARN")
+    # Build the entire waiting population before releasing any transport.
+    for job <- Repo.all(from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker") do
+      :ok = Mondek.NotificationStagingWorker.perform(job)
+    end
+
+    Repo.delete_all(from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker")
+    @backlog = Repo.aggregate(Occurrence, :count)
+    started = now()
+    probes = for _ <- 1..div(rate, 10), do: NotificationIngestion.start()
+
+    workers(slots, fn ->
+      wave = for _ <- 1..(slots - 1), do: arrival("routine", "/sink")
+      urgent = probe("10000000-0000-4000-8000-000000000001", "capacity", "/sink")
+      blocked = locked_probe()
+
+      for {pid, _, entered} <- wave do
+        Process.sleep(max(0, ceil((entered + 10_000_000 - now()) / 1000)))
+        send(pid, :release)
+      end
+
+      second = arrival("routine", "/sink")
+
+      oldest =
+        Repo.query!(
+          "SELECT extract(epoch FROM clock_timestamp()-min(inserted_at))::float8 FROM oban_jobs WHERE worker='Mondek.RoutedNotificationWorker' AND state='available'"
+        ).rows
+
+      [[age]] = oldest
+      span = (elem(second, 2) - elem(hd(wave), 2)) / 1_000_000
+      send(elem(second, 0), :release)
+      for _ <- 1..(@backlog - slots), do: send(elem(arrival("routine", "/sink"), 0), :release)
+
+      wait(fn ->
+        Repo.aggregate(from(a in Attempt, where: a.status == "accepted"), :count) == @backlog + 2
+      end)
+
+      %{
+        slots: slots,
+        offered: rate,
+        ingestion: stats(probes, started),
+        urgent: urgent,
+        case_lock: blocked,
+        oldest_waiting_seconds: age,
+        first_wave_per_second: (slots - 1) / span,
+        queued: @backlog
+      }
+    end)
+  end
+
+  # Use the legacy transaction API for four long-lived contenders. Three
+  # hold permits at a real case lock, leaving the fourth queued until release.
+  defp locked_probe do
+    c = Repo.insert!(%CorrelationCase{title: "Unrelated lock", inserted_at: Fixtures.at()})
+    parent = self()
+
+    lock = fn ->
+      Repo.one!(from c0 in CorrelationCase, where: c0.id == ^c.id, lock: "FOR UPDATE")
+    end
+
+    holder =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          lock.()
+          send(parent, :locked)
+
+          receive do
+            :release -> :ok
+          after
+            8000 -> raise "Probe did not complete under lock"
+          end
+        end)
+      end)
+
+    receive do
+      :locked -> :ok
+    end
+
+    tasks = for _ <- 1..4, do: Task.async(fn -> NotificationTransactions.transaction(lock) end)
+
+    try do
+      wait(fn -> NotificationTransactions.status().routine == 3 end)
+      result = probe(@peer, "readiness", "/peer")
+      %{routine: 3} = NotificationTransactions.status()
+      result
+    after
+      send(holder.pid, :release)
+      Task.await(holder)
+      Enum.each(tasks, &Task.await/1)
+    end
+  end
+
+  defp stage do
+    Repo.query!(
+      """
+      WITH sample AS (SELECT * FROM result_streams WHERE result_key='backlog' LIMIT 1)
+      INSERT INTO result_streams(id,assignment_id,result_key,label,target,environment)
+      SELECT gen_random_uuid(),assignment_id,'extra-' || n,label,target,environment
+      FROM sample CROSS JOIN generate_series(1, $1 - 1) n
+      """,
+      [@gaps]
+    )
+
+    # Restrict the outage to the backlog assignment. The urgent report
+    # should never restore one of the interruptions partway through staging.
+    for at <- [Fixtures.at(), DateTime.add(Fixtures.at(), 86_400)] do
+      {:ok, _} =
+        Repo.transaction(fn ->
+          Mondek.NotificationActivation.lock!()
+          Mondek.Maintenance.lock!(:shared)
+
+          MonitoringLoss.reconcile_runner!(
+            Fixtures.control()["installation_id"],
+            at,
+            "10000000-0000-4000-8000-000000000003"
+          )
+        end)
+    end
+
+    [[@gaps]] = Repo.query!("SELECT count(*) FROM monitoring_interruptions").rows
+
+    workers(0, fn ->
+      started = now()
+      wait(fn -> Repo.exists?(Occurrence) end)
+      urgent = probe(@peer, "readiness", "/peer")
+
+      true =
+        Repo.exists?(
+          from j in Oban.Job,
+            where:
+              j.worker == "Mondek.NotificationStagingWorker" and j.state == "executing" and
+                fragment(
+                  "?->>'event_id' IN (SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring')",
+                  j.args
+                )
+        )
+
+      wait(
+        fn ->
+          Process.sleep(100)
+
+          Repo.exists?(
+            from j in Oban.Job,
+              where:
+                j.worker == "Mondek.NotificationStagingWorker" and j.state == "completed" and
+                  fragment(
+                    "?->>'event_id' IN (SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring')",
+                    j.args
+                  )
+          )
+        end,
+        300_000
+      )
+
+      count =
+        Repo.aggregate(from(o in Occurrence, where: not is_nil(o.monitoring_incident_id)), :count)
+
+      expected = 2 * @gaps
+      ^expected = count
+
+      %{
+        interruptions: @gaps,
+        messages: count,
+        elapsed_ms: (now() - started) / 1000,
+        urgent: urgent
+      }
+    end)
+  end
+
+  defp sample(id, key, health) do
+    report =
+      Fixtures.measurement(health, 1, %{"assignment_id" => id})
+      |> put_in(["results", Access.at(0), "key"], key)
+
+    "current" = Fixtures.disposition(Fixtures.ingest(report))
+  end
+
+  # Measure from the end of ingestion (committed eligibility) and also from
+  # its start. Receipt time includes up to one polling interval plus SQL.
+  defp probe(assignment, key, path) do
+    started = now()
+    sample(assignment, key, "CRIT")
+    eligible = now()
+    {_, id, called} = arrival("immediate", path)
+    wait(fn -> Repo.get!(Occurrence, id).status == "delivered" end)
+    receipt = now()
+
+    [[stage, deliver]] =
+      Repo.query!(
+        """
+        SELECT extract(epoch FROM (s.attempted_at-s.inserted_at))::float8*1000,
+          extract(epoch FROM (j.attempted_at-j.inserted_at))::float8*1000
+        FROM occurrences o JOIN oban_jobs s ON s.args->>'event_id'=o.projection->>'event'
+        JOIN oban_jobs j ON j.args->>'occurrence_id'=o.id::text
+        WHERE o.id=$1 AND s.worker='Mondek.NotificationStagingWorker' AND j.worker='Mondek.RoutedNotificationWorker'
+        """,
+        [Ecto.UUID.dump!(id)]
+      ).rows
+
+    %{
+      ingest_ms: (eligible - started) / 1000,
+      first_call_ms: (called - eligible) / 1000,
+      end_to_end_ms: (called - started) / 1000,
+      receipt_ms: (receipt - eligible) / 1000,
+      staging_lag_ms: stage,
+      dispatch_lag_ms: deliver
+    }
+  end
+
+  defp stats(probes, started) do
+    rows = Enum.flat_map(probes, &NotificationIngestion.stop(&1).samples)
+    true = Enum.all?(rows, &is_nil(&1.error))
+
+    p95 = fn key ->
+      rows
+      |> Enum.map(&Map.fetch!(&1, key))
+      |> Enum.sort()
+      |> Enum.at(ceil(length(rows) * 0.95) - 1)
+    end
+
+    %{
+      samples: length(rows),
+      achieved_per_second: length(rows) * 1_000_000 / (now() - started),
+      ingestion_p95_ms: p95.(:latency_ms),
+      checkout_p95_ms: p95.(:checkout_ms)
+    }
+  end
+
+  defp arrival(kind, path) do
+    receive do
+      {^kind, pid, ^path, id, at} -> {pid, id, at}
+    after
+      5000 -> raise "Missing #{kind} delivery at #{path}"
+    end
+  end
+
+  defp wait(fun, timeout \\ 5000) do
+    deadline = now() + timeout * 1000
+    until_true(fun, deadline)
+  end
+
+  defp until_true(fun, deadline) do
+    unless fun.() do
+      if now() > deadline, do: raise("Deadline exceeded")
+      Process.sleep(10)
+      until_true(fun, deadline)
+    end
+  end
+
+  defp now, do: System.monotonic_time(:microsecond)
+end
+
+NotificationRoutedProfile.run()
