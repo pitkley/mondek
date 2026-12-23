@@ -149,7 +149,22 @@ defmodule Mondek.NotificationNativeQualificationTest do
     open = event(sample("WARN", 4))
     [first, _] = stage(open)
     deliver(first, :accepted)
-    [recovery] = stage(event(sample("OK", 5)))
+    # Only one legacy endpoint attempted this failure. Its mixed recovery
+    # cannot decide whether a named receiver has its own recovery debt.
+    legacy = Repo.get_by!(Occurrence, incident_id: first.incident_id, destination: "webhook:a")
+
+    assert {:ok, {_, _}} =
+             Mondek.NotificationWorker.begin_attempt(legacy.id, DateTime.add(at(), 4))
+
+    id = event(sample("OK", 5))
+
+    assert [["native_only"]] =
+             Repo.query!(
+               "SELECT evidence->>'outcome' FROM notification_decision_work WHERE event_id=$1",
+               [Ecto.UUID.dump!(id)]
+             ).rows
+
+    [recovery] = stage(id)
     assert recovery.destination == first.destination
     assert recovery.kind == "flapping_recovery"
     sample("WARN", 6)
@@ -251,6 +266,32 @@ defmodule Mondek.NotificationNativeQualificationTest do
       else
         assert Enum.any?(stage(event), &(&1.id == chosen.id))
         assert deliver(chosen, :accepted)["fact_id"] == chosen.projection["fact"]
+      end
+    end
+  end
+
+  test "withdrawn interruptions never borrow another member's restoration evidence" do
+    {_, event, chosen, others} = outage()
+    for row <- [chosen | others], do: deliver(row, :accepted)
+
+    withdraw_source_fixture(
+      "10000000-0000-4000-8000-000000000001",
+      "Removed",
+      DateTime.add(at(), 7)
+    )
+
+    sample("OK", 8, "readiness")
+    sample("OK", 8, "backlog")
+    closures = stage(event)
+    assert length(closures) == 3
+
+    for row <- closures do
+      body = deliver(row, :accepted)
+
+      if row.projection["fact"] == chosen.projection["fact"] do
+        assert body["kind"] == "withdrawal"
+      else
+        assert body["kind"] == "monitoring_restored"
       end
     end
   end

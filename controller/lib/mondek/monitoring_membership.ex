@@ -235,6 +235,16 @@ defmodule Mondek.MonitoringMembership do
     )
   end
 
+  @doc "Classify an ended interruption from its own evidence under the loss lock."
+  def terminal_kind(id) do
+    restored =
+      Repo.exists?(
+        from i in MonitoringInterruption, where: i.gap_id == ^id and not is_nil(i.evidence)
+      )
+
+    if restored, do: "monitoring_restored", else: "withdrawal"
+  end
+
   def last_legacy_attempt(incident, target) do
     Repo.one(
       from o in NotificationOwnership.for_recipient(Occurrence, NotificationOwnership.key(target)),

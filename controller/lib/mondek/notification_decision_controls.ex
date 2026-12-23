@@ -39,10 +39,16 @@ defmodule Mondek.NotificationDecisionControls do
   Only a frozen transition can detach a native recipient's suppression from
   another recipient. Unknown or unfinished boundaries stay with comparison.
   """
+  def qualification(%MonitoringIncident{status: "open"} = incident, evidence, at, restrictions) do
+    holds = loss_controls(incident, evidence, at, :qualification)
+    apply_controls(holds, evidence, restrictions)
+  end
+
   def qualification(context, evidence, at, restrictions) do
     case evidence do
       %{"boundary" => %{"kind" => kind}, "outcome" => outcome}
-      when kind in ~w(firing update flapping_started flapping_ended) and outcome != "deferred" ->
+      when kind in ~w(firing update flapping_started flapping_ended flapping_recovery) and
+             outcome != "deferred" ->
         evaluate(context, Map.put(evidence, "outcome", "created"), at, restrictions)
 
       _ ->
@@ -61,13 +67,11 @@ defmodule Mondek.NotificationDecisionControls do
   def terminal?(_, _), do: false
 
   @doc "Only previously frozen interruptions can be restored or withdrawn."
-  def restored_ids(%MonitoringIncident{status: "closed"}, evidence, _at),
+  def restored_ids(%MonitoringIncident{status: "closed"}, evidence, _gates),
     do: Enum.map(evidence["facts"], & &1["id"])
 
-  def restored_ids(%MonitoringIncident{active_gap_ids: ids}, evidence, _at) when is_list(ids) do
-    active = MapSet.new(ids)
-    for %{"id" => id} <- evidence["facts"], id not in active, do: id
-  end
+  def restored_ids(%MonitoringIncident{}, _, gates),
+    do: for(%{fact: id, reason: "restored"} <- gates, do: id)
 
   def restored_ids(_, _, _), do: []
 
@@ -78,7 +82,10 @@ defmodule Mondek.NotificationDecisionControls do
   end
 
   def evaluate(context, evidence, at, restrictions) do
-    {controls, done} = controls(context, evidence, at)
+    apply_controls(controls(context, evidence, at), evidence, restrictions)
+  end
+
+  defp apply_controls({controls, done}, evidence, restrictions) do
     pause = if NotificationDelivery.enabled?(), do: [], else: [{"delivery_paused", nil}]
 
     {facts, gates} =
@@ -159,9 +166,14 @@ defmodule Mondek.NotificationDecisionControls do
     end
   end
 
-  defp controls(%MonitoringIncident{status: "open"} = incident, e, at) do
+  defp controls(%MonitoringIncident{status: "open"} = incident, e, at),
+    do: loss_controls(incident, e, at, :comparison)
+
+  defp controls(_, _, _), do: {%{}, true}
+
+  defp loss_controls(incident, e, at, mode) do
     ids = Enum.map(e["facts"], & &1["id"])
-    live = MonitoringLoss.decision_gates(incident, ids, at)
+    live = MonitoringLoss.decision_gates(incident, ids, at, mode)
 
     holds =
       for id <- ids, into: %{} do
@@ -177,8 +189,6 @@ defmodule Mondek.NotificationDecisionControls do
 
     {holds, map_size(live) == 0}
   end
-
-  defp controls(_, _, _), do: {%{}, true}
 
   defp case_controls(owner, at) do
     key = if is_struct(owner, Incident), do: :incident_id, else: :condition_incident_id
