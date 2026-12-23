@@ -80,6 +80,11 @@ defmodule Mondek.NotificationQualification do
 
           evidence = refresh_support(native, evidence, row)
 
+          pinned =
+            if row, do: NotificationPolicy.snapshot!(row.projection["revision"]), else: pinned
+
+          project = if row, do: NotificationProject.compile!(pinned.manifest), else: project
+
           recipients =
             if row do
               [row.projection["recipient"]]
@@ -128,10 +133,12 @@ defmodule Mondek.NotificationQualification do
             at: at,
             row: row,
             available: available,
+            endpoints: endpoints,
             gates: gates,
             done: done,
             terminal: NotificationDecisionControls.terminal?(native, evidence),
-            restored: MapSet.new(NotificationDecisionControls.restored_ids(native, evidence, at))
+            restored:
+              MapSet.new(NotificationDecisionControls.restored_ids(native, evidence, gates))
           }
 
           fun.(state)
@@ -210,16 +217,88 @@ defmodule Mondek.NotificationQualification do
         closed =
           if MapSet.size(c.restored) > 0, do: recoveries(c, "monitoring_restored"), else: []
 
-        direct =
-          for action <- actions(c),
-              action["status"] == "direct",
-              destination <- action["destinations"],
-              candidate = opening(c, action, destination),
-              candidate,
-              do: reserve(c, candidate)
+        direct = openings(c) |> Enum.map(&reserve(c, &1))
 
         Enum.reject(closed ++ direct, &is_nil/1) |> Enum.uniq_by(& &1.id)
     end
+  end
+
+  # Sustain can defer a boundary across a policy edit. Its targets come
+  # from the earlier policy. Only today's material failure uses today's
+  # route. Intersect both sets with current disclosure and endpoint identity.
+  defp openings(%{evidence: %{"boundary" => %{"deferred_event_id" => event} = b}} = c)
+       when is_binary(event) do
+    old =
+      case Repo.query!(
+             "SELECT policy_revision FROM notification_decision_work WHERE event_id=$1 AND owner_id=$2 AND kind='individual' AND evidence->>'outcome'='deferred'",
+             [Ecto.UUID.dump!(event), Ecto.UUID.dump!(c.owner)]
+           ).rows do
+        [[revision]] ->
+          pinned = NotificationPolicy.snapshot!(revision)
+
+          available =
+            for {id, key} <- pinned.endpoints,
+                c.current && c.current.endpoints[id] == key && c.endpoints[id] == key,
+                into: MapSet.new(),
+                do: id
+
+          original = %{
+            c
+            | revision: revision,
+              pinned: pinned,
+              project: NotificationProject.compile!(pinned.manifest),
+              available: available
+          }
+
+          routed(original)
+
+        [] ->
+          []
+      end
+
+    fresh = if b["kind"] in ~w(firing update), do: routed(c), else: []
+    key = fn {_, a, id} -> {a["recipient"], id} end
+    original = MapSet.new(old, key)
+    new = MapSet.new(fresh, key)
+
+    retained =
+      for {context, a, id} = item <- old do
+        if key.(item) in new,
+          do: opening(context, a, id),
+          else:
+            opening(
+              boundary_kind(context, "flapping_" <> b["flap_event"], b["flap_event"]),
+              a,
+              id
+            )
+      end
+
+    retained ++
+      for {context, a, id} = item <- fresh,
+          key.(item) not in original,
+          do:
+            opening(
+              boundary_kind(context, b["kind"], if(b["flap_event"] == "started", do: "active")),
+              a,
+              id
+            )
+  end
+
+  defp openings(c), do: Enum.map(routed(c), fn {context, a, id} -> opening(context, a, id) end)
+
+  defp boundary_kind(c, kind, event) do
+    put_in(
+      c,
+      [:evidence, "boundary"],
+      Map.merge(c.evidence["boundary"], %{"kind" => kind, "flap_event" => event})
+    )
+  end
+
+  defp routed(c) do
+    for action <- actions(c),
+        action["status"] == "direct",
+        destination <- action["destinations"],
+        do: {c, action, destination}
   end
 
   defp owner_id(%{kind: "individual", evidence: evidence}), do: evidence["incident_id"]
@@ -299,6 +378,9 @@ defmodule Mondek.NotificationQualification do
       prior ->
         if prior.projection && prior.projection["recipient"] == p["recipient"], do: prior
 
+      p["purpose"] == "failure" and legacy_attempt?(c, p) ->
+        nil
+
       covered?(c, p) ->
         nil
 
@@ -312,6 +394,54 @@ defmodule Mondek.NotificationQualification do
 
         row
     end
+  end
+
+  # An attempted legacy delivery (including an ambiguous or exact-case
+  # attempt) retains both retry ownership and the eventual legacy closure.
+  # Never turn the same native fact into a fresh named delivery credit.
+  defp legacy_attempt?(c, p) do
+    owner = owner_id(c)
+
+    query =
+      from o in Occurrence,
+        join: n in NotificationObligation,
+        on: n.id == o.obligation_id,
+        where:
+          is_nil(o.projection) and n.owner_kind == ^c.kind and n.owner_id == ^owner and
+            (n.destination_identity == ^p["endpoint"] or
+               fragment(
+                 """
+                 EXISTS(SELECT FROM notification_endpoint_aliases x JOIN notification_endpoint_aliases y USING(identity)
+                   WHERE x.destination_identity=? AND y.destination_identity=?)
+                 """,
+                 n.destination_identity,
+                 ^p["endpoint"]
+               ))
+
+    query =
+      case c.kind do
+        "condition" ->
+          from [o, _] in query,
+            where: o.condition_fact_id == ^p["fact"] or o.covered_warn_fact_id == ^p["fact"]
+
+        "individual" ->
+          from [o, _] in query,
+            where:
+              o.attention_revision == ^c.evidence["revision"] and
+                o.kind not in ["resolved", "flapping_recovery"]
+
+        "monitoring" ->
+          from [o, _] in query,
+            where:
+              fragment(
+                "EXISTS(SELECT FROM monitoring_notice_members WHERE occurrence_id=? AND gap_id=?)",
+                o.id,
+                ^Ecto.UUID.dump!(p["fact"])
+              )
+      end
+
+    Repo.all(from [o, _] in query, select: o.id)
+    |> Enum.any?(&NotificationObligation.attempted?/1)
   end
 
   defp pending_start?(c, episode, endpoint) do
@@ -396,7 +526,12 @@ defmodule Mondek.NotificationQualification do
       transport_expires_at: prior && prior.transport_expires_at
     }
 
-    Repo.insert!(attrs)
+    row = Repo.insert!(attrs)
+
+    if c.kind == "monitoring" and p["purpose"] == "failure",
+      do: Mondek.MonitoringMembership.link!(row.id, [p["fact"]])
+
+    row
   end
 
   defp attempted(c) do
@@ -430,6 +565,11 @@ defmodule Mondek.NotificationQualification do
 
     for {_, [o | _] = versions} <- Enum.sort(groups) do
       p = o.projection
+
+      reason =
+        if c.kind == "monitoring",
+          do: Mondek.MonitoringMembership.terminal_kind(p["fact"]),
+          else: reason
 
       key =
         cond do
@@ -518,6 +658,9 @@ defmodule Mondek.NotificationQualification do
       failure and (c.terminal or p["fact"] in c.restored) ->
         :ended
 
+      failure and legacy_attempt?(c, p) ->
+        :ended
+
       not NotificationDelivery.enabled?() ->
         :held
 
@@ -554,7 +697,15 @@ defmodule Mondek.NotificationQualification do
             :blocked
 
           true ->
-            evidence = put_in(c.evidence, ["boundary", "flap_event"], p["manifest"]["flap_event"])
+            evidence =
+              put_in(
+                c.evidence,
+                ["boundary"],
+                Map.merge(c.evidence["boundary"], %{
+                  "kind" => p["boundary"],
+                  "flap_event" => p["manifest"]["flap_event"]
+                })
+              )
 
             case NotificationProjection.project(evidence, action) do
               {:ok, body, manifest} -> {:ok, %{p | "body" => body, "manifest" => manifest}}
@@ -627,7 +778,7 @@ defmodule Mondek.NotificationQualification do
                   NotificationObligation.attempted?(o.id) ->
                 block(o, c.at)
 
-              o.status == "delivering" ->
+              o.status == "delivering" and in_flight?(o, c.at) ->
                 :busy
 
               o.projection["manifest"] != p["manifest"] ->
@@ -638,6 +789,44 @@ defmodule Mondek.NotificationQualification do
             end
         end
     end
+  end
+
+  # Match the native worker timeout. An abandoned admission keeps its
+  # ambiguous receipt and debit. A late success still settles the obligation.
+  defp in_flight?(o, at) do
+    cutoff = DateTime.add(at, -Mondek.NotificationWorker.timeout(nil), :millisecond)
+
+    Repo.exists?(
+      from a in Attempt,
+        where: a.occurrence_id == ^o.id and a.status == "started" and a.started_at > ^cutoff
+    )
+  end
+
+  defp review_revisions(c) do
+    owner =
+      case c.native do
+        {_, _} -> Repo.get!(Mondek.Incident, owner_id(c))
+        native -> native
+      end
+
+    members =
+      if c.kind == "condition" do
+        Repo.all(
+          from i in Mondek.Incident,
+            where: i.condition_incident_id == ^c.owner and i.status == "open",
+            order_by: i.id,
+            select: {i.id, i.attention_revision, i.acknowledgement_revision}
+        )
+      end
+
+    :crypto.hash(
+      :sha256,
+      :erlang.term_to_binary(
+        {Map.take(owner, [:attention_revision, :acknowledgement_revision, :support_fingerprint]),
+         members, c.denied},
+        [:deterministic]
+      )
+    )
   end
 
   defp start(c, o) do
@@ -678,8 +867,8 @@ defmodule Mondek.NotificationQualification do
     case candidate(c) do
       {:ok, p} when p != o.projection ->
         claim =
-          {o.id, credit.spent, c.current.revision, p["manifest"]["body_sha256"],
-           o.transport_expires_at}
+          {o.id, credit.spent, c.current.revision, review_revisions(c),
+           p["manifest"]["body_sha256"], o.transport_expires_at}
 
         %{
           claim: claim,
@@ -727,7 +916,12 @@ defmodule Mondek.NotificationQualification do
           success and current.status not in ~w(expired superseded delivered) ->
             Monitoring.change(current, %{status: "delivered", delivered_at: c.at})
 
-          current.id == c.row.id and current.status == "delivering" ->
+          current.id == c.row.id and current.status == "delivering" and
+              not Repo.exists?(
+                from newer in Attempt,
+                  where:
+                    newer.occurrence_id == ^a.occurrence_id and newer.started_at > ^a.started_at
+              ) ->
             Monitoring.change(current, %{status: "retrying"})
 
           true ->

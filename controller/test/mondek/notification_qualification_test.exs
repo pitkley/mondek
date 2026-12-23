@@ -95,6 +95,38 @@ defmodule Mondek.NotificationQualificationTest do
            )
   end
 
+  test "a legacy admission keeps its debit and closure when qualification overlaps", %{
+    a: a,
+    event: event
+  } do
+    legacy =
+      Repo.one!(
+        from o in Occurrence, where: is_nil(o.projection) and o.destination == ^a.destination
+      )
+
+    assert {:ok, {_, _}} = Mondek.NotificationWorker.begin_attempt(legacy.id, at())
+    assert {:ok, :ended} = Q.admit(a.id)
+    assert Repo.get!(CorrelationCredit, a.id).spent == 0
+    ingest(measurement("OK", 2))
+    assert {:ok, []} = Q.stage(event)
+
+    assert Repo.one!(from o in Occurrence, where: o.kind == "resolved").destination ==
+             a.destination
+  end
+
+  test "worker loss keeps the original attempt and late failure cannot free its successor", %{
+    a: a
+  } do
+    assert {:ok, {_, first, bytes}} = Q.admit(a.id)
+    Monitoring.change(first, %{started_at: DateTime.add(first.started_at, -61)})
+    assert {:ok, {_, second, ^bytes}} = Q.admit(a.id)
+    assert {:ok, :ok} = Q.finish(first.id, :failed)
+    assert {:ok, :busy} = Q.admit(a.id)
+    assert {:ok, :ok} = Q.finish(second.id, :accepted)
+    assert {:ok, :delivered} = Q.admit(a.id)
+    assert Repo.get!(CorrelationCredit, a.id).spent == 2
+  end
+
   test "parallel admission reserves one debit and retries preserve exact bytes", %{a: a} do
     results = Task.await_many(for _ <- 1..4, do: Task.async(fn -> Q.admit(a.id) end))
     assert Enum.count(results, &(&1 == {:ok, :busy})) == 3
