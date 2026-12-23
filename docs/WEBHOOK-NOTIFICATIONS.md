@@ -90,6 +90,17 @@ For [flapping](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings) boundaries, use `
 
 The title is bounded to a 240-character label plus its event heading, summary to 4000 characters and target label to 512 characters. The document intentionally exposes a stable notification view rather than internal reducer payloads. Fields may be added compatibly to v1; incompatible meaning or shape changes require a new version. Receivers should ignore additional fields. Group details and full monitoring scope remain available through the incident link.
 
+## Routed recipients in the cutover rehearsal
+
+For [recipient routing](NOTIFICATION-CUTOVER.md), a destination without a template receives the original authorized JSON. A configured template, including Teams, receives a smaller document using the fields below. The controller builds this document from the admitted recipient data, the delivery ID, the notification creation time and the controller’s public origin. A retry uses the template captured for the message.
+
+- `notification.title` and `notification.summary` describe the visible event and its checks or monitoring scopes. Exact groups list up to 20 member titles.
+- `evidence.scope` describes the count. `evidence.affected_count` is the same count as a number. `evidence.health` and `evidence.display_health` can be null.
+- `incident.url` points to the controller’s `/notifications` page. The incident ID, measurement time, measured health, environment and target are null. Guard nullable fields with `$if`.
+- Operator routing notices provide a count and the same fixed controller path. They include no affected check names.
+
+Keep template literals suitable for every authorized recipient using the destination. The renderer cannot look up other incident fields, recipient permissions or private transport settings. It rejects unknown paths and rendered bodies larger than 256 KiB.
+
 ## Custom JSON templates
 
 Set `template` on a destination to a JSON file path (relative to the configuration file or absolute). Templates are JSON structures, not executable code or raw text substitution. Ordinary objects, arrays and scalar values remain literal. Special directive objects must have exactly the documented keys:

@@ -103,7 +103,11 @@
         "actions": [
           {
             "type": "Action.OpenUrl",
-            "title": "Open incident",
+            "title": {
+              "$if": "incident.id",
+              "then": "Open incident",
+              "else": "Open notifications"
+            },
             "url": {
               "$ref": "incident.url"
             }
