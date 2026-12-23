@@ -1,6 +1,6 @@
 # Comparing proposed notification decisions
 
-This is an internal controller qualification tool. Production continues to use the installation's existing recipient, delivery controls and destination selection. The [operator preview](NOTIFICATION-PROJECT.md) remains read-only. No HTTP endpoint installs a policy or accepts a restriction. Comparison grants and denials affect only the recorded proposal. Keep every live receiver appropriate for the full installation audience.
+This is an internal controller qualification tool. Production continues to use the installation's existing recipient, delivery controls and destination selection. The [operator preview](NOTIFICATION-PROJECT.md) remains read-only. No HTTP endpoint installs a policy or accepts a restriction. Comparison grants and denials affect the recorded proposal and the isolated qualification path below. Keep every live receiver appropriate for the full installation audience.
 
 ## Reproduce the comparison
 
@@ -46,6 +46,25 @@ The worker locks the native owner, checks current restrictions under recipient g
 The internal `NotificationRestrictions.deny/4` request takes a stable request UUID, recipient, exact scope or `*`, and actor. The first commit blocks comparison immediately. Resolve output scopes to the exact publisher and output keys so stream replacement preserves a restriction. If the referenced stream has disappeared, fail closed for the whole recipient. Conversion to effective state retries independently of the original request. A fresh `review_restore/1` token is necessary for `cancel/3`. Never treat the comparison status as evidence that live receiver access has changed.
 
 Endpoint ownership uses private identities across labels and aliases. Outstanding coverage, holds, reservations or terminal work prevent a named endpoint moving to another recipient. Removal requires review of all installation destinations and scopes and retains the ownership fence. See [locking](TRANSACTIONS-AND-LOCKS.md) and [upgrading](UPGRADING.md).
+
+## Isolated receiver qualification
+
+Use a disposable controller database with manual Oban and loopback receivers. Production scheduling continues to use the installation selection. Never perform manual qualification on a live installation. The controller stores real occurrences, obligations, credits and attempts. Legacy jobs cannot send these messages or claim their receipts. The exercise deliberately leaves live transport, automatic retry scheduling and public policy administration disabled for named messages.
+
+From `controller/` in devenv with isolated test PostgreSQL, run the focused qualification tests.
+
+```sh
+PGPORT=55433 mix test test/mondek/notification_{qualification,native_qualification,envelope,projection}_test.exs
+PGPORT=55433 mix test test/mondek/{condition_delivery,output_sustain,notification_policy}_test.exs
+```
+
+1. Install a comparison policy as above and ingest a new event. Call `Mondek.NotificationQualification.stage(event_id)` to qualify current actions. Earlier events lacking native boundary metadata fail closed. Restaging under the same evidence key recovers the existing message version and remaining credit. Each monitoring interruption keeps its own identity. Each shared condition fact retains its requested urgency across changes in contributors.
+2. Call `admit(occurrence_id)` immediately before transport. Only the successful tuple containing a version, attempt and JSON bytes permits a call. Use those exact bytes at the pinned receiver. A started attempt is already durable when the receiver runs. Record the outcome with `finish(attempt_id, :accepted)` or `finish(attempt_id, :failed)`. After the native worker timeout, another manual admission can retry an ambiguous attempt. A late acceptance still settles the obligation.
+3. For an exact case or interruptions on one monitoring incident use `admit_group(ids)` with 2–100 pending versions. Each member must have the same recipient and endpoint, a matching live owner and at least one remaining fallback attempt after the debit. The whole admission rolls back if any member is ineligible. Immediate, protected and flap messages stay direct. Use `finish_group(envelope_id, result)` for the whole receipt. A failed envelope leaves only individual retries. The body contains authorized members and their count, with no case title or unrelated facts.
+4. Restage after a control, support or terminal change. An attempted failure owns a private closure even after an ambiguous result. The terminal message uses the union of still-authorized attempted contributors on that endpoint. A temporary flap recovery cannot discharge this debt. Individual interruption withdrawals and restorations remain distinct. An overlapping legacy attempt keeps its own retry and closure path.
+5. Check `issues/0` for blocked and expired versions. Before any attempt a narrowed projection can replace an older version automatically. After an attempt, obtain `review(id)`, show the duplicate-delivery warning and submit `replace(id, token, actor)` only after review. The five-minute token binds current receipts and controls through admission checks, revisions, projected content, credit spent and deadline. The successor inherits the old credit and deadline. A changed URL cannot take over an existing message.
+
+The [operator API](HTTP-API.md) and shared detail surfaces show the comparison separately from legacy receiver totals. Opening a named version links back to the original event. Its private manifest is excluded from public occurrence fields. The [large outage comparison profile](#large-outage-profile) measures comparison only. Manual staging materializes individual obligations and has no production latency qualification.
 
 ## Large outage profile
 
