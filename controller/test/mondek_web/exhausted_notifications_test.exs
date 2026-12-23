@@ -27,7 +27,7 @@ defmodule MondekWeb.ExhaustedNotificationsTest do
     NotificationComparisonFixture.install!()
 
     saved =
-      for key <- [:routed_notifications, :notification_max_attempts],
+      for key <- [:notification_max_attempts],
           do: {key, Application.fetch_env(:mondek, key)}
 
     on_exit(fn ->
@@ -41,7 +41,6 @@ defmodule MondekWeb.ExhaustedNotificationsTest do
       NotificationTransactions.reserve(false)
     end)
 
-    Application.put_env(:mondek, :routed_notifications, true)
     Application.put_env(:mondek, :notification_max_attempts, 1)
     project = NotificationPolicy.snapshot!(1).manifest
     assert {:ok, 2} = install(project)

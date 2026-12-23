@@ -66,8 +66,7 @@ defmodule Mondek.NotificationPolicy do
     live = Keyword.get(opts, :live, false)
     validate_actor!(actor)
 
-    with :ok <- enabled(live),
-         {:ok, %{valid: true, revision: ^expected_revision}} <-
+    with {:ok, %{valid: true, revision: ^expected_revision}} <-
            NotificationProjectPreview.review(%{
              "manifest" => manifest,
              "review_token" => review_token
@@ -200,14 +199,6 @@ defmodule Mondek.NotificationPolicy do
       WHERE s.live AND (o.incident_id IS NULL OR w.evidence->>'incident_id'=o.incident_id::text)
       LIMIT 1
     """).num_rows == 1
-  end
-
-  defp enabled(false), do: :ok
-
-  defp enabled(true) do
-    if Application.get_env(:mondek, :routed_notifications, false),
-      do: :ok,
-      else: {:error, :live_disabled}
   end
 
   defp guard_mode!(false) do

@@ -197,7 +197,6 @@ defmodule NotificationRoutedProfile do
     Application.put_env(:mondek, :notification_adapter, :webhook)
     Application.put_env(:mondek, :notification_destinations, file)
     Application.put_env(:mondek, :webhook, file.webhook)
-    Application.put_env(:mondek, :routed_notifications, true)
   end
 
   defp install(probe, second) do

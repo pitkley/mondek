@@ -1353,10 +1353,8 @@ defmodule Mondek.ConditionDeliveryTest do
   @tag :tmp_dir
   test "an old admission lookup cannot retire the reviewed successor job", %{tmp_dir: dir} do
     [a, b] = routed_checks(dir, "routine")
-    Application.put_env(:mondek, :routed_notifications, true)
 
     on_exit(fn ->
-      Application.delete_env(:mondek, :routed_notifications)
       Mondek.NotificationTransactions.reserve(false)
     end)
 

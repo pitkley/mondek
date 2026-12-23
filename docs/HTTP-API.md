@@ -94,4 +94,4 @@ Send `POST /api/v1/incidents/monitoring-loss/{id}/acknowledge` with `revision` s
 
 ## Notification project changes
 
-The [preview](NOTIFICATION-PROJECT.md) is read-only. The additional POST operations under `/api/v1/notification-project` are for the [guarded cutover rehearsal](NOTIFICATION-CUTOVER.md). A fresh production installation returns HTTP 409 with `routing_disabled` for these changes. Treat review tokens as short-lived confirmations bound to the reviewed inputs. Handle a stale review by fetching current evidence and asking the operator to decide again. See the [route list](API-ROUTES.md) and [request schemas](../contracts/http/v1/openapi.json).
+The [preview](NOTIFICATION-PROJECT.md) is read-only. An operator can [activate routing](NOTIFICATION-CUTOVER.md) by posting the reviewed manifest, revision and token to `/api/v1/notification-project/apply`. No additional deployment setting is required. Treat review tokens as short-lived confirmations bound to the reviewed inputs. Handle a stale review by fetching current evidence and asking the operator to decide again. See the [route list](API-ROUTES.md) and [request schemas](../contracts/http/v1/openapi.json).

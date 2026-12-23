@@ -27,18 +27,10 @@ defmodule Mondek.NotificationRoutedHoldsTest do
     NotificationFanout.configure(dir, "http://127.0.0.1:#{port}")
     connect()
     NotificationComparisonFixture.install!()
-    original = Application.fetch_env(:mondek, :routed_notifications)
 
     on_exit(fn ->
-      case original do
-        :error -> Application.delete_env(:mondek, :routed_notifications)
-        {:ok, value} -> Application.put_env(:mondek, :routed_notifications, value)
-      end
-
       NotificationTransactions.reserve(false)
     end)
-
-    Application.put_env(:mondek, :routed_notifications, true)
 
     manifest = NotificationPolicy.snapshot!(1).manifest
     {:ok, preview} = NotificationProjectPreview.review(%{"manifest" => manifest})

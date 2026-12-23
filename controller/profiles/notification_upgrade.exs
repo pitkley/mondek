@@ -525,7 +525,6 @@ defmodule NotificationCutover do
       |> Keyword.merge(database: database, pool: DBConnection.ConnectionPool)
 
     Application.put_env(:mondek, Repo, config)
-    Application.put_env(:mondek, :routed_notifications, true)
     Application.put_env(:mondek, :public_url, "http://127.0.0.1:#{port}")
     :ok = Repo.__adapter__().storage_up(config)
 

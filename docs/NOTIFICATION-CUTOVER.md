@@ -1,14 +1,29 @@
-# Notification routing cutover rehearsal
+# Notification routing cutover
 
-**Live routing remains disabled.** Phase 3a.5 passed independent code review through `42d23f2`. Before first activation, review the earlier stabilization changes, run full CI including runner and browser coverage, verify a packaged upgrade from the previous release and agree on the operator opt-in. There is no deployment switch for first activation. Use an isolated test controller, disposable PostgreSQL and loopback receivers. The test harness opens the internal gate. Ordinary deployments keep the existing file or legacy selection and require no project. A persisted live revision continues to protect its recipients on restart. Never edit the policy pointer directly.
+**Applying a reviewed project turns on routing.** No deployment flag is required. Upgrading or previewing a proposal leaves the current delivery policy in place. Start with a [private destination file](NOTIFICATION-DESTINATIONS.md). A live revision persists across controller restarts. To return to installation-wide delivery use reviewed removal. Never edit the policy pointer directly.
 
 ## Review and apply
 
 1. Back up PostgreSQL and matching configuration and follow the [upgrade procedure](UPGRADING.md#guarded-routing-rehearsal). Stop older controllers before migration. Keep historical receivers available until their obligations settle.
 2. Run [preview](NOTIFICATION-PROJECT.md) and check the operator path, missing and changed endpoint identities, uncovered outputs, intentional exclusions, Immediate misses, pending work and proposed queue changes. Validate file checks the mounted file against persisted endpoint identities, including the operator. File activation and project activation have separate revisions.
 3. For a mixed change, commit the required recipient denials first. Review again against the resulting state. Adding Immediate eligibility requires spare transaction capacity and a verified producer drain. A timeout leaves new grants inactive and committed restrictions intact. Refresh the preview before retrying.
-4. Apply the reviewed revision. Observe recipient totals, separate recovery receipts, routing issues and degraded capacity on Notifications. Check the actual loopback receivers. A successful admission precedes transport and a failed or ambiguous call can be repeated.
+4. Apply the reviewed revision. Observe recipient totals, separate recovery receipts, routing issues and degraded capacity on Notifications. Check delivery at the intended receivers. A successful admission precedes transport and a failed or ambiguous call can be repeated.
 5. Before removal, review the file selection that would resume. Resolve open coverage and settle outstanding routed obligations. Re-review on drift. Removal retains historical evidence and previous endpoint ownership. A binary rollback requires the matching backup.
+
+## Apply a preview
+
+Save the exact preview request as `proposal.json` and the response as `review.json` in a private directory. Use the same [operator authentication](CONTROLLER-AUTH.md) as for preview. Confirm that the proposal is valid and inspect the recipient grants, exclusions, capacity and outstanding work before running this command. **It changes live delivery.**
+
+```sh
+jq -e --slurpfile review review.json '
+  $review[0] as $r |
+  select($r.valid == true) |
+  {manifest, revision: $r.revision, review_token: $r.review_token}
+' proposal.json > apply.json &&
+curl --fail-with-body --json @apply.json "$MONDEK_URL/api/v1/notification-project/apply"
+```
+
+Check for `live: true` and the installed revision in the response. A stale token or revision requires a new preview and review. Before the first successful apply, commands such as denial and removal return HTTP 409 with `inactive_route`. A routing denial cannot prevent delivery through the original installation selection.
 
 ## Operator API
 

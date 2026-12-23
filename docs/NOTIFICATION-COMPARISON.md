@@ -1,6 +1,6 @@
 # Comparing proposed notification decisions
 
-This guide covers isolated comparison and manual qualification. Production continues to use the installation's existing recipient, delivery controls and destination selection. The [operator preview](NOTIFICATION-PROJECT.md) remains read-only. The [cutover rehearsal](NOTIFICATION-CUTOVER.md) also exercises guarded policy writes, automatic staging and real loopback transport. Keep every live receiver appropriate for the full installation audience.
+This guide covers isolated comparison and manual qualification. For live operation use the [operator preview](NOTIFICATION-PROJECT.md) and [reviewed routing cutover](NOTIFICATION-CUTOVER.md).
 
 ## Reproduce the comparison
 
@@ -49,7 +49,7 @@ Endpoint ownership uses private identities across labels and aliases. Outstandin
 
 ## Isolated receiver qualification
 
-Use a disposable controller database with manual Oban and loopback receivers. Production scheduling continues to use the installation selection. Never perform manual qualification on a live installation. The controller stores real occurrences, obligations, credits and attempts. Legacy jobs cannot send these messages or claim their receipts. The exercise deliberately leaves live transport, automatic retry scheduling and public policy administration disabled for named messages.
+Use a disposable controller database with manual Oban and loopback receivers. Never perform manual qualification on a live installation. The controller stores real occurrences, obligations, credits and attempts. Legacy jobs cannot send these messages or claim their receipts. The exercise deliberately leaves live transport, automatic retry scheduling and public policy administration disabled for named messages.
 
 From `controller/` in devenv with isolated test PostgreSQL, run the focused qualification tests.
 

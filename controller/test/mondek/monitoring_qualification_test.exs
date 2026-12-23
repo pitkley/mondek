@@ -29,18 +29,10 @@ defmodule Mondek.MonitoringQualificationTest do
     NotificationFanout.configure(dir)
     connect()
     NotificationComparisonFixture.install!()
-    original = Application.fetch_env(:mondek, :routed_notifications)
 
     on_exit(fn ->
-      case original do
-        :error -> Application.delete_env(:mondek, :routed_notifications)
-        {:ok, value} -> Application.put_env(:mondek, :routed_notifications, value)
-      end
-
       NotificationTransactions.reserve(false)
     end)
-
-    Application.put_env(:mondek, :routed_notifications, true)
 
     manifest = NotificationPolicy.snapshot!(1).manifest
 

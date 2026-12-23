@@ -83,7 +83,6 @@ defmodule MondekWeb.NotificationProjectTest do
     Mondek.NotificationPolicyFixture.reset!()
 
     on_exit(fn ->
-      Application.delete_env(:mondek, :routed_notifications)
       Mondek.NotificationTransactions.reserve(false)
       Mondek.NotificationPolicyFixture.reset!()
     end)
@@ -100,12 +99,14 @@ defmodule MondekWeb.NotificationProjectTest do
       review_token: preview["review_token"]
     }
 
-    assert command("apply", apply, 409)["error"]["code"] == "routing_disabled"
-    Application.put_env(:mondek, :routed_notifications, true)
+    denial = %{recipient: "ops", scope: "*", request_id: Ecto.UUID.generate()}
+    assert command("deny", denial, 409)["error"]["code"] == "inactive_route"
+    assert command("review-removal", %{}, 409)["error"]["code"] == "inactive_route"
+    command("apply", %{apply | review_token: "invalid"}, 409)
+    refute Mondek.NotificationPolicy.ever_live?()
     assert %{"revision" => 1, "live" => true} = command("apply", apply)
     command("apply", apply, 409)
     assert request(project)["live"]
-    Application.delete_env(:mondek, :routed_notifications)
     id = Ecto.UUID.generate()
 
     assert %{"status" => "pending"} =

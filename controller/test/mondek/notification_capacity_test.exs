@@ -36,19 +36,12 @@ defmodule Mondek.NotificationCapacityTest do
   setup %{tmp_dir: dir} do
     NotificationFanout.configure(dir)
     NotificationComparisonFixture.install!()
-    original = Application.fetch_env(:mondek, :routed_notifications)
 
     on_exit(fn ->
-      case original do
-        :error -> Application.delete_env(:mondek, :routed_notifications)
-        {:ok, val} -> Application.put_env(:mondek, :routed_notifications, val)
-      end
-
       NotificationTransactions.reserve(false)
       :persistent_term.erase({NotificationCapacity, CapacityWorkers})
     end)
 
-    Application.put_env(:mondek, :routed_notifications, true)
     manifest = NotificationPolicy.snapshot!(1).manifest
     %{pages: manifest, routine: %{manifest | "routes" => [], "defaults" => %{}}}
   end
@@ -66,9 +59,6 @@ defmodule Mondek.NotificationCapacityTest do
     refute NotificationPolicy.ever_live?()
     refute NotificationPolicy.live?(0)
     refute NotificationPolicy.live?(1)
-    Application.delete_env(:mondek, :routed_notifications)
-    assert {:error, :live_disabled} = install(pages)
-    Application.put_env(:mondek, :routed_notifications, true)
     assert {:ok, 2} = install(pages)
     assert {:ok, 2} = install(pages)
     assert NotificationPolicy.live?()
@@ -78,7 +68,6 @@ defmodule Mondek.NotificationCapacityTest do
     assert {:ok, %{drainers: ["c"]} = review} = NotificationPolicy.review_removal()
     assert {:error, :live_policy} = NotificationPolicy.remove(review.review_token, 2, "ops")
 
-    Application.delete_env(:mondek, :routed_notifications)
     NotificationTransactions.reserve(false)
     assert :ok = NotificationCapacity.reconcile()
     assert NotificationTransactions.status().reserved

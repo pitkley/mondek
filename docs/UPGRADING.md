@@ -32,7 +32,7 @@ Migration `20261227010000` indexes previously assigned monitoring openings by ev
 
 Migration `20261227020000` adds a partial index over coverage gaps and runner gaps with suppression references. Startup indexes the existing monitoring gaps without changing their contents. Allow time for the index build on large installations.
 
-Migrations `20261226020000` through `20261226050000` add monitoring job membership and retry indexes, resumable staging cursors, reviewed legacy recovery records and a partial index for exhausted destinations. Keep routing disabled during upgrade. Let the new controller own migrations and queue startup before testing the [reviewed recovery and exhaustion procedures](NOTIFICATION-CUTOVER.md).
+Migrations `20261226020000` through `20261226050000` add monitoring job membership and retry indexes, resumable staging cursors, reviewed legacy recovery records and a partial index for exhausted destinations. Wait until the upgrade is verified before applying a routing project. Let the new controller own migrations and queue startup before testing the [reviewed recovery and exhaustion procedures](NOTIFICATION-CUTOVER.md).
 
 Migrations `20261225020000`, `20261225040000` and `20261225060000` track a single staging job and change counter per decision, audited operator actions on exhausted routed messages and group receipt ownership and retry deadlines. These are additive. Keep earlier controllers stopped throughout migration. For existing open messages, review [work already open at activation](NOTIFICATION-CUTOVER.md#work-already-open-at-activation) before attempting a live policy in a disposable environment.
 
