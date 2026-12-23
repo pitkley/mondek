@@ -6,7 +6,15 @@ defmodule Mondek.NotificationStagingWorker do
   A replay uses the same obligations. No receiver I/O runs on this queue.
   """
   use Oban.Worker, queue: :notification_staging, max_attempts: 20
-  alias Mondek.{NotificationPolicy, NotificationQualification, Repo}
+
+  alias Mondek.{
+    NotificationDecision,
+    NotificationPolicy,
+    NotificationProject,
+    NotificationQualification,
+    NotificationUrgency,
+    Repo
+  }
 
   def enqueue!(event) do
     # Capture and comparison already own the decision row. A concurrent
@@ -24,14 +32,45 @@ defmodule Mondek.NotificationStagingWorker do
       ).rows
 
     unless active do
-      queue = if kind == "monitoring", do: :monitoring_staging, else: :notification_staging
-      job = new(%{event_id: event}, queue: queue) |> Oban.insert!()
-
-      Repo.query!("UPDATE notification_decision_work SET staging_job=$2 WHERE event_id=$1", [
-        id,
-        job.id
-      ])
+      queue = if kind == "monitoring", do: monitoring_queue(id), else: :notification_staging
+      schedule!(event, queue, 0, nil)
     end
+  end
+
+  # Every interruption within a monitoring event has the same native loss
+  # selector. The most urgent mapped recipient sets staging priority only.
+  # All disclosure and delivery decisions are checked again under guard.
+  defp monitoring_queue(id) do
+    [[revision, selector]] =
+      Repo.query!(
+        """
+        SELECT policy_revision, evidence #> '{facts,0,supporters,0,selector}'
+        FROM notification_decision_work WHERE event_id=$1
+        """,
+        [id]
+      ).rows
+
+    project = NotificationPolicy.snapshot!(revision).manifest |> NotificationProject.compile!()
+
+    if selector &&
+         Enum.any?(NotificationDecision.recipients(project, selector), fn recipient ->
+           NotificationUrgency.loss(project.urgency, selector, recipient).urgency == "immediate"
+         end),
+       do: :monitoring_staging_immediate,
+       else: :monitoring_staging
+  end
+
+  @doc false
+  def schedule!(event, queue, offset, version) do
+    job = new(%{event_id: event}, queue: queue) |> Oban.insert!()
+
+    Repo.query!(
+      """
+      UPDATE notification_decision_work
+      SET staging_job=$2, staging_offset=$3, staging_pass_version=$4 WHERE event_id=$1
+      """,
+      [Ecto.UUID.dump!(event), job.id, offset, version]
+    )
   end
 
   @impl true
@@ -39,10 +78,13 @@ defmodule Mondek.NotificationStagingWorker do
     id = Ecto.UUID.dump!(event)
 
     case Repo.query!(
-           "SELECT policy_revision,staging_version FROM notification_decision_work WHERE event_id=$1 AND staging_job=$2",
+           "SELECT policy_revision,staging_version,kind FROM notification_decision_work WHERE event_id=$1 AND staging_job=$2",
            [id, job]
          ).rows do
-      [[revision, version]] ->
+      [[_, _, "monitoring"]] ->
+        result(NotificationQualification.stage_page(event, job))
+
+      [[revision, version, _]] ->
         case stage(event, revision) do
           :ok ->
             case Repo.query!(
@@ -64,14 +106,14 @@ defmodule Mondek.NotificationStagingWorker do
 
   defp stage(event, revision) do
     if NotificationPolicy.live?(revision) and NotificationPolicy.live?() do
-      case NotificationQualification.stage(event) do
-        {:ok, _} -> :ok
-        {:error, :stale_notification_config} -> {:snooze, 1}
-        {:error, :unknown_event} -> :ok
-        {:error, reason} -> {:error, reason}
-      end
+      result(NotificationQualification.stage(event))
     else
       :ok
     end
   end
+
+  defp result({:ok, _}), do: :ok
+  defp result({:error, :stale_notification_config}), do: {:snooze, 1}
+  defp result({:error, :unknown_event}), do: :ok
+  defp result({:error, reason}), do: {:error, reason}
 end

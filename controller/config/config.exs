@@ -22,6 +22,7 @@ config :mondek, Oban,
     notification_comparisons: 2,
     notification_staging: 2,
     monitoring_staging: 1,
+    monitoring_staging_immediate: 1,
     notification_cases: 1,
     correlations: 2,
     provider_decisions: 2

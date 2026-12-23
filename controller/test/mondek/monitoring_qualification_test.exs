@@ -17,6 +17,7 @@ defmodule Mondek.MonitoringQualificationTest do
     NotificationPolicy,
     NotificationProjectPreview,
     NotificationQualification,
+    NotificationStagingWorker,
     NotificationTransactions,
     ResultStream,
     RoutedNotificationWorker
@@ -68,10 +69,10 @@ defmodule Mondek.MonitoringQualificationTest do
     {event, Repo.all(from g in MonitoringGap, select: g.identity)}
   end
 
-  test "each interruption and endpoint keeps its obligation, job, membership and credit across page replay" do
+  defp expand(range \\ 1..36) do
     sample = Repo.one!(from s in ResultStream, order_by: s.id, limit: 1)
 
-    for i <- 1..36 do
+    for i <- range do
       Repo.insert!(%ResultStream{
         assignment_id: sample.assignment_id,
         result_key: "extra-#{i}",
@@ -79,7 +80,126 @@ defmodule Mondek.MonitoringQualificationTest do
         target: sample.target
       })
     end
+  end
 
+  defp staging_job(event) do
+    [[id]] =
+      Repo.query!("SELECT staging_job FROM notification_decision_work WHERE event_id=$1", [
+        Ecto.UUID.dump!(event)
+      ]).rows
+
+    if id, do: Repo.get!(Oban.Job, id)
+  end
+
+  defp routed_jobs do
+    Repo.all(from j in Oban.Job, where: j.worker == ^inspect(RoutedNotificationWorker))
+  end
+
+  test "a page yields its slot, fences old retries, and rolls its cursor back with its openings" do
+    expand()
+    {event, _} = outage()
+    first = staging_job(event)
+    assert first.queue == "monitoring_staging"
+
+    assert {:error, :rollback} =
+             Repo.transaction(fn ->
+               :ok = NotificationStagingWorker.perform(first)
+               assert Repo.aggregate(Occurrence, :count) == 32
+               assert staging_job(event).id > first.id
+               Repo.rollback(:rollback)
+             end)
+
+    assert Repo.aggregate(Occurrence, :count) == 0
+    assert staging_job(event) == first
+    :ok = NotificationStagingWorker.perform(first)
+    second = staging_job(event)
+    assert second.id > first.id
+    :ok = NotificationStagingWorker.perform(first)
+    assert staging_job(event) == second
+    assert Repo.aggregate(Occurrence, :count) == 32
+    assert routed_jobs() == []
+    :ok = NotificationStagingWorker.perform(second)
+    assert Repo.aggregate(Occurrence, :count) == 64
+    assert routed_jobs() == []
+  end
+
+  test "the next Routine event runs before the first event can take a second page" do
+    expand()
+    {event, _} = outage()
+    first = staging_job(event)
+
+    expand(37..37)
+    {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at(), 100_000))
+    {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at(), 186_400))
+    other = Repo.one!(from j in Oban.Job, where: j.queue == ^first.queue and j.id != ^first.id)
+
+    :ok = NotificationStagingWorker.perform(first)
+    next = staging_job(event)
+    assert first.id < other.id and other.id < next.id
+    assert next.priority == other.priority
+    :ok = NotificationStagingWorker.perform(other)
+    assert length(routed_jobs()) == 2
+    assert Enum.all?(routed_jobs(), &(&1.args["monitoring_event"] == other.args["event_id"]))
+    assert staging_job(event) == next
+  end
+
+  test "changes during staging coalesce into one more pass without losing the partial outage" do
+    expand()
+    {event, _} = outage()
+    :ok = NotificationStagingWorker.perform(staging_job(event))
+    second = staging_job(event)
+    for _ <- 1..2, do: Repo.transaction(fn -> NotificationStagingWorker.enqueue!(event) end)
+    assert staging_job(event) == second
+    :ok = NotificationStagingWorker.perform(second)
+    assert routed_jobs() == []
+    :ok = NotificationStagingWorker.perform(staging_job(event))
+    assert length(routed_jobs()) == 2
+    for _ <- 1..3, do: :ok = NotificationStagingWorker.perform(staging_job(event))
+    assert is_nil(staging_job(event))
+    assert length(routed_jobs()) == 2
+    assert Repo.aggregate(Occurrence, :count) == 78
+  end
+
+  test "a recipient-specific Immediate preference reserves a separate queue across pages" do
+    manifest =
+      Map.put(NotificationPolicy.snapshot!(2).manifest, "loss_overrides", [
+        %{
+          "id" => "page",
+          "priority" => 1,
+          "runner_id" => Mondek.Fixtures.control()["installation_id"],
+          "recipient" => "support",
+          "loss" => "immediate"
+        }
+      ])
+      |> Map.update!(
+        "routes",
+        &[
+          %{
+            "id" => "urgent-support",
+            "priority" => 1,
+            "recipient" => "support",
+            "match" => %{"kind" => "runner", "urgency" => "immediate"},
+            "destinations" => ["b"]
+          }
+          | &1
+        ]
+      )
+
+    {:ok, %{valid: true} = preview} = NotificationProjectPreview.review(%{"manifest" => manifest})
+
+    {:ok, 3} =
+      NotificationPolicy.install(manifest, preview.review_token, 2, "operator", live: true)
+
+    expand()
+    {event, _} = outage()
+    job = staging_job(event)
+    assert job.queue == "monitoring_staging_immediate"
+    :ok = NotificationStagingWorker.perform(job)
+    assert staging_job(event).queue == job.queue
+  end
+
+  test "each interruption and endpoint keeps its obligation, membership and credit across page replay" do
+    expand()
     {event, gaps} = outage()
     assert length(gaps) == 39
     {:ok, rows} = NotificationQualification.stage(event)
@@ -103,9 +223,13 @@ defmodule Mondek.MonitoringQualificationTest do
 
     by_id = Map.new(credits, &{&1.occurrence_id, &1})
 
-    jobs = Repo.all(from j in Oban.Job, where: j.worker == ^inspect(RoutedNotificationWorker))
-    assert length(jobs) == 78
-    assert MapSet.new(jobs, & &1.args["occurrence_id"]) == MapSet.new(rows, & &1.id)
+    jobs = routed_jobs()
+    assert length(jobs) == 2
+    assert Enum.all?(jobs, &(&1.args["monitoring_event"] == event))
+    representatives = Map.new(rows, &{&1.id, &1.projection["destination"]})
+
+    assert MapSet.new(jobs, &Map.fetch!(representatives, &1.args["occurrence_id"])) ==
+             MapSet.new(~w(a b))
 
     for o <- rows do
       assert o.obligation_id == o.id

@@ -4,20 +4,21 @@ defmodule Mondek.MonitoringQualification do
   @moduledoc """
   Stage interruptions in independent transactions. The native event and
   policy revision are frozen. Reacquire owner and recipient guards and
-  evaluate live controls anew for every page. A failed page can leave an
-  earlier page committed, so replay always starts at the beginning and
-  reuses existing obligations by interruption and endpoint.
+  evaluate live controls anew for every page. The live worker advances its
+  durable cursor atomically with each page. Explicit replay starts at the
+  beginning and reuses obligations by interruption and endpoint.
   """
   import Ecto.Query
 
   alias Mondek.{
     CorrelationCredit,
+    MonitoringDispatch,
     MonitoringNoticeMember,
     NotificationObligation,
     NotificationQualification,
+    NotificationStagingWorker,
     Occurrence,
-    Repo,
-    RoutedNotificationWorker
+    Repo
   }
 
   @messages_per_page 32
@@ -36,15 +37,23 @@ defmodule Mondek.MonitoringQualification do
         if Repo.in_transaction?(),
           do: raise(ArgumentError, "Staging interruptions requires independent transactions")
 
+        total = length(facts)
         size = max(1, div(@messages_per_page, max(1, map_size(endpoints))))
 
         facts
         |> Enum.sort_by(& &1["id"])
         |> Enum.chunk_every(size)
-        |> Enum.reduce_while({:ok, []}, fn page, {:ok, acc} ->
+        |> Enum.with_index()
+        |> Enum.reduce_while({:ok, []}, fn {page, index}, {:ok, acc} ->
           snapshot = [["monitoring", owner, revision, %{evidence | "facts" => page}]]
 
-          case transaction.(event, nil, stage_locked, snapshot) do
+          stage = fn c ->
+            rows = stage_locked.(c)
+            if c.live and (index + 1) * size >= total, do: MonitoringDispatch.ready!(event)
+            rows
+          end
+
+          case transaction.(event, nil, stage, snapshot) do
             {:ok, rows} -> {:cont, {:ok, Enum.reverse(rows, acc)}}
             {:error, _} = error -> {:halt, error}
           end
@@ -57,6 +66,82 @@ defmodule Mondek.MonitoringQualification do
       _ ->
         transaction.(event, nil, stage_locked, nil)
     end
+  end
+
+  # Evidence is immutable and already sorted by interruption ID at capture.
+  # Fetch only one slice, without shipping the whole outage for each job.
+  def stage_page(event, job, transaction, stage_locked) do
+    id = Ecto.UUID.dump!(event)
+
+    case Repo.query!(
+           """
+           WITH page AS (
+             SELECT w.*, j.queue,
+               greatest(1,$3::int / greatest(1,(SELECT count(*)::int FROM jsonb_object_keys(s.endpoints)))) AS page_size
+             FROM notification_decision_work w
+             JOIN notification_policy_snapshots s ON s.revision=w.policy_revision
+             JOIN oban_jobs j ON j.id=w.staging_job
+             WHERE w.event_id=$1 AND w.staging_job=$2 AND w.kind='monitoring'
+           )
+           SELECT owner_id::text, policy_revision, queue, staging_offset,
+             coalesce(staging_pass_version, staging_version), jsonb_array_length(evidence->'facts'),
+             evidence - 'facts',
+             jsonb_path_query_array(evidence->'facts', '$[$first to $last]',
+               jsonb_build_object('first',staging_offset,'last',staging_offset+page_size-1))
+           FROM page
+           """,
+           [id, job, @messages_per_page]
+         ).rows do
+      [] ->
+        {:ok, :obsolete}
+
+      [[owner, revision, queue, offset, version, total, evidence, facts]] ->
+        snapshot = [["monitoring", owner, revision, Map.put(evidence, "facts", facts)]]
+
+        stage = fn c ->
+          # A rescued job may race its original worker. Fence after taking
+          # the native lock, before writing either obligations or a successor.
+          case Repo.query!(
+                 """
+                 SELECT staging_version FROM notification_decision_work
+                 WHERE event_id=$1 AND staging_job=$2 FOR UPDATE
+                 """,
+                 [id, job]
+               ).rows do
+            [] ->
+              :obsolete
+
+            [[current]] when c.live ->
+              stage_locked.(c)
+              next = offset + length(facts)
+
+              if next < total do
+                # A new Oban ID yields to other waiting events on this queue.
+                NotificationStagingWorker.schedule!(event, queue, next, version)
+              else
+                MonitoringDispatch.ready!(event)
+
+                if current != version,
+                  do: NotificationStagingWorker.schedule!(event, queue, 0, nil),
+                  else: complete!(id)
+              end
+
+            [[_]] ->
+              complete!(id)
+          end
+        end
+
+        transaction.(event, nil, stage, snapshot)
+    end
+  end
+
+  defp complete!(id) do
+    Repo.query!(
+      "UPDATE notification_decision_work SET staging_job=NULL, staging_offset=0, staging_pass_version=NULL WHERE event_id=$1",
+      [id]
+    )
+
+    :ok
   end
 
   @doc """
@@ -110,7 +195,8 @@ defmodule Mondek.MonitoringQualification do
 
   # Legacy notices span multiple gaps. Look up only the indexed page
   # memberships, then check both direct and exact-case attempt receipts.
-  defp legacy_attempts(owner, facts, endpoints) do
+  @doc false
+  def legacy_attempts(owner, facts, endpoints) do
     Repo.query!(
       """
       WITH members AS MATERIALIZED (
@@ -145,7 +231,6 @@ defmodule Mondek.MonitoringQualification do
     credits = for o <- rows, do: %{occurrence_id: o.id, epoch: 1, limit: limit, spent: 0}
     {^count, _} = Repo.insert_all(MonitoringNoticeMember, members)
     {^count, _} = Repo.insert_all(CorrelationCredit, credits)
-    ^count = rows |> Enum.map(&RoutedNotificationWorker.job/1) |> Oban.insert_all() |> length()
     Map.new(rows, &{key(&1.projection), &1})
   end
 end

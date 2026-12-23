@@ -115,4 +115,17 @@ Run the same routed profile with the following arguments in isolated test Postgr
 | `--stage 2` | Two 5,000-interruption events on the same runner, two destinations and real comparison workers. The unrelated urgent call took 102 ms from commit, 217 ms from the start of ingestion and 127 ms from commit to receipt. Staging and dispatch lag measured 122 and 32 ms. All 20,000 obligations staged in 51.1 s. Denial during staging took 32 ms and revocation during replay took 21 ms. Replay took 11.1 s. Routine transport was disabled for this measurement. |
 | `--groups` | With live Routine workers, 128 interruptions and two loopback receivers, one receiver accepted four opening calls and four withdrawals. The other accepted five of each. Both received the full set with individual receipts for all 512 obligations. The largest call contained 32 members. |
 
-Monitoring has a dedicated staging queue. Changes arriving during staging request another pass on the same job. Acknowledging an individual incident parks available first attempts in the acknowledgement transaction. Timed ends and control changes wake held work. Other scopes can require one admission pass before parking. Exercise a cold maintenance window and an installation with multiple runners separately before inferring a general latency bound.
+Acknowledging an individual incident parks available first attempts in the acknowledgement transaction. Timed ends and control changes wake held work. Other scopes can require one admission pass before parking. Exercise a cold maintenance window and an installation with multiple runners separately before inferring a general latency bound.
+
+### Immediate monitoring loss during a Routine outage
+
+The current worker processes one page of up to 32 projected messages per job. It commits the cursor, obligations and tail-queued successor together. Replayed jobs must still own the cursor. Changes during a pass request one further pass. Immediate monitoring loss has a separate staging slot. A monitoring event shares one runner or coverage selector across all interruptions, so the most urgent mapped recipient determines its staging queue. Each recipient still has its own delivery class and admission checks.
+
+Use `--urgent-loss 10` or `--urgent-loss 40` with the routed profile. A second runner loses one output after the first runner has started staging 5,000 Routine interruptions across two destinations. Both Routine workers run. Measurements start after the first comparison and include ongoing ingestion through delivery of all 10,001 obligations. First call and receipt are timed from the second loss commit, excluding loss detection. Receipt includes polling.
+
+| Offered/s | Achieved/s | Reports | Ingest / checkout p95 ms | Routine messages staged before loss | Loss transaction ms | First call / receipt ms | Full observation s |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 10 | 8.89 | 190 | 71.63 / 0.075 | 64 | 34.59 | 225.42 / 276.14 | 21.38 |
+| 40 | 34.93 | 670 | 52.00 / 0.057 | 128 | 15.46 | 151.56 / 187.55 | 19.18 |
+
+Both Immediate calls arrived before the Routine event finished staging and within the 250 ms target. Both ingestion p95 values exceeded 50 ms, despite low checkout waits. These single local runs include concurrent development work. They do not measure a second loss during the final large dispatch transaction, or establish a production latency guarantee.
