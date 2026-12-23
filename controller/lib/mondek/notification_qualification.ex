@@ -303,18 +303,28 @@ defmodule Mondek.NotificationQualification do
   defp resolved_support(c, recipients) do
     Repo.query!(
       """
-      SELECT DISTINCT n.recipient,n.destination_identity,o.projection->>'cycle',s->>'id'
-      FROM notification_obligations n JOIN occurrences o ON o.obligation_id=n.id
-      JOIN notification_decision_work w ON w.event_id=(o.projection->>'event')::uuid
-      CROSS JOIN LATERAL jsonb_array_elements(w.evidence->'facts') f
-      CROSS JOIN LATERAL jsonb_array_elements(f->'supporters') s
-      WHERE n.owner_kind='condition' AND n.owner_id=$1 AND n.purpose='failure'
-        AND n.recipient=ANY($2) AND o.projection IS NOT NULL
-        AND f->>'id'=o.projection->>'fact'
-        AND jsonb_exists(o.projection#>'{manifest,supporter_ids}',s->>'id')
-        AND EXISTS(SELECT FROM attempts WHERE occurrence_id=o.id)
-        AND EXISTS(SELECT FROM incidents i WHERE i.id=(s->>'incident_id')::uuid
-          AND i.condition_incident_id=$1 AND i.status='closed')
+      WITH attempted AS MATERIALIZED (
+        SELECT o.id,n.recipient,n.destination_identity,o.projection->>'cycle' AS cycle,
+          o.projection->>'fact' AS fact,(o.projection->>'event')::uuid AS event_id,
+          o.projection#>'{manifest,supporter_ids}' AS ids
+        FROM notification_obligations n JOIN occurrences o ON o.obligation_id=n.id
+        WHERE n.owner_kind='condition' AND n.owner_id=$1 AND n.purpose='failure'
+          AND n.recipient=ANY($2) AND o.projection IS NOT NULL
+          AND EXISTS(SELECT FROM attempts WHERE occurrence_id=o.id)
+      ), disclosed AS MATERIALIZED (
+        SELECT a.id,jsonb_array_elements_text(a.ids) AS output FROM attempted a
+      ), evidence AS MATERIALIZED (
+        SELECT a.id,a.recipient,a.destination_identity,a.cycle,
+          s->>'id' AS output,(s->>'incident_id')::uuid AS incident
+        FROM attempted a JOIN notification_decision_work w USING(event_id)
+        CROSS JOIN LATERAL jsonb_array_elements(w.evidence->'facts') f
+        CROSS JOIN LATERAL jsonb_array_elements(f->'supporters') s
+        WHERE f->>'id'=a.fact
+      )
+      SELECT DISTINCT e.recipient,e.destination_identity,e.cycle,e.output
+      FROM evidence e JOIN disclosed d USING(id,output)
+      JOIN incidents i ON i.id=e.incident
+      WHERE i.condition_incident_id=$1 AND i.status='closed'
       """,
       [Ecto.UUID.dump!(c.owner), recipients]
     ).rows
