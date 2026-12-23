@@ -203,6 +203,7 @@ defmodule Mondek.NotificationEvent do
       DELETE FROM notification_events WHERE id IN (
         SELECT e.id FROM notification_events e
         WHERE e.inserted_at < $1
+          AND NOT EXISTS (SELECT FROM occurrences o WHERE o.projection IS NOT NULL AND o.projection->>'event'=e.id::text)
           AND NOT EXISTS (SELECT FROM notification_decision_work w WHERE w.event_id=e.id AND w.due_at IS NOT NULL)
           AND NOT EXISTS (SELECT FROM notification_event_facts f
             JOIN notification_event_messages m ON m.fact_id=f.id WHERE f.event_id=e.id)

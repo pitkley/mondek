@@ -76,6 +76,25 @@ defmodule Mondek.NotificationQualificationTest do
     assert Repo.aggregate(Attempt, :count) == 2
   end
 
+  test "named history keeps the decision evidence after legacy links and due work disappear", %{
+    a: a,
+    event: event
+  } do
+    assert [%{"total" => 2}] =
+             Mondek.NotificationEventInspection.for_occurrences([a.id], at())[a.id]
+
+    Repo.query!("DELETE FROM notification_event_messages")
+    Repo.query!("UPDATE notification_decision_work SET due_at=NULL")
+    assert Mondek.NotificationEvent.prune!(DateTime.add(at(), 86400), 100) == 0
+    assert {:ok, {_, attempt, _}} = Q.admit(a.id)
+    assert {:ok, _} = Q.finish(attempt.id, :accepted)
+
+    assert Enum.any?(
+             Mondek.NotificationComparison.report(event).legacy,
+             &(&1["destination_id"] == "a")
+           )
+  end
+
   test "parallel admission reserves one debit and retries preserve exact bytes", %{a: a} do
     results = Task.await_many(for _ <- 1..4, do: Task.async(fn -> Q.admit(a.id) end))
     assert Enum.count(results, &(&1 == {:ok, :busy})) == 3
