@@ -138,7 +138,7 @@ defmodule NotificationIngestion do
     {:ok, _} = Monitoring.control(Map.put(runner, "boot", 1))
   end
 
-  defp seed! do
+  def seed! do
     runner = %{
       "version" => 1,
       "installation_id" => Ecto.UUID.generate(),
