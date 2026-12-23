@@ -39,6 +39,23 @@ defmodule Mondek.NotificationAdoption do
                 o.kind not in ~w(resolved flapping_recovery))),
       select: %{
         id: o.id,
+        kind: o.kind,
+        owner_kind:
+          fragment(
+            "CASE WHEN ? IS NOT NULL THEN 'monitoring' WHEN ? IS NOT NULL THEN 'condition' ELSE 'individual' END",
+            o.monitoring_incident_id,
+            o.condition_incident_id
+          ),
+        blocks_activation:
+          fragment(
+            "(? IS NOT NULL OR ? IS NOT NULL) AND ?='firing' AND ? IN ('pending','retrying','delivering','exhausted') AND (coalesce(?='open',false) OR coalesce(?='open',false))",
+            o.condition_incident_id,
+            o.monitoring_incident_id,
+            o.kind,
+            o.status,
+            c.status,
+            m.status
+          ),
         owner:
           coalesce(o.incident_id, coalesce(o.condition_incident_id, o.monitoring_incident_id)),
         status: o.status,
@@ -73,8 +90,45 @@ defmodule Mondek.NotificationAdoption do
           }
       )
 
-    items = Repo.all(from o in query, order_by: o.id, offset: ^((page - 1) * 50), limit: 50)
-    %{by_destination: by_destination, items: items}
+    items =
+      Repo.all(
+        from o in query,
+          order_by: [desc: o.blocks_activation, asc: o.id],
+          offset: ^((page - 1) * 50),
+          limit: 50
+      )
+
+    blocked = blocks_activation?()
+
+    %{
+      by_destination: by_destination,
+      items: items,
+      total: Repo.aggregate(query, :count),
+      blocks_activation: blocked,
+      guidance:
+        if(blocked,
+          do:
+            "Deliver or resolve pending shared condition and monitoring alerts before activating routing. Blocking messages are listed first.",
+          else: "Review pending individual alerts and recoveries separately after activation."
+        )
+    }
+  end
+
+  # Check again under the writer gate. An installation opening can commit
+  # between preview and activation, including while a producer drains.
+  def blocks_activation? do
+    Repo.exists?(
+      from o in Occurrence,
+        left_join: c in Mondek.ConditionIncident,
+        on: o.condition_incident_id == c.id,
+        left_join: m in Mondek.MonitoringIncident,
+        on: o.monitoring_incident_id == m.id,
+        where:
+          is_nil(o.projection) and o.kind == "firing" and
+            (not is_nil(o.condition_incident_id) or not is_nil(o.monitoring_incident_id)) and
+            o.status in ~w(pending retrying delivering exhausted) and
+            (c.status == "open" or m.status == "open")
+    )
   end
 
   def outstanding?, do: Repo.exists?(from(o in subquery(legacy())))

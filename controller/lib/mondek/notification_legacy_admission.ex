@@ -14,13 +14,17 @@ defmodule Mondek.NotificationLegacyAdmission do
     Repo
   }
 
-  def allowed?(notice) do
+  def payload(notice) do
     cond do
-      NotificationPolicy.live?() -> false
-      NotificationPolicy.ever_live?() -> reviewed_drain?(notice)
-      true -> true
+      NotificationPolicy.live?() -> Mondek.LegacyRecovery.authorized_payload(notice)
+      drain?(notice) -> {:ok, notice.payload}
+      true -> :blocked
     end
   end
+
+  def allowed?(notice), do: not NotificationPolicy.live?() and drain?(notice)
+
+  defp drain?(notice), do: not NotificationPolicy.ever_live?() or reviewed_drain?(notice)
 
   # Reviewed removal restores installation-wide delivery. Later denials
   # override that grant even after restart, a renamed webhook or retirement.

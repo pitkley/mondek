@@ -91,6 +91,35 @@ defmodule Mondek.NotificationProjection do
       Enum.all?(manifest["contributors"], &allowed?(&1, project, recipient, restrictions))
   end
 
+  @doc """
+  Project a reviewed legacy closure from original attempted scope and
+  current selectors only. Old rendered bodies are never disclosure evidence.
+  """
+  def legacy_recovery(id, purpose, sources, project, recipient, restrictions)
+      when purpose in @terminal do
+    visible =
+      sources
+      |> Enum.map(&contributor/1)
+      |> Enum.filter(&allowed?(&1, project, recipient, restrictions))
+      |> Enum.uniq()
+      |> Enum.sort_by(& &1["id"])
+
+    if visible == [] do
+      {:error, :no_current_grant}
+    else
+      freeze(%{
+        "recipient" => recipient,
+        "fact_id" => id,
+        "purpose" => purpose,
+        "flap_event" => nil,
+        "contributors" => visible,
+        "health" => if(purpose == "flapping_recovery", do: "OK"),
+        "impacts" => [],
+        "urgency" => nil
+      })
+    end
+  end
+
   @doc "Construct a new terminal document from only still-authorized attempted scope."
   def recovery(
         manifest,
