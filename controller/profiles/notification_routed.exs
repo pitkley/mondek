@@ -100,7 +100,10 @@ defmodule NotificationRoutedProfile do
             locks()
 
           ["--stage"] ->
-            stage()
+            stage(1)
+
+          ["--stage", "2"] ->
+            stage(2)
 
           [slots, rate] when slots in ["2", "3"] and rate in ["10", "40"] ->
             backlog(String.to_integer(slots), String.to_integer(rate))
@@ -197,9 +200,15 @@ defmodule NotificationRoutedProfile do
       NotificationQueues.oban_options(
         repo: Repo,
         name: ProfileWorkers,
-        queues: [notifications: 4, notification_staging: 2, notification_control: 1],
+        queues: [
+          notifications: 4,
+          notification_staging: 2,
+          monitoring_staging: 1,
+          notification_comparisons: 2,
+          notification_control: 1
+        ],
         plugins: false,
-        stage_interval: 100
+        stage_interval: if(hd(System.argv()) == "--stage", do: 1000, else: 100)
       )
 
     producers =
@@ -214,7 +223,7 @@ defmodule NotificationRoutedProfile do
 
     # Disabling plugins also disables Oban's leader and scheduled-job staging.
     opts =
-      if hd(System.argv()) in ["--locks", "--held"],
+      if hd(System.argv()) in ["--locks", "--held", "--stage"],
         do: Keyword.merge(opts, plugins: [], peer: {Oban.Peers.Isolated, leader?: true}),
         else: opts
 
@@ -442,38 +451,61 @@ defmodule NotificationRoutedProfile do
     end
   end
 
-  defp stage do
-    Repo.query!(
-      """
-      WITH sample AS (SELECT * FROM result_streams WHERE result_key='backlog' LIMIT 1)
-      INSERT INTO result_streams(id,assignment_id,result_key,label,target,environment)
-      SELECT gen_random_uuid(),assignment_id,'extra-' || n,label,target,environment
-      FROM sample CROSS JOIN generate_series(1, $1 - 1) n
-      """,
-      [@gaps]
-    )
+  defp stage(events) do
+    for wave <- 1..events do
+      Repo.query!(
+        """
+        WITH sample AS (SELECT * FROM result_streams WHERE result_key='backlog' LIMIT 1)
+        INSERT INTO result_streams(id,assignment_id,result_key,label,target,environment)
+        SELECT gen_random_uuid(),assignment_id,'extra-' || $2::text || '-' || n,label,target,environment
+        FROM sample CROSS JOIN generate_series(1, $1::integer) n
+        """,
+        [if(wave == 1, do: @gaps - 1, else: @gaps), Integer.to_string(wave)]
+      )
 
-    # Restrict the outage to the backlog assignment. The urgent report
-    # should never restore one of the interruptions partway through staging.
-    for at <- [Fixtures.at(), DateTime.add(Fixtures.at(), 86_400)] do
-      {:ok, _} =
-        Repo.transaction(fn ->
-          Mondek.NotificationActivation.lock!()
-          Mondek.Maintenance.lock!(:shared)
+      # Restrict the outage to the backlog assignment. The urgent report
+      # should never restore one of the interruptions partway through staging.
+      start = DateTime.add(Fixtures.at(), (wave - 1) * 100_000)
 
-          MonitoringLoss.reconcile_runner!(
-            Fixtures.control()["installation_id"],
-            at,
-            "10000000-0000-4000-8000-000000000003"
-          )
-        end)
+      for at <- [start, DateTime.add(start, 86_400)] do
+        {:ok, _} =
+          Repo.transaction(fn ->
+            Mondek.NotificationActivation.lock!()
+            Mondek.Maintenance.lock!(:shared)
+
+            MonitoringLoss.reconcile_runner!(
+              Fixtures.control()["installation_id"],
+              at,
+              "10000000-0000-4000-8000-000000000003"
+            )
+          end)
+      end
     end
 
-    [[@gaps]] = Repo.query!("SELECT count(*) FROM monitoring_interruptions").rows
+    total = events * @gaps
+    [[^total]] = Repo.query!("SELECT count(*) FROM monitoring_interruptions").rows
+
+    {:ok, ^events} = Mondek.NotificationComparison.tick()
 
     workers(0, fn ->
       started = now()
-      wait(fn -> Repo.exists?(Occurrence) end)
+
+      wait(
+        fn ->
+          Repo.exists?(Occurrence) and
+            Repo.aggregate(
+              from(j in Oban.Job,
+                where: j.worker == "Mondek.NotificationComparison" and j.state == "completed"
+              ),
+              :count
+            ) == events
+        end,
+        60_000
+      )
+
+      ^events =
+        Repo.aggregate(from(j in Oban.Job, where: j.queue == "monitoring_staging"), :count)
+
       urgent = probe(@peer, "readiness", "/peer")
 
       {deny_us, {:ok, "pending"}} =
@@ -501,15 +533,12 @@ defmodule NotificationRoutedProfile do
         fn ->
           Process.sleep(100)
 
-          Repo.exists?(
-            from j in Oban.Job,
-              where:
-                j.worker == "Mondek.NotificationStagingWorker" and j.state == "completed" and
-                  fragment(
-                    "?->>'event_id' IN (SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring')",
-                    j.args
-                  )
-          )
+          Repo.aggregate(
+            from(j in Oban.Job,
+              where: j.queue == "monitoring_staging" and j.state == "completed"
+            ),
+            :count
+          ) == events
         end,
         300_000
       )
@@ -517,14 +546,14 @@ defmodule NotificationRoutedProfile do
       count =
         Repo.aggregate(from(o in Occurrence, where: not is_nil(o.monitoring_incident_id)), :count)
 
-      expected = 2 * @gaps
+      expected = 2 * total
       ^expected = count
 
       elapsed = now() - started
 
       [[event]] =
         Repo.query!(
-          "SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring'"
+          "SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring' ORDER BY event_id LIMIT 1"
         ).rows
 
       ids =
@@ -575,7 +604,7 @@ defmodule NotificationRoutedProfile do
         revoke_ms: revoke_us / 1000,
         replay_ms: (now() - started - elapsed) / 1000,
         reused: length(reused),
-        interruptions: @gaps,
+        interruptions: total,
         messages: count,
         elapsed_ms: elapsed / 1000,
         urgent: urgent
