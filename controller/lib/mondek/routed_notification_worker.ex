@@ -33,58 +33,100 @@ defmodule Mondek.RoutedNotificationWorker do
 
   defp execute(%{args: %{"occurrence_id" => id}} = job) do
     case Repo.get(Occurrence, id) do
+      %Occurrence{status: "delivered"} ->
+        :ok
+
       %Occurrence{projection: %{}} = row ->
         class = NotificationQueues.delivery_class(row)
 
-        case NotificationTransactions.transaction(class, fn ->
-               current =
-                 Repo.one!(
-                   from o in Occurrence,
-                     where: o.obligation_id == ^row.obligation_id,
-                     order_by: [desc: o.message_version],
-                     limit: 1
-                 )
+        peers =
+          if job.args["mondek_hold_revision"],
+            do: [],
+            else: Mondek.NotificationEnvelope.candidates(row)
 
-               NotificationQualification.admit_routed(current.id, job)
-             end) do
-          {:ok, {:ok, {message, attempt, bytes}}} ->
-            result = NotificationDelivery.deliver_projection(message, bytes)
+        case peers do
+          [] ->
+            direct(job, row, class)
 
-            receipt = %{
-              "attempt" => attempt.id,
-              "class" => Atom.to_string(class),
-              "accepted" => accepted?(result),
-              "wait" => retry_after(result),
-              "message" => message.id
-            }
+          peers ->
+            case NotificationTransactions.transaction(class, fn ->
+                   with {:ok, envelope} <-
+                          NotificationQualification.admit_routed_group([row.id | peers]) do
+                     Mondek.NotificationEnvelope.bind!(envelope.id, job.id)
+                     {:ok, envelope}
+                   end
+                 end) do
+              {:ok, {:ok, envelope}} ->
+                result =
+                  NotificationDelivery.deliver_named(envelope.encoded)
 
-            finish(job, receipt)
+                finish(job, %{
+                  "group" => envelope.id,
+                  "class" => "routine",
+                  "accepted" => accepted?(result),
+                  "wait" => retry_after(result),
+                  "message" => row.id
+                })
 
-          {:ok, {:ok, {:held, seconds}}} ->
-            {:snooze, seconds}
+              {:error, :notification_lock_timeout} ->
+                {:snooze, 1}
 
-          {:ok, {:ok, result}} when result in [:busy, :blocked, :replaced] ->
-            {:snooze, if(result == :blocked, do: 30, else: 1)}
-
-          {:ok, {:ok, result}} when result in [:ended, :exhausted, :delivered, :expired] ->
-            :ok
-
-          {:error, reason}
-          when reason in [
-                 :notification_lock_timeout,
-                 :stale_job,
-                 :stale_notification_config,
-                 :inactive_route,
-                 :rollback
-               ] ->
-            {:snooze, 1}
-
-          _ ->
-            {:error, :admission_failed}
+              _ ->
+                direct(job, row, class)
+            end
         end
 
       _ ->
         :ok
+    end
+  end
+
+  defp direct(job, row, class) do
+    case NotificationTransactions.transaction(class, fn ->
+           current =
+             Repo.one!(
+               from o in Occurrence,
+                 where: o.obligation_id == ^row.obligation_id,
+                 order_by: [desc: o.message_version],
+                 limit: 1
+             )
+
+           NotificationQualification.admit_routed(current.id, job)
+         end) do
+      {:ok, {:ok, {message, attempt, bytes}}} ->
+        result = NotificationDelivery.deliver_projection(message, bytes)
+
+        receipt = %{
+          "attempt" => attempt.id,
+          "class" => Atom.to_string(class),
+          "accepted" => accepted?(result),
+          "wait" => retry_after(result),
+          "message" => message.id
+        }
+
+        finish(job, receipt)
+
+      {:ok, {:ok, {why, seconds}}} when why in [:held, :wait] ->
+        {:snooze, seconds}
+
+      {:ok, {:ok, result}} when result in [:busy, :blocked, :replaced] ->
+        {:snooze, if(result == :blocked, do: 30, else: 1)}
+
+      {:ok, {:ok, result}} when result in [:ended, :exhausted, :delivered, :expired] ->
+        :ok
+
+      {:error, reason}
+      when reason in [
+             :notification_lock_timeout,
+             :stale_job,
+             :stale_notification_config,
+             :inactive_route,
+             :rollback
+           ] ->
+        {:snooze, 1}
+
+      _ ->
+        {:error, :admission_failed}
     end
   end
 
@@ -95,7 +137,16 @@ defmodule Mondek.RoutedNotificationWorker do
     status = if receipt["accepted"], do: :accepted, else: :failed
 
     case NotificationTransactions.transaction(class, fn ->
-           NotificationQualification.finish(receipt["attempt"], status)
+           if receipt["group"] do
+             with {:ok, :ok} <- NotificationQualification.finish_group(receipt["group"], status) do
+               if status == :failed,
+                 do: Mondek.NotificationEnvelope.defer!(receipt["group"], receipt["wait"])
+
+               {:ok, :ok}
+             end
+           else
+             NotificationQualification.finish(receipt["attempt"], status)
+           end
          end) do
       {:ok, {:ok, :ok}} ->
         if status == :accepted do

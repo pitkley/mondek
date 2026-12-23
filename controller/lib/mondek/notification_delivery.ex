@@ -266,7 +266,8 @@ defmodule Mondek.NotificationDelivery do
     with {:ok, encoded} <- encode_projection(row, Jason.encode!(body)), do: deliver_named(encoded)
   end
 
-  defp deliver_named(row) do
+  @doc false
+  def deliver_named(row) do
     case route(row) do
       {:destination, _} -> deliver(row)
       _ -> {:error, :configuration_unavailable}
@@ -285,7 +286,9 @@ defmodule Mondek.NotificationDelivery do
         template -> Mondek.NotificationTemplate.render!(template, document(row, address, bytes))
       end
 
-    {:ok, put_in(row.payload["webhook_delivery"]["body"], rendered)}
+    if byte_size(rendered) <= @max_projection,
+      do: {:ok, put_in(row.payload["webhook_delivery"]["body"], rendered)},
+      else: {:error, :projection_too_large}
   rescue
     ArgumentError -> {:error, :webhook_template_failed}
   end
