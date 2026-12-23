@@ -481,6 +481,9 @@ defmodule Mondek.CorrelationDelivery do
                 not Mondek.NotificationDelivery.available?(b) ->
               :delivery_disabled
 
+            not Mondek.NotificationLegacyAdmission.allowed?(b) ->
+              {:blocked, 30}
+
             true ->
               Enum.each(rs, fn r ->
                 cr = Repo.get!(CorrelationCredit, r.occurrence_id)
@@ -577,6 +580,9 @@ defmodule Mondek.CorrelationDelivery do
         b.terminal_attempts >= 3 ->
           CaseControls.change_row(b, %{terminal_status: "exhausted"})
           :done
+
+        not Mondek.NotificationLegacyAdmission.allowed?(b) ->
+          {:blocked, 30}
 
         true ->
           payload =

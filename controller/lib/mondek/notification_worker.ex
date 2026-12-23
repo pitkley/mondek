@@ -164,6 +164,12 @@ defmodule Mondek.NotificationWorker do
           {occurrence, eligibility}
         end
 
+      eligibility =
+        if eligibility == :eligible and
+             not Mondek.NotificationLegacyAdmission.allowed?(occurrence),
+           do: {:gated, ["legacy_disclosure"], DateTime.add(at, 30)},
+           else: eligibility
+
       {reasons, due} =
         case eligibility do
           {:gated, gates, until} -> {gates, until}
