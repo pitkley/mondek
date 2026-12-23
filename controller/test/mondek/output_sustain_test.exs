@@ -589,37 +589,114 @@ defmodule Mondek.OutputSustainTest do
     )
   end
 
-  @tag :tmp_dir
-  test "qualification leaves the original deferred boundary with its native owner", %{
-    tmp_dir: dir
-  } do
-    Mondek.NotificationFanout.configure(dir)
+  defp deferred_project(dir) do
+    Mondek.NotificationFanout.configure(dir, "https://example.invalid", ~w(a b c d))
     Mondek.NotificationPolicyFixture.reset!()
     on_exit(&Mondek.NotificationPolicyFixture.reset!/0)
+    runner = control()["installation_id"]
 
     manifest = %{
       "version" => 1,
-      "recipients" => [%{"id" => "ops", "destinations" => ["a"], "fallback" => "a"}],
-      "operator" => %{"recipient" => "ops", "destination" => "a"},
+      "operator" => %{"recipient" => "ops", "destination" => "c"},
+      "defaults" => %{"warn" => "routine", "crit" => "routine"},
+      "recipients" => [%{"id" => "ops", "destinations" => ~w(c d), "fallback" => "c"}],
       "mappings" => [
         %{
           "id" => "link",
           "recipient" => "ops",
-          "match" => %{
-            "kind" => "health",
-            "runner_id" => control()["installation_id"],
-            "source_id" => "network"
-          }
+          "match" => %{"kind" => "health", "runner_id" => runner, "source_id" => "network"}
+        },
+        %{
+          "id" => "runner",
+          "recipient" => "ops",
+          "match" => %{"kind" => "runner", "runner_id" => runner}
         }
       ],
-      "routes" => []
+      "routes" => [
+        %{
+          "id" => "primary",
+          "recipient" => "ops",
+          "priority" => 1,
+          "match" => %{"kind" => "health"},
+          "destinations" => ["c"]
+        }
+      ]
     }
 
-    assert {:ok, preview} = Mondek.NotificationProjectPreview.review(%{"manifest" => manifest})
+    install_policy(manifest, 0)
+    manifest
+  end
 
-    assert {:ok, 1} =
-             Mondek.NotificationPolicy.install(manifest, preview.review_token, 0, "operator")
+  defp install_policy(manifest, revision) do
+    assert {:ok, %{valid: true} = preview} =
+             Mondek.NotificationProjectPreview.review(%{"manifest" => manifest})
 
+    assert {:ok, next} =
+             Mondek.NotificationPolicy.install(
+               manifest,
+               preview.review_token,
+               revision,
+               "operator"
+             )
+
+    assert next == revision + 1
+  end
+
+  defp staged_boundary(id) do
+    [[event]] =
+      Repo.query!(
+        "SELECT event_id::text FROM notification_decision_work WHERE evidence#>>'{boundary,deferred_event_id}'=$1",
+        [id]
+      ).rows
+
+    assert {:ok, staged} = Mondek.NotificationQualification.stage(event)
+
+    for row <- Enum.sort_by(staged, & &1.destination) do
+      assert {:ok, {_, attempt, bytes}} = Mondek.NotificationQualification.admit(row.id)
+      assert {:ok, _} = Mondek.NotificationQualification.finish(attempt.id, :accepted)
+      {row.destination, Jason.decode!(bytes)}
+    end
+  end
+
+  @tag :tmp_dir
+  test "a named deferred start keeps the prior route while the new failure takes the new route",
+       %{tmp_dir: dir} do
+    manifest = deferred_project(dir)
+    assignment = defer_start()
+    id = Repo.one!(ResultStream).flap_delivery["deferred_event_id"]
+    assert {:ok, []} = Mondek.NotificationQualification.stage(id)
+    install_policy(put_in(manifest, ["routes", Access.at(0), "destinations"], ["d"]), 1)
+    assert qualified_notices(assignment, 10) != []
+
+    assert [
+             {"webhook:c", %{"kind" => "flapping_started", "flap_event" => "started"}},
+             {"webhook:d", %{"kind" => "firing", "flap_event" => "active"}}
+           ] = staged_boundary(id)
+  end
+
+  @tag :tmp_dir
+  test "an unchanged failure keeps its deferred end only on the boundary route", %{tmp_dir: dir} do
+    manifest = deferred_project(dir)
+    assignment = defer_start()
+
+    for {second, health} <- [{10, "CRIT"}, {11, "WARN"}, {3700, "CRIT"}, {3701, "CRIT"}] do
+      assert disposition(send_result(assignment, second + 1, second, health)) == "current"
+    end
+
+    state = Repo.one!(ResultStream).flap_delivery
+    assert state["deferred"] == "ended"
+    install_policy(put_in(manifest, ["routes", Access.at(0), "destinations"], ["d"]), 1)
+    assert disposition(send_result(assignment, 3703, 3702, "WARN")) == "current"
+
+    assert [{"webhook:c", %{"kind" => "flapping_ended", "flap_event" => "ended"}}] =
+             staged_boundary(state["deferred_event_id"])
+  end
+
+  @tag :tmp_dir
+  test "qualification leaves the original deferred boundary with its native owner", %{
+    tmp_dir: dir
+  } do
+    deferred_project(dir)
     assignment = defer_start()
     id = Repo.one!(ResultStream).flap_delivery["deferred_event_id"]
     assert qualified_notices(assignment, 10) != []
@@ -643,6 +720,8 @@ defmodule Mondek.OutputSustainTest do
                %{actions: [%{"status" => "not_compared", "reason" => "deferred_flap_boundary"}]}
              ]
            } = Mondek.NotificationComparison.report(id)
+
+    assert [{"webhook:c", %{"kind" => "firing", "flap_event" => "started"}}] = staged_boundary(id)
   end
 
   @tag :tmp_dir
