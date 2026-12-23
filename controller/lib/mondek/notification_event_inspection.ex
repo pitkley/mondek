@@ -35,6 +35,10 @@ defmodule Mondek.NotificationEventInspection do
                     AND n.position IS NOT NULL
                     AND n.gap_id=CASE WHEN f.reason='coalesced' THEN f.native_id::uuid END)))
             GROUP BY m.occurrence_id,f.event_id,e.inserted_at
+            UNION ALL
+            SELECT o.id,e.id,e.inserted_at,true
+            FROM occurrences o JOIN notification_events e ON e.id=(o.projection->>'event')::uuid
+            WHERE o.id=ANY($1::uuid[]) AND o.projection IS NOT NULL
           ), ranked AS (
             SELECT *,row_number() OVER (PARTITION BY occurrence_id ORDER BY own DESC,inserted_at,event_id) AS position
             FROM linked
