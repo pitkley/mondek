@@ -189,9 +189,48 @@ defmodule MondekWeb.Router do
     get "/runners", API.V1.RunnersController, :runners
     get "/runners/:id", API.V1.RunnersController, :runner
 
+    post "/notification-project/review-release",
+         API.V1.NotificationsController,
+         :notification_project_review_release, log: false
+
+    post "/notification-project/release",
+         API.V1.NotificationsController,
+         :notification_project_release, log: false
+
     post "/notification-project/preview",
          API.V1.NotificationsController,
          :notification_project_preview, log: false
+
+    post "/notification-project/apply",
+         API.V1.NotificationsController,
+         :notification_project_apply, log: false
+
+    post "/notification-project/review-removal",
+         API.V1.NotificationsController,
+         :notification_project_review_removal, log: false
+
+    post "/notification-project/remove",
+         API.V1.NotificationsController,
+         :notification_project_remove, log: false
+
+    post "/notification-project/deny", API.V1.NotificationsController, :notification_project_deny,
+      log: false
+
+    post "/notification-project/review-restore",
+         API.V1.NotificationsController,
+         :notification_project_review_restore, log: false
+
+    post "/notification-project/restore",
+         API.V1.NotificationsController,
+         :notification_project_restore, log: false
+
+    post "/notification-project/review-replacement",
+         API.V1.NotificationsController,
+         :notification_project_review_replacement, log: false
+
+    post "/notification-project/replace",
+         API.V1.NotificationsController,
+         :notification_project_replace, log: false
 
     get "/notifications", API.V1.NotificationsController, :notifications
     get "/notifications/:id", API.V1.NotificationsController, :notification

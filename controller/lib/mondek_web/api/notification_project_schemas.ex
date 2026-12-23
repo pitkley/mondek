@@ -10,7 +10,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
     %OpenApiSpex.Schema{oneOf: [output, S.string()]}
   end
 
-  def request do
+  def manifest do
     names = S.array(S.string())
 
     recipient =
@@ -27,24 +27,30 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
     route =
       Map.merge(mapping, %{priority: S.integer(), destinations: names, protected: S.boolean()})
 
-    manifest =
-      S.record(
-        %{
-          version: S.integer(),
-          defaults: S.object(),
-          overrides: S.array(S.object()),
-          loss_overrides: S.array(S.object()),
-          recipients: S.array(recipient),
-          operator: operator,
-          intentional_blocks: S.array(block_selector()),
-          mappings: S.array(S.record(mapping, [:id, :recipient, :match])),
-          routes: S.array(S.record(route, ~w(id recipient priority match destinations)a))
-        },
-        ~w(version recipients operator mappings routes)a
-      )
-
     S.record(
-      %{manifest: manifest, page: S.integer(), work_page: S.integer(), review_token: S.string()},
+      %{
+        version: S.integer(),
+        defaults: S.object(),
+        overrides: S.array(S.object()),
+        loss_overrides: S.array(S.object()),
+        recipients: S.array(recipient),
+        operator: operator,
+        intentional_blocks: S.array(block_selector()),
+        mappings: S.array(S.record(mapping, [:id, :recipient, :match])),
+        routes: S.array(S.record(route, ~w(id recipient priority match destinations)a))
+      },
+      ~w(version recipients operator mappings routes)a
+    )
+  end
+
+  def request do
+    S.record(
+      %{
+        manifest: manifest(),
+        page: S.integer(),
+        work_page: S.integer(),
+        review_token: S.string()
+      },
       [:manifest]
     )
   end
@@ -125,6 +131,28 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
         mounted_status: S.string(),
         changed_destinations: names,
         operator_notice: S.object(),
+        capacity: S.record(%{reserve: names, release: names, deny_first: names}),
+        live: S.boolean(),
+        missed:
+          S.array(
+            S.record(%{
+              event: S.string(),
+              fact: S.string(),
+              recipient: S.string(),
+              reason: S.string(),
+              immediate: S.boolean()
+            })
+          ),
+        routing_health:
+          S.nullable(
+            S.record(%{
+              status: S.string(),
+              count: S.integer(),
+              attempts: S.integer(),
+              last_sent: S.nullable(S.integer()),
+              due: S.nullable(S.integer())
+            })
+          ),
         transitions: S.object(),
         existing_work: S.object(),
         page: S.integer(),
