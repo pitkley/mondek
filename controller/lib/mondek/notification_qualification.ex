@@ -69,11 +69,10 @@ defmodule Mondek.NotificationQualification do
              NotificationActivation.lock!()
              Maintenance.lock!(:shared)
              Correlations.lock!(:shared)
-             {event, fact, legacy} = Mondek.NotificationAdoption.prepare!(item)
+             {event, fact} = Mondek.NotificationAdoption.prepare!(item)
 
              case release_event(%{item | "fact" => fact}, actor, event) do
-               {:ok, %{status: "reserved", id: id} = result} ->
-                 Mondek.NotificationAdoption.settle!(legacy, Repo.get!(Occurrence, id))
+               {:ok, %{status: "reserved"} = result} ->
                  result
 
                {:ok, result} ->
@@ -173,6 +172,7 @@ defmodule Mondek.NotificationQualification do
                 true -> status
               end
 
+            if row, do: Mondek.NotificationAdoption.settle!(row)
             NotificationMisses.record(c, item, actor, outcome, row, choices)
           end
       end

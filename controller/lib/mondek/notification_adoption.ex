@@ -130,15 +130,36 @@ defmodule Mondek.NotificationAdoption do
              Mondek.NotificationEligibility.individual(o, i, assignment, at, :load) != :superseded,
            do: Repo.rollback(:not_pending)
 
-    unless is_binary(i.latest_failure_observation_id), do: Repo.rollback(:unknown_provenance)
-    fact = "observation:" <> i.latest_failure_observation_id
+    key = "adopt:#{i.id}:#{i.attention_revision}"
+
+    case Repo.query!(
+           "SELECT id::text FROM notification_events WHERE kind='individual' AND owner_id=$1 AND replay_key=$2",
+           [Ecto.UUID.dump!(i.stream_id), key]
+         ).rows do
+      [[event]] ->
+        case Repo.query!(
+               "SELECT fact FROM notification_route_misses WHERE event_id=$1 AND recipient='*' AND NOT closed",
+               [Ecto.UUID.dump!(event)]
+             ).rows do
+          [[fact]] -> {event, fact}
+          [] -> Repo.rollback(:not_pending)
+        end
+
+      [] ->
+        create!(i, o, key, at)
+    end
+  end
+
+  defp create!(i, o, key, at) do
+    unless is_binary(o.payload["observation_id"]), do: Repo.rollback(:unknown_provenance)
+    fact = "observation:" <> o.payload["observation_id"]
     target = NotificationDelivery.active_target()
 
     event =
       NotificationEvent.record!(
         "individual",
         i.stream_id,
-        "adopt:" <> id,
+        key,
         at,
         [{target, :skipped, "routed", fact, nil}],
         %{incident: i, kind: o.kind, event: nil, mode: nil, deferred: nil}
@@ -151,13 +172,34 @@ defmodule Mondek.NotificationAdoption do
       [Ecto.UUID.dump!(event), fact]
     )
 
-    {event, fact, o}
+    {event, fact}
   end
 
-  def settle!(legacy, row) do
-    # A grant to another endpoint does not settle this receiver's debt.
-    if NotificationOwnership.key(legacy) == row.projection["endpoint"] do
-      Monitoring.change(legacy, %{status: "superseded"})
+  # Both the legacy row and the missed-event confirmation can reach
+  # here. Only retire work covered by this exact physical endpoint.
+  def settle!(%Occurrence{incident_id: id} = row) when not is_nil(id) do
+    rows =
+      Repo.all(
+        from o in Occurrence,
+          where:
+            is_nil(o.projection) and o.incident_id == ^id and
+              o.attention_revision == ^row.attention_revision and
+              o.kind in ["firing", "update"] and o.status == "pending",
+          order_by: o.id,
+          lock: "FOR UPDATE"
+      )
+
+    for o <- rows, NotificationOwnership.key(o) == row.projection["endpoint"] do
+      if NotificationObligation.attempted?(o.id) or
+           Repo.exists?(
+             from r in Mondek.CorrelationReservation,
+               where: r.occurrence_id == ^o.id and r.status == "reserved"
+           ),
+         do: Repo.rollback(:not_pending)
+
+      Monitoring.change(o, %{status: "superseded"})
     end
   end
+
+  def settle!(_), do: :ok
 end
