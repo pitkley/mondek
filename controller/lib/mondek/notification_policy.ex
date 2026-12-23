@@ -327,7 +327,11 @@ defmodule Mondek.NotificationPolicy do
      JOIN occurrences terminal ON terminal.obligation_id=debt.id
      WHERE debt.owner_kind=n.owner_kind AND debt.owner_id=n.owner_id
        AND debt.destination_identity=n.destination_identity AND debt.recipient=n.recipient
-       AND debt.purpose='closure' AND terminal.status IN ('delivered','expired')
+       AND debt.purpose='closure' AND (terminal.status IN ('delivered','expired')
+         OR (terminal.status='superseded' AND EXISTS (
+           SELECT FROM notification_exhaustion_actions audit
+           WHERE audit.occurrence_id=terminal.id AND audit.action='abandon'
+         )))
        AND debt.evidence_key=CASE WHEN n.owner_kind='monitoring'
          THEN n.evidence_key WHEN n.owner_kind='condition' AND o.projection->>'cycle' IS NOT NULL
          THEN 'closure/'||(o.projection->>'cycle') ELSE 'closure' END

@@ -170,6 +170,42 @@ defmodule Mondek.NotificationQualification do
     end)
   end
 
+  @doc false
+  def with_exhausted(id, action, fun) do
+    message(id, fn c ->
+      o = c.row
+      p = o.projection
+
+      unless c.live and NotificationPolicy.live?(p["revision"]),
+        do: Repo.rollback(:inactive_route)
+
+      unless o.status == "exhausted" and NotificationObligation.current?(o) and not accepted?(o),
+        do: Repo.rollback(:not_exhausted)
+
+      if in_flight?(o, c.at) or
+           Repo.exists?(
+             from r in Mondek.CorrelationReservation,
+               where: r.occurrence_id == ^id and r.status == "reserved"
+           ),
+         do: Repo.rollback(:delivery_in_progress)
+
+      if action == "retry" do
+        unless not NotificationDelivery.expired?(o, c.at) and
+                 candidate(c) == {:ok, p} and
+                 NotificationProjection.permitted?(
+                   p["manifest"],
+                   c.active,
+                   p["recipient"],
+                   c.denied
+                 ) and
+                 NotificationProjection.matches?(p["manifest"], p["body"]),
+               do: Repo.rollback(:not_retryable)
+      end
+
+      fun.(o, c.current.revision, {c.id, review_revisions(c), o.transport_expires_at})
+    end)
+  end
+
   defp message(id, fun) do
     case Repo.get(Occurrence, id) do
       %Occurrence{projection: %{"event" => event}} -> transaction(event, id, fun)
@@ -1344,10 +1380,19 @@ defmodule Mondek.NotificationQualification do
       Repo.all(
         from o in Occurrence,
           where:
-            not is_nil(o.projection) and not is_nil(o.transport_expires_at) and
-              o.status in ~w(pending retrying delivering expired),
+            not is_nil(o.projection) and
+              (o.status == "exhausted" or
+                 (not is_nil(o.transport_expires_at) and
+                    o.status in ~w(pending retrying delivering expired))),
           order_by: o.id,
-          select: %{id: o.id, status: o.status, deadline: o.transport_expires_at}
+          select: %{
+            id: o.id,
+            status: o.status,
+            deadline: o.transport_expires_at,
+            recipient: fragment("?->>'recipient'", o.projection),
+            destination: fragment("?->>'destination'", o.projection),
+            fact: fragment("?->>'fact'", o.projection)
+          }
       )
   end
 end
