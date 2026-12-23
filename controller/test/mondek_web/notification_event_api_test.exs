@@ -27,6 +27,7 @@ defmodule MondekWeb.NotificationEventAPITest do
     assert Map.fetch!(occurrence, "attention_revision") == second.attention_revision
     assert occurrence["destination_id"] == "b"
     assert [event] = occurrence["delivery_events"]
+    refute Map.has_key?(event, "comparison")
     assert %{"total" => 2, "delivered" => 1, "summary" => "1 of 2 delivered · 1 retrying"} = event
 
     assert [
@@ -52,6 +53,120 @@ defmodule MondekWeb.NotificationEventAPITest do
       assert length(rows) == 2
       for row <- rows, do: assert(row["delivery_events"] == [summary])
     end
+  end
+
+  @tag :tmp_dir
+  test "operator comparison separates choices from grants, holds and actual receipts", %{
+    tmp_dir: dir
+  } do
+    Mondek.NotificationFanout.configure(dir)
+    connect()
+    Mondek.NotificationComparisonFixture.install!()
+    ingest(measurement("CRIT"))
+    notice = Repo.get_by!(Occurrence, destination: "webhook:a")
+    path = "/notifications/#{notice.id}"
+
+    assert [%{"comparison" => %{"status" => "pending", "recipients" => []}}] =
+             read(path)["occurrence"]["delivery_events"]
+
+    Mondek.NotificationComparisonFixture.compare!()
+    [event] = read(path)["occurrence"]["delivery_events"]
+
+    assert %{
+             "total" => 2,
+             "delivered" => 0,
+             "comparison" => %{
+               "policy_revision" => 1,
+               "checked_revision" => 1,
+               "status" => "compared",
+               "recipients" => [ops, support]
+             }
+           } = event
+
+    assert %{
+             "recipient" => "ops",
+             "groups" => [
+               %{"fact_count" => 1, "choice" => choice, "result" => %{"status" => "direct"}}
+             ]
+           } = ops
+
+    assert %{
+             "urgency" => "immediate",
+             "origin" => "installation_default",
+             "rule_id" => "ops-page",
+             "destinations" => ["a"]
+           } = choice
+
+    assert %{"recipient" => "support", "groups" => [%{"choice" => %{"destinations" => ["b"]}}]} =
+             support
+
+    assert {:ok, "pending"} =
+             Mondek.NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "operator")
+
+    assert {:ok, _} =
+             reviewed_acknowledgement_fixture(notice.incident_id, 600, "Hold", DateTime.utc_now())
+
+    Mondek.NotificationComparisonFixture.compare!()
+    [after_hold] = read(path)["occurrence"]["delivery_events"]
+
+    assert %{
+             "total" => 2,
+             "delivered" => 0,
+             "comparison" => %{
+               "recipients" => [
+                 %{
+                   "recipient" => "ops",
+                   "groups" => [
+                     %{
+                       "choice" => ^choice,
+                       "result" => %{"status" => "blocked", "reason" => "no_current_grant"}
+                     }
+                   ]
+                 },
+                 %{
+                   "recipient" => "support",
+                   "gates" => ["acknowledgement"],
+                   "groups" => [%{"result" => %{"status" => "held", "destinations" => []}}]
+                 }
+               ]
+             }
+           } = after_hold
+
+    for path <- [
+          "/notifications?notification_status=all",
+          "/results/#{notice.payload["stream_id"]}/inspection",
+          "/incidents/health/#{notice.incident_id}"
+        ],
+        row <- read(path)["occurrences"] do
+      assert row["delivery_events"] == [Map.delete(after_hold, "destinations")]
+    end
+  end
+
+  @tag :tmp_dir
+  test "recovery events carry a typed native outcome without inventing a route", %{tmp_dir: dir} do
+    Mondek.NotificationFanout.configure(dir)
+    connect()
+    Mondek.NotificationComparisonFixture.install!()
+    ingest(measurement("CRIT"))
+
+    for notice <- Repo.all(Occurrence),
+        do: Mondek.NotificationWorker.begin_attempt(notice.id, at())
+
+    ingest(measurement("OK", 2))
+    Mondek.NotificationComparisonFixture.compare!()
+    recovery = Repo.get_by!(Occurrence, destination: "webhook:a", kind: "resolved")
+
+    assert [%{"comparison" => %{"status" => "not_compared", "recipients" => recipients}}] =
+             read("/notifications/#{recovery.id}")["occurrence"]["delivery_events"]
+
+    assert length(recipients) == 2
+
+    for row <- recipients,
+        do:
+          assert(
+            [%{"choice" => nil, "result" => %{"status" => "not_compared", "destinations" => []}}] =
+              row["groups"]
+          )
   end
 
   defp read(path) do

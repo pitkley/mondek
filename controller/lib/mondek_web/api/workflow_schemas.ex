@@ -271,9 +271,57 @@ defmodule MondekWeb.API.WorkflowSchemas do
             summary: S.string(),
             total: S.integer(),
             delivered: S.integer(),
-            destinations: S.array(S.ref("NotificationDestination"))
+            destinations: S.array(S.ref("NotificationDestination")),
+            comparison: S.ref("NotificationComparison")
           },
           [:id, :summary, :total, :delivered]
+        ),
+      "NotificationComparison" =>
+        S.record(
+          %{
+            policy_revision: S.integer(),
+            checked_revision: n(S.integer()),
+            evaluated_at: S.time(),
+            status: S.enum(~w(pending historical compared not_compared)),
+            reason: n(S.string()),
+            recipients:
+              S.array(
+                S.record(
+                  %{
+                    recipient: S.string(),
+                    gates: S.array(S.string()),
+                    more_groups: S.boolean(),
+                    groups:
+                      S.array(
+                        S.record(
+                          %{
+                            fact_count: S.integer(),
+                            choice: n(S.ref("NotificationComparisonRoute")),
+                            result: S.ref("NotificationComparisonRoute")
+                          },
+                          [:fact_count, :choice, :result]
+                        )
+                      )
+                  },
+                  [:recipient, :gates, :groups, :more_groups]
+                )
+              )
+          },
+          [:policy_revision, :status, :recipients]
+        ),
+      "NotificationComparisonRoute" =>
+        S.record(
+          %{
+            urgency: n(S.enum(~w(unspecified routine immediate))),
+            origin: n(S.string()),
+            rule_id: n(S.string()),
+            override_id: n(S.string()),
+            status: S.enum(~w(direct held blocked ended not_compared)),
+            reason: n(S.string()),
+            protected: S.boolean(),
+            destinations: S.array(S.string())
+          },
+          [:status, :destinations]
         ),
       "NotificationDestination" =>
         S.record(

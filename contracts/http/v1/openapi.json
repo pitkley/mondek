@@ -2001,6 +2001,97 @@
         ],
         "type": "object"
       },
+      "NotificationComparison": {
+        "additionalProperties": false,
+        "properties": {
+          "checked_revision": {
+            "nullable": true,
+            "type": "integer"
+          },
+          "evaluated_at": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "policy_revision": {
+            "type": "integer"
+          },
+          "reason": {
+            "nullable": true,
+            "type": "string"
+          },
+          "recipients": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "gates": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "groups": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "choice": {
+                        "allOf": [
+                          {
+                            "$ref": "#/components/schemas/NotificationComparisonRoute"
+                          }
+                        ],
+                        "nullable": true
+                      },
+                      "fact_count": {
+                        "type": "integer"
+                      },
+                      "result": {
+                        "$ref": "#/components/schemas/NotificationComparisonRoute"
+                      }
+                    },
+                    "required": [
+                      "fact_count",
+                      "choice",
+                      "result"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "more_groups": {
+                  "type": "boolean"
+                },
+                "recipient": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "recipient",
+                "gates",
+                "groups",
+                "more_groups"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "historical",
+              "compared",
+              "not_compared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_revision",
+          "status",
+          "recipients"
+        ],
+        "type": "object"
+      },
       "NotificationDestination": {
         "additionalProperties": false,
         "properties": {
@@ -5376,6 +5467,60 @@
         ],
         "type": "object"
       },
+      "NotificationComparisonRoute": {
+        "additionalProperties": false,
+        "properties": {
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "origin": {
+            "nullable": true,
+            "type": "string"
+          },
+          "override_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "protected": {
+            "type": "boolean"
+          },
+          "reason": {
+            "nullable": true,
+            "type": "string"
+          },
+          "rule_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "direct",
+              "held",
+              "blocked",
+              "ended",
+              "not_compared"
+            ],
+            "type": "string"
+          },
+          "urgency": {
+            "enum": [
+              "unspecified",
+              "routine",
+              "immediate"
+            ],
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "destinations"
+        ],
+        "type": "object"
+      },
       "NotificationMessage": {
         "additionalProperties": false,
         "properties": {
@@ -5898,6 +6043,9 @@
       "NotificationEvent": {
         "additionalProperties": false,
         "properties": {
+          "comparison": {
+            "$ref": "#/components/schemas/NotificationComparison"
+          },
           "delivered": {
             "type": "integer"
           },
