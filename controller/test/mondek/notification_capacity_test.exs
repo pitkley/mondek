@@ -10,6 +10,7 @@ defmodule Mondek.NotificationCapacityTest do
     NotificationPolicy,
     NotificationProject,
     NotificationProjectPreview,
+    NotificationQualification,
     NotificationQueues,
     NotificationRestrictions,
     NotificationTransactions
@@ -85,6 +86,82 @@ defmodule Mondek.NotificationCapacityTest do
     refute NotificationPolicy.live?()
     assert NotificationPolicy.ever_live?()
     refute NotificationTransactions.status().reserved
+  end
+
+  test "live removal rechecks open coverage and terminal debt, including the staging gaps", %{
+    pages: pages
+  } do
+    connect()
+    assert {:ok, 2} = install(pages)
+    assert {:ok, review} = NotificationPolicy.review_removal()
+    remove = fn -> NotificationPolicy.remove(review.review_token, 2, "ops", live: true) end
+    assert disposition(ingest(measurement("CRIT"))) == "current"
+    assert {:error, :outstanding_endpoint} = remove.()
+    [[event]] = Repo.query!("SELECT event_id::text FROM notification_decision_work").rows
+    assert {:ok, [a, b]} = NotificationQualification.stage(event)
+    accept(a)
+    accept(b)
+    assert {:error, :outstanding_endpoint} = remove.()
+    ingest(measurement("OK", 2))
+    assert {:error, :outstanding_endpoint} = remove.()
+    assert {:ok, [close_a, close_b]} = NotificationQualification.stage(event)
+    accept(close_a)
+    assert {:error, :outstanding_endpoint} = remove.()
+    accept(close_b)
+    assert {:ok, 3} = remove.()
+  end
+
+  defp accept(row) do
+    assert {:ok, {_, attempt, _}} = NotificationQualification.admit_routed(row.id)
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+  end
+
+  test "a live capture after the owner scan fences a drifting removal", %{pages: pages} do
+    connect()
+    assert {:ok, 2} = install(pages)
+    assert {:ok, review} = NotificationPolicy.review_removal()
+
+    :ok =
+      :telemetry.attach(
+        __MODULE__,
+        [:mondek, :repo, :query],
+        &__MODULE__.pause_coverage/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(__MODULE__) end)
+
+    task =
+      Task.async(fn -> NotificationPolicy.remove(review.review_token, 2, "ops", live: true) end)
+
+    assert_receive {:inspected, pid}, 2000
+    assert disposition(ingest(measurement("CRIT"))) == "current"
+    send(pid, :resume)
+    assert {:error, :stale_review} = Task.await(task)
+    assert NotificationPolicy.live?()
+    assert NotificationTransactions.status().reserved
+  end
+
+  def pause_coverage(_, _, %{query: query}, parent) do
+    if String.contains?(query, "WITH owners(kind, owner_id, incident_id)") do
+      send(parent, {:inspected, self()})
+
+      receive do
+        :resume -> :ok
+      after
+        5000 -> :ok
+      end
+    end
+  end
+
+  test "legacy open coverage alone permits reviewed rollback", %{pages: pages} do
+    connect()
+    ingest(measurement("CRIT"))
+    assert Repo.aggregate(Occurrence, :count) == 2
+    assert {:ok, 2} = install(pages)
+    assert {:ok, review} = NotificationPolicy.review_removal()
+    assert {:ok, 3} = NotificationPolicy.remove(review.review_token, 2, "ops", live: true)
+    assert Repo.aggregate(Occurrence, :count) == 2
   end
 
   test "a single permit blocks an addition but supports an existing split on restart", %{
