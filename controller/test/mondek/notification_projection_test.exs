@@ -97,6 +97,25 @@ defmodule Mondek.NotificationProjectionTest do
              NotificationProjection.recovery(manifest, policy(), "other", %{})
   end
 
+  test "terminal scope unites attempted contributors and never borrows a revoked fact ID" do
+    {_, private} = project(%{@fact | "id" => "secret-fact", "supporters" => [@second]})
+    {_, public} = project(%{@fact | "supporters" => [@first]})
+    attempts = [private, public, public]
+
+    assert {:ok, %{"count" => 2}, _} =
+             NotificationProjection.recovery(attempts, policy(), "ops", %{})
+
+    assert {:ok, visible, manifest} =
+             NotificationProjection.recovery(attempts, policy(@public), "ops", %{})
+
+    assert visible["count"] == 1
+    refute NotificationProjection.body(visible) =~ "secret"
+    assert NotificationProjection.permitted?(manifest, policy(@public), "ops", %{})
+
+    assert {:error, :unknown_provenance} =
+             NotificationProjection.recovery([public, %{}], policy(), "ops", %{})
+  end
+
   test "an impact and a severity change are visible once per actual contributor at the flap boundary" do
     fact = %{
       @fact

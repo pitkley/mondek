@@ -91,16 +91,28 @@ defmodule Mondek.NotificationProjection do
 
   @doc "Construct a new terminal document from only still-authorized attempted scope."
   def recovery(manifest, project, recipient, restrictions, purpose \\ "resolved") do
-    if purpose in @terminal and valid?(manifest, recipient) do
-      case Enum.filter(manifest["contributors"], &allowed?(&1, project, recipient, restrictions)) do
+    attempts = List.wrap(manifest)
+
+    if purpose in @terminal and attempts != [] and Enum.all?(attempts, &valid?(&1, recipient)) do
+      # More than one attempted fact can owe the same receiver one closure.
+      # Take the representative fact ID from a currently visible attempt.
+      visible =
+        for attempt <- attempts,
+            source <- attempt["contributors"],
+            allowed?(source, project, recipient, restrictions),
+            do: {attempt, source}
+
+      case visible do
         [] ->
           {:error, :no_current_grant}
 
-        visible ->
+        [{first, _} | _] ->
+          sources = visible |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.sort_by(& &1["id"])
+
           freeze(%{
-            manifest
+            first
             | "purpose" => purpose,
-              "contributors" => visible,
+              "contributors" => sources,
               "impacts" => [],
               "flap_event" => nil,
               "urgency" => nil,
