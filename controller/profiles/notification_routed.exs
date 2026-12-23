@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs 2 10
 # Arguments: endpoint slots (2 or 3) and offered reports per second (10 or 40),
+# --outage routine|immediate|changing 10|40 for a 5,000-output loss and dispatch timings,
 # --urgent-loss 10|40 during a 5,000-interruption outage with Routine workers,
 # --groups [5000|retry] for receiver counts across opening and withdrawal,
 # --stage for a 5,000-interruption two-destination staging probe, or
@@ -16,8 +17,8 @@ defmodule NotificationRoutedProfile do
 
   The first wave of Routine calls stays busy for ten seconds. Measure the
   oldest queued job at the next arrival, then release the remaining calls
-  immediately and verify every receipt. The outage mode runs staging and
-  Immediate producers only to isolate staging cost from Routine transport.
+  immediately and verify every receipt. The --stage mode disables Routine
+  transport. The --outage modes run both producers and track lock times.
   """
   import Ecto.Query
 
@@ -37,6 +38,7 @@ defmodule NotificationRoutedProfile do
 
   @backlog 40
   @gaps 5000
+  @withdrawable 60
   @peer "10000000-0000-4000-8000-000000000002"
 
   def init(owner), do: owner
@@ -56,10 +58,15 @@ defmodule NotificationRoutedProfile do
       )
     end
 
+    if hd(System.argv()) == "--outage" and
+         get_in(doc, ["members", Access.at(0), "kind"]) == "interruption" do
+      send(owner, {:opening, conn.request_path, id, doc["count"], now()})
+    end
+
     urgency = doc["urgency"] || get_in(doc, ["members", Access.at(0), "urgency"])
     send(owner, {urgency, self(), conn.request_path, id, now()})
 
-    if urgency == "routine" and hd(System.argv()) not in ["--groups", "--urgent-loss"] do
+    if urgency == "routine" and hd(System.argv()) not in ["--groups", "--urgent-loss", "--outage"] do
       receive do
         :release -> :ok
       after
@@ -135,6 +142,10 @@ defmodule NotificationRoutedProfile do
           ["--urgent-loss", rate] when rate in ["10", "40"] ->
             urgent_loss(loss, String.to_integer(rate))
 
+          ["--outage", kind, rate]
+          when kind in ["routine", "immediate", "changing"] and rate in ["10", "40"] ->
+            outage(kind, String.to_integer(rate))
+
           ["--stage"] ->
             stage(1)
 
@@ -187,6 +198,9 @@ defmodule NotificationRoutedProfile do
 
     loss = %{"kind" => "runner", "runner_id" => runner}
 
+    urgency =
+      if match?(["--outage", "immediate", _], System.argv()), do: "immediate", else: "routine"
+
     route = fn id, priority, match, destinations ->
       %{
         "id" => id,
@@ -199,7 +213,7 @@ defmodule NotificationRoutedProfile do
 
     manifest = %{
       "version" => 1,
-      "defaults" => %{"warn" => "routine", "crit" => "immediate", "loss" => "routine"},
+      "defaults" => %{"warn" => "routine", "crit" => "immediate", "loss" => urgency},
       "recipients" => [
         %{
           "id" => "ops",
@@ -221,7 +235,7 @@ defmodule NotificationRoutedProfile do
           Map.merge(health, %{"check_key" => @peer, "urgency" => "immediate"}),
           ["peer"]
         ),
-        route.("outage", 1, Map.put(loss, "urgency", "routine"), ~w(sink peer))
+        route.("outage", 1, Map.put(loss, "urgency", urgency), ~w(sink peer))
       ]
     }
 
@@ -289,9 +303,16 @@ defmodule NotificationRoutedProfile do
 
     # Disabling plugins also disables Oban's leader and scheduled-job staging.
     opts =
-      if hd(System.argv()) in ["--locks", "--held", "--stage", "--groups", "--urgent-loss"],
-        do: Keyword.merge(opts, plugins: [], peer: {Oban.Peers.Isolated, leader?: true}),
-        else: opts
+      if hd(System.argv()) in [
+           "--locks",
+           "--held",
+           "--stage",
+           "--groups",
+           "--urgent-loss",
+           "--outage"
+         ],
+         do: Keyword.merge(opts, plugins: [], peer: {Oban.Peers.Isolated, leader?: true}),
+         else: opts
 
     {:ok, pid} = Oban.start_link(Keyword.put(opts, :queues, queues))
 
@@ -517,35 +538,189 @@ defmodule NotificationRoutedProfile do
     end
   end
 
+  defp add_outputs(sample, prefix, count) do
+    Repo.query!(
+      """
+      WITH sample AS (SELECT * FROM result_streams WHERE result_key=$3 LIMIT 1)
+      INSERT INTO result_streams(id,assignment_id,result_key,label,target,environment)
+      SELECT gen_random_uuid(),assignment_id,'extra-' || $2::text || '-' || n,label,target,environment
+      FROM sample CROSS JOIN generate_series(1, $1::integer) n
+      """,
+      [count, prefix, sample]
+    )
+  end
+
+  defp reconcile_runner(at, assignment) do
+    {:ok, _} =
+      Repo.transaction(fn ->
+        Mondek.NotificationActivation.lock!()
+        Mondek.Maintenance.lock!(:shared)
+        MonitoringLoss.reconcile_runner!(Fixtures.control()["installation_id"], at, assignment)
+      end)
+  end
+
   defp seed_outage(events, gaps) do
     for wave <- 1..events do
-      Repo.query!(
-        """
-        WITH sample AS (SELECT * FROM result_streams WHERE result_key='backlog' LIMIT 1)
-        INSERT INTO result_streams(id,assignment_id,result_key,label,target,environment)
-        SELECT gen_random_uuid(),assignment_id,'extra-' || $2::text || '-' || n,label,target,environment
-        FROM sample CROSS JOIN generate_series(1, $1::integer) n
-        """,
-        [if(wave == 1, do: gaps - 1, else: gaps), Integer.to_string(wave)]
-      )
-
+      add_outputs("backlog", Integer.to_string(wave), if(wave == 1, do: gaps - 1, else: gaps))
       # Restrict the outage to the backlog assignment. The urgent report
       # should never restore one of the interruptions partway through staging.
       start = DateTime.add(Fixtures.at(), (wave - 1) * 100_000)
 
       for at <- [start, DateTime.add(start, 86_400)] do
-        {:ok, _} =
-          Repo.transaction(fn ->
-            Mondek.NotificationActivation.lock!()
-            Mondek.Maintenance.lock!(:shared)
-
-            MonitoringLoss.reconcile_runner!(
-              Fixtures.control()["installation_id"],
-              at,
-              "10000000-0000-4000-8000-000000000003"
-            )
-          end)
+        reconcile_runner(at, "10000000-0000-4000-8000-000000000003")
       end
+    end
+  end
+
+  # Warm producers before the transition. A second assignment on this same
+  # runner lets each withdrawal use the ordinary assignment-scoped reducer.
+  defp outage(kind, rate) do
+    add_outputs("readiness", "withdraw", @withdrawable)
+    # The fixture already includes three outputs across its assignments.
+    add_outputs("backlog", "stable", @gaps - @withdrawable - 3)
+    reconcile_runner(Fixtures.at(), nil)
+    due = DateTime.add(Fixtures.at(), 86_400)
+
+    :ok =
+      :telemetry.attach(
+        __MODULE__,
+        [:mondek, :monitoring_dispatch, :transaction],
+        &__MODULE__.dispatch_time/4,
+        self()
+      )
+
+    try do
+      workers(2, fn ->
+        reconcile_runner(due, nil)
+        eligible = now()
+        wait(fn -> Mondek.NotificationComparison.tick() == {:ok, 1} end)
+        started = now()
+        probes = for _ <- 1..div(rate, 10), do: NotificationIngestion.start()
+        changes = if kind == "changing", do: Task.async(fn -> withdraw(due, 0) end)
+        count = if kind == "immediate", do: 4, else: 2
+
+        calls =
+          for _ <- 1..count do
+            receive do
+              {:opening, path, id, total, at} ->
+                %{path: path, id: id, total: total, after_ms: (at - eligible) / 1000}
+            after
+              180_000 -> raise "Missing outage opening"
+            end
+          end
+
+        withdrawals =
+          if changes do
+            send(changes.pid, :stop)
+            Task.await(changes, 30_000)
+          else
+            0
+          end
+
+        [[version]] =
+          Repo.query!(
+            "SELECT staging_version FROM notification_decision_work WHERE kind='monitoring'"
+          ).rows
+
+        if changes, do: true = withdrawals > 0 and version > 2
+        expected = Map.new(calls, &{Ecto.UUID.dump!(&1.id), &1.total})
+
+        wait(
+          fn ->
+            Repo.query!(
+              """
+              SELECT m.envelope_id,count(DISTINCT a.occurrence_id)
+              FROM notification_envelope_members m JOIN attempts a ON a.id=m.attempt_id
+              WHERE m.envelope_id=ANY($1::uuid[]) AND a.status='accepted' GROUP BY 1
+              """,
+              [Map.keys(expected)]
+            ).rows
+            |> Map.new(fn [id, n] -> {id, n} end) == expected
+          end,
+          60_000
+        )
+
+        elapsed = (now() - eligible) / 1000
+        ingestion = stats(probes, started)
+
+        # No opening may appear in more than one accepted envelope.
+        # Include every attempted opening, even outside the expected calls.
+        true = map_size(expected) == count
+        total = Enum.sum(Map.values(expected))
+
+        true =
+          Repo.query!("""
+            SELECT count(*), count(DISTINCT a.occurrence_id)
+            FROM attempts a JOIN occurrences o ON a.occurrence_id=o.id
+            WHERE o.projection->>'purpose'='failure'
+          """).rows == [[total, total]]
+
+        for path <- ["/peer", "/sink"] do
+          totals = for %{path: ^path, total: total} <- calls, do: total
+
+          case kind do
+            "immediate" ->
+              [first, rest] = totals
+              true = first in 1..16 and first + rest == @gaps
+
+            _ ->
+              [total] = totals
+              true = total in (@gaps - withdrawals)..@gaps
+          end
+        end
+
+        timings = drain_timings(%{})
+        %{admission: [_ | _], receipt: [_ | _]} = timings
+
+        %{
+          kind: kind,
+          offered: rate,
+          ingestion: ingestion,
+          withdrawals: withdrawals,
+          version: version,
+          calls: Enum.map(calls, &Map.delete(&1, :id)),
+          receipts_ms: elapsed,
+          transactions_ms: timings
+        }
+      end)
+    after
+      :telemetry.detach(__MODULE__)
+    end
+  end
+
+  defp withdraw(_, @withdrawable), do: raise("No complete opening during 60 withdrawals")
+
+  defp withdraw(due, n) do
+    receive do
+      :stop -> n
+    after
+      2000 ->
+        at = DateTime.add(due, 2 * (n + 1))
+        key = "extra-withdraw-#{n + 1}"
+
+        {1, _} =
+          Repo.update_all(from(s in Mondek.ResultStream, where: s.result_key == ^key),
+            set: [retired_at: at]
+          )
+
+        reconcile_runner(at, @peer)
+        {:ok, _} = Mondek.NotificationComparison.tick()
+        withdraw(due, n + 1)
+    end
+  end
+
+  def dispatch_time(_, %{duration: duration}, %{phase: phase}, owner) do
+    send(
+      owner,
+      {:timing, phase, System.convert_time_unit(duration, :native, :microsecond) / 1000}
+    )
+  end
+
+  defp drain_timings(acc) do
+    receive do
+      {:timing, phase, ms} -> drain_timings(Map.update(acc, phase, [ms], &(&1 ++ [ms])))
+    after
+      0 -> acc
     end
   end
 
