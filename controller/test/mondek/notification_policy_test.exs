@@ -145,6 +145,41 @@ defmodule Mondek.NotificationPolicyTest do
     assert Repo.aggregate(Attempt, :count) == 1
   end
 
+  test "legacy bytes need full disclosure after adoption and honor scoped denials after rollback" do
+    connect()
+    ingest(measurement("CRIT"))
+    a = Repo.get_by!(Occurrence, destination: "webhook:a")
+    b = Repo.get_by!(Occurrence, destination: "webhook:b")
+    assert {:ok, 1} = install(manifest())
+
+    # Persist a live pointer without enabling the process-local apply switch.
+    Repo.query!("""
+    INSERT INTO notification_policy_snapshots(revision, actor, manifest, endpoints, live)
+    SELECT 2,'operator',manifest,endpoints,true FROM notification_policy_snapshots WHERE revision=1
+    """)
+
+    Repo.query!("UPDATE notification_policy_pointer SET revision=2")
+
+    for notice <- [a, b] do
+      assert {:ok, {:gated, 30}} = NotificationWorker.begin_attempt(notice.id, at())
+      assert Repo.get!(Mondek.CorrelationCredit, notice.id).spent == 0
+    end
+
+    Repo.query!(
+      "INSERT INTO notification_policy_snapshots(revision, actor) VALUES (3,'operator')"
+    )
+
+    Repo.query!("UPDATE notification_policy_pointer SET revision=3")
+    scope = "runner:" <> control()["installation_id"]
+
+    assert {:ok, "pending"} =
+             NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", scope, "operator")
+
+    assert {:ok, {:gated, 30}} = NotificationWorker.begin_attempt(a.id, at())
+    assert Repo.get!(Mondek.CorrelationCredit, a.id).spent == 0
+    assert {:ok, {_, %Attempt{}}} = NotificationWorker.begin_attempt(b.id, at())
+  end
+
   # Keep the named endpoint independent of both legacy receivers.
   defp named(recipient) do
     manifest(recipient)

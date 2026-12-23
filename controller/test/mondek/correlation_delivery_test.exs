@@ -131,6 +131,51 @@ defmodule Mondek.CorrelationDeliveryTest do
     refute Repo.exists?(from o in Occurrence, where: o.kind == "resolved")
   end
 
+  @tag :tmp_dir
+  test "legacy exact batch and its terminal cannot cross a live disclosure boundary", %{
+    tmp_dir: dir
+  } do
+    Mondek.NotificationPolicyFixture.reset!()
+    on_exit(&Mondek.NotificationPolicyFixture.reset!/0)
+    Mondek.NotificationFanout.configure(dir, "https://example.invalid", ["a"])
+    members = [a, _] = [incident("A"), incident("B")]
+    control(create_case(members), "enable")
+    assert {:ok, {:gated, _}} = NotificationWorker.begin_attempt(occurrence(a).id, at())
+    batch = Repo.one!(CorrelationBatch)
+
+    Repo.query!(
+      "INSERT INTO notification_policy_snapshots(revision, actor, live) VALUES (1,'operator',true)"
+    )
+
+    Repo.query!("UPDATE notification_policy_pointer SET revision=1")
+    assert {:ok, {:blocked, 30}} = CorrelationDelivery.begin_attempt(batch.id, at())
+    refute Repo.exists?(Mondek.CorrelationAttempt)
+    for i <- members, do: assert(Repo.get!(CorrelationCredit, occurrence(i).id).spent == 0)
+
+    Repo.query!(
+      "INSERT INTO notification_policy_snapshots(revision, actor) VALUES (2,'operator')"
+    )
+
+    Repo.query!("UPDATE notification_policy_pointer SET revision=2")
+    assert {:ok, {:send, _, attempt, _}} = CorrelationDelivery.begin_attempt(batch.id, at())
+    assert {:ok, _} = CorrelationDelivery.finish(batch.id, attempt.id, {:ok, :smtp}, at())
+    for i <- members, do: sample(i, "OK", 2)
+
+    assert {:ok, "pending"} =
+             Mondek.NotificationRestrictions.deny(
+               Ecto.UUID.generate(),
+               "default",
+               "*",
+               "operator"
+             )
+
+    assert {:ok, {:blocked, 30}} =
+             CorrelationDelivery.begin_attempt(batch.id, DateTime.add(at(), 3))
+
+    assert Repo.reload!(batch).terminal_attempts == 0
+    assert Repo.aggregate(Mondek.CorrelationAttempt, :count) == 1
+  end
+
   test "off prevents batch reservation and lets frozen handover expire without spending credit" do
     a = incident("A")
     b = incident("B")
