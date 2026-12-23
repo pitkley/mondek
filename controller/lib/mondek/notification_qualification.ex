@@ -578,6 +578,28 @@ defmodule Mondek.NotificationQualification do
   defp recoveries(c, reason) do
     temporary = reason == "flapping_recovery"
 
+    unless temporary do
+      # There is no qualification worker to revisit obsolete openings.
+      # Their admitted attempts still witness the receiver's terminal debt.
+      id = owner_id(c)
+
+      obsolete =
+        from o in Occurrence,
+          join: n in NotificationObligation,
+          on: n.id == o.obligation_id,
+          where:
+            n.owner_kind == ^c.kind and n.owner_id == ^id and not is_nil(o.projection) and
+              n.purpose in ["failure", "temporary_recovery"] and
+              o.status in ["pending", "retrying", "exhausted", "delivering"]
+
+      obsolete =
+        if c.terminal,
+          do: obsolete,
+          else: from([o, n] in obsolete, where: n.evidence_key in ^MapSet.to_list(c.restored))
+
+      Repo.update_all(obsolete, set: [status: "superseded"])
+    end
+
     groups =
       attempted(c)
       |> Enum.filter(fn o ->
@@ -687,11 +709,11 @@ defmodule Mondek.NotificationQualification do
       failure and legacy_attempt?(c, p) ->
         :ended
 
-      not NotificationDelivery.enabled?() ->
-        :held
-
       not permitted(c, p) ->
         :blocked
+
+      not NotificationDelivery.enabled?() ->
+        :held
 
       not failure ->
         case render_recovery(c, p) do
@@ -792,13 +814,21 @@ defmodule Mondek.NotificationQualification do
           :held ->
             p = o.projection
 
-            if NotificationObligation.attempted?(o.id) and
-                 not NotificationProjection.permitted?(
-                   p["manifest"],
-                   c.active,
-                   p["recipient"],
-                   c.denied
-                 ), do: block(o, c.at), else: :held
+            authorized =
+              NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied)
+
+            cond do
+              not authorized ->
+                block(o, c.at)
+
+              o.transport_expires_at && permitted(c, p) && p["body"] &&
+                  NotificationProjection.matches?(p["manifest"], p["body"]) ->
+                Monitoring.change(o, %{transport_expires_at: nil})
+                :held
+
+              true ->
+                :held
+            end
 
           :ended ->
             Monitoring.change(o, %{status: "superseded"})
@@ -956,7 +986,9 @@ defmodule Mondek.NotificationQualification do
         Repo.one!(latest(from o in Occurrence, where: o.obligation_id == ^c.row.obligation_id))
 
       cond do
-        success and current.status not in ~w(expired superseded delivered) ->
+        # Staging a closure can retire the last opening before its admitted
+        # transport returns. Record the late receipt without reopening work.
+        success and current.status not in ~w(expired delivered) ->
           Monitoring.change(current, %{status: "delivered", delivered_at: c.at})
 
         current.id == c.row.id and current.status == "delivering" and

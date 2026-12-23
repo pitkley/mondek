@@ -51,12 +51,15 @@ defmodule Mondek.NotificationQualificationTest do
              Mondek.NotificationWorker.begin_attempt(a.id, at())
 
     assert {:ok, [^a, ^b]} = Q.stage(event)
-    assert {:ok, {_, attempt, bytes}} = Q.admit(a.id)
+    assert {:ok, {message, attempt, bytes}} = Q.admit(a.id)
+    file = Application.fetch_env!(:mondek, :notification_destinations)
+    url = Map.fetch!(file.destinations, message.projection["destination"]).url
+    assert url == base <> "/a"
 
     assert {:ok, {{_, 204, _}, _, _}} =
              :httpc.request(
                :post,
-               {String.to_charlist(base <> "/a"), [], ~c"application/json", bytes},
+               {String.to_charlist(url), [], ~c"application/json", bytes},
                [],
                []
              )
@@ -112,6 +115,30 @@ defmodule Mondek.NotificationQualificationTest do
 
     assert Repo.one!(from o in Occurrence, where: o.kind == "resolved").destination ==
              a.destination
+  end
+
+  test "a changed URL cannot take over a private recovery and restoration clears the timer while paused",
+       %{a: a, event: event} do
+    assert {:ok, {_, first, _}} = Q.admit(a.id)
+    assert {:ok, :ok} = Q.finish(first.id, :failed)
+    ingest(measurement("OK", 2))
+    assert {:ok, [terminal]} = Q.stage(event)
+    assert Repo.reload!(a).status == "superseded"
+    original = Application.fetch_env!(:mondek, :notification_destinations)
+    previous = Application.fetch_env!(:mondek, :notification_adapter)
+    on_exit(fn -> Application.put_env(:mondek, :notification_adapter, previous) end)
+    changed = put_in(original, [:destinations, "a", :url], "http://127.0.0.1:1/unrelated")
+    Application.put_env(:mondek, :notification_destinations, changed)
+    assert {:ok, :blocked} = Q.admit(terminal.id)
+    assert Repo.reload!(terminal).transport_expires_at
+    Application.put_env(:mondek, :notification_adapter, :off)
+    Application.put_env(:mondek, :notification_destinations, original)
+    assert {:ok, :held} = Q.admit(terminal.id)
+    refute Repo.reload!(terminal).transport_expires_at
+    assert Repo.get!(CorrelationCredit, terminal.id).spent == 0
+    Application.put_env(:mondek, :notification_adapter, previous)
+    assert {:ok, {delivered, _, _}} = Q.admit(terminal.id)
+    assert delivered.destination == a.destination
   end
 
   test "worker loss keeps the original attempt and late failure cannot free its successor", %{
