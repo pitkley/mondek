@@ -120,7 +120,7 @@ Acknowledging an individual incident parks available first attempts in the ackno
 
 ### Immediate monitoring loss during a Routine outage
 
-The current worker processes one page of up to 32 projected messages per job. It commits the cursor, obligations and tail-queued successor together. Replayed jobs must still own the cursor. A change in staging version or incident closure during a pass restarts it before dispatch. A closure racing replay previously split a 5,000-member withdrawal into 4,920 and 80 per receiver. The profile now requires exactly one call for each wave and receiver. Immediate monitoring loss has a separate staging slot. A monitoring event shares one runner or coverage selector across all interruptions, so the most urgent mapped recipient determines its staging queue. Each recipient still has its own delivery class and admission checks.
+The current worker processes one page of up to 32 projected messages per job. It commits the cursor, obligations and tail-queued successor together. Replayed jobs must still own the cursor. A changed comparison requests another pass after dispatch. Only the transition to a closed incident can rewind an unfinished pass. A closure racing replay previously split a 5,000-member withdrawal into 4,920 and 80 per receiver. The profile now requires exactly one call for each wave and receiver. Immediate monitoring loss has a separate staging slot. A monitoring event shares one runner or coverage selector across all interruptions, so the most urgent mapped recipient determines its staging queue. Each recipient still has its own delivery class and admission checks.
 
 Use `--urgent-loss 10` or `--urgent-loss 40` with the routed profile. A second runner loses one output after the first runner has started staging 5,000 Routine interruptions across two destinations. Both Routine workers run. Measurements start after the first comparison and include ongoing ingestion through delivery of all 10,001 obligations. First call and receipt are timed from the second loss commit, excluding loss detection. Receipt includes polling.
 
@@ -132,3 +132,21 @@ Use `--urgent-loss 10` or `--urgent-loss 40` with the routed profile. A second r
 Both Immediate calls arrived before the Routine event finished staging and within the 250 ms target. Both ingestion p95 values exceeded 50 ms, despite low checkout waits. Earlier runs during concurrent development measured 71.63 and 52.00 ms respectively. These local runs measure through final delivery. They do not measure a second loss arriving during the final large dispatch transaction, or establish a production latency guarantee.
 
 On a freshly populated database the original qualification join across gaps, streams and assignments sometimes exceeded the 15-second database timeout. Large runner events now load eligible gaps and check their stream and assignment IDs separately under the same loss lock. The 5,000-member opening and withdrawal run completed without a timeout after that change. Keep the ingestion target open and repeat on representative hardware before cutover.
+
+### Changing outages and large Immediate alerts
+
+Run the routed profile with `--outage immediate 10`, `--outage routine 10` or `--outage changing 10`. Each uses 5,000 interruptions, two loopback destinations, real queues and a separate runner offering 10 reports/s. Time starts when the loss transaction commits. The changing run withdraws an output about every two seconds until both receivers have an opening. It reached staging version 11 with nine withdrawals. Both receivers got one opening covering 4,991 interruptions.
+
+| Scenario | First call per receiver ms | Ingest p95 ms | Reports / achieved per s | Large admission ms | Large receipt ms |
+| --- | --- | --- | --- | --- | --- |
+| Immediate | 152 / 160 | 50.93 | 188 / 8.99 | 683 / 639 | 252 / 232 |
+| Routine | 17,995 / 19,353 | 49.24 | 176 / 8.96 | 627 / 638 | 232 / 229 |
+| Changing Routine | 20,965 / 22,201 | 224.34 | 196 / 8.35 | 649 / 581 | 211 / 223 |
+
+The large Immediate event delivered one initial member per destination. The initial admissions took 19–20 ms each and receipts took 3 ms each. The two summaries arrived after 19.35 and 20.62 seconds with 4,999 new members and 5,000 currently authorized active interruptions. The profile checks that every attempted member appears exactly once and has an accepted receipt.
+
+A separate `--outage immediate 40` run measured first calls at 207 and 220 ms. Ingestion p95 was 76.27 ms over 791 samples at 35.45 reports/s. Large admissions took 628 and 694 ms and receipts took 248 and 259 ms.
+
+The transaction columns use `[:mondek, :monitoring_dispatch, :transaction]` telemetry. They approximate time under the monitoring lock, starting after acquiring it and loading the native owner for admission, or just after acquiring it for receipt, and ending before commit. They exclude queueing, database lock waits before acquisition and receiver I/O. Paired values are in phase completion order. These are individual local runs. They do not isolate the cost of the concurrent withdrawal reducer and comparison.
+
+Keep the 50 ms ingestion p95 target. It was missed in three of these four runs, particularly during changes. Whole-group writes still serialize with ingestion. Before enabling routing, profile reducer and comparison lock time separately and test a change to lock scope or transaction size against concurrent withdrawals, holds, receipt replay and activation. Measure latency from report arrival as well as from commit.

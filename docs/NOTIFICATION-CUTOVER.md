@@ -52,7 +52,9 @@ Confirmation processes up to 50 messages per call. While `next_token` is present
 
 ## Verification boundary
 
-The automatic worker can combine 2–32 eligible Routine messages from one enabled exact case. Monitoring interruptions wait for a complete staging pass. Each compatible recipient and destination gets one summary per event with the authorized count, up to 20 examples and a controller path. Recoveries use the attempted memberships and group separately by outcome. A later loss, an explicitly released message or a hold that ends later can produce a separate call.
+The automatic worker can combine 2–32 eligible Routine messages from one enabled exact case. Routine monitoring interruptions wait for a complete staging pass. Each compatible recipient and destination gets one summary per event with the authorized count, up to 20 examples and a controller path. Recoveries use the attempted memberships and group separately by outcome. A later loss, an explicitly released message or a hold that ends later can produce a separate call.
+
+A multi-page Immediate loss can send up to two opening messages per unchanged audience and destination. The first eligible page carries `initial: true`. The follow-up includes `active_count` for the whole event under current permissions and eligibility. Its `count` and excerpt cover only the newly included members. A single-page event needs only one message. The two groups never charge the same member for both openings. A single recovery can cover both sets of attempted members.
 
 A failed group stays together through backoff, including a receiver’s Retry-After delay. Each attempt charges one credit per included member. Admission rechecks current controls and authorization. Ended members drop out and newly held or blocked members can wait separately. The remaining set can shrink to one. An unrecorded receiver response can still cause duplicate delivery after the in-flight timeout. Routine time-window batching is later work.
 
