@@ -109,7 +109,8 @@ defmodule MondekWeb.LegacyRecoveryTest do
     ingest(measurement("WARN"))
     open = Repo.one!(Occurrence)
     assert :ok = NotificationWorker.perform(job(open))
-    assert_receive {:delivery, "/a", _, _}
+    owner = open.condition_incident_id || open.incident_id
+    assert_receive {:delivery, "/a", _, %{"incident" => %{"id" => ^owner}}}
     assert {:ok, 2} = activate(review())
     ingest(measurement("OK", 2))
     close = Repo.one!(from o in Occurrence, where: o.kind == "resolved")
@@ -148,6 +149,8 @@ defmodule MondekWeb.LegacyRecoveryTest do
                     %{"kind" => "resolved", "contributors" => [%{"output_key" => "capacity"}]} =
                       body}
 
+    assert body["incident"] == %{"id" => close.incident_id}
+    assert body["fact_id"] == close.id
     refute Map.has_key?(body, "incident_id")
     refute Map.has_key?(body, "observation_id")
     assert Repo.reload!(close).payload == close.payload
@@ -155,6 +158,30 @@ defmodule MondekWeb.LegacyRecoveryTest do
     refute NotificationAdoption.outstanding?()
     assert :ok = NotificationWorker.perform(job(close))
     refute_receive {:delivery, _, _, _}
+  end
+
+  test "a template that hid the incident ID does not authorize disclosing it at cutover" do
+    config = Application.fetch_env!(:mondek, :notification_destinations)
+    template = %{"alert" => "alarm"}
+    hidden = put_in(config.webhook.destinations["a"].template, template)
+    Application.put_env(:mondek, :notification_destinations, hidden)
+    Application.put_env(:mondek, :webhook, hidden.webhook)
+    ingest(measurement("WARN"))
+    open = Repo.one!(Occurrence)
+    assert :ok = NotificationWorker.perform(job(open))
+    assert_receive {:delivery, "/a", _, ^template}
+
+    Application.put_env(:mondek, :notification_destinations, config)
+    Application.put_env(:mondek, :webhook, config.webhook)
+    assert {:ok, 2} = activate(review())
+    ingest(measurement("OK", 2))
+    close = Repo.one!(from o in Occurrence, where: o.kind == "resolved")
+    token = command("review", close, "recover")["review_token"]
+    command("resolve", close, "recover", token)
+    assert :ok = NotificationWorker.perform(job(close))
+    assert_receive {:delivery, "/a", _, %{"kind" => "resolved"} = body}
+    refute Map.has_key?(body, "incident")
+    refute inspect(body) =~ open.incident_id
   end
 
   test "revocation after recovery approval blocks admission until audited abandonment" do
@@ -213,6 +240,7 @@ defmodule MondekWeb.LegacyRecoveryTest do
     ingest(measurement("WARN"))
     preview = review()
     assert preview.legacy_work.blocks_activation
+    assert preview.legacy_work.guidance =~ "Acknowledgement or maintenance"
 
     assert [%{owner_kind: "condition", blocks_activation: true, id: id}] =
              preview.legacy_work.items
@@ -230,6 +258,7 @@ defmodule MondekWeb.LegacyRecoveryTest do
     command("resolve", close, "recover", token)
     assert :ok = NotificationWorker.perform(job(close))
     assert_receive {:delivery, "/a", _, %{"kind" => "resolved", "count" => 1} = body}
+    assert body["incident"] == %{"id" => close.condition_incident_id}
     refute inspect(body) =~ "Private title"
     refute NotificationAdoption.outstanding?()
   end
@@ -271,6 +300,7 @@ defmodule MondekWeb.LegacyRecoveryTest do
                     %{"kind" => "monitoring_restored", "contributors" => [%{"kind" => "runner"}]} =
                       body}
 
+    assert body["incident"] == %{"id" => opening.monitoring_incident_id}
     refute Map.has_key?(body, "member_snapshot")
     refute NotificationAdoption.outstanding?()
   end
@@ -301,6 +331,7 @@ defmodule MondekWeb.LegacyRecoveryTest do
     assert {:ok, _} = Mondek.MonitoringLoss.reconcile(DateTime.add(at(), 6))
     preview = review()
     assert preview.legacy_work.blocks_activation
+    assert preview.legacy_work.guidance =~ "Acknowledgement or maintenance"
     assert [%{owner_kind: "monitoring", blocks_activation: true}] = preview.legacy_work.items
     assert {:error, :unsent_legacy_work} = activate(earlier)
     refute NotificationPolicy.live?()

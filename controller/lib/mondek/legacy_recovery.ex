@@ -172,7 +172,7 @@ defmodule Mondek.LegacyRecovery do
   end
 
   defp prepare!(row, context, revision) do
-    sources = sources(row, context)
+    {sources, incident_id} = sources(row, context)
 
     purpose =
       cond do
@@ -190,6 +190,7 @@ defmodule Mondek.LegacyRecovery do
          {:ok, body, manifest} <-
            NotificationProjection.legacy_recovery(
              row.id,
+             incident_id,
              purpose,
              sources,
              project,
@@ -252,7 +253,28 @@ defmodule Mondek.LegacyRecovery do
             fragment("EXISTS(SELECT FROM attempts WHERE occurrence_id=?)", o.id)
 
     unless Repo.exists?(attempts), do: Repo.rollback(:unknown_provenance)
-    contributors(kind, owner, attempts)
+    {contributors(kind, owner, attempts), disclosed_id(attempts, owner.id)}
+  end
+
+  # The owner and endpoint come from the attempted native occurrence.
+  # Only repeat the owner UUID if this receiver accepted it as incident.id.
+  # A template may have hidden it even if present in the private document.
+  defp disclosed_id(attempts, id) do
+    body =
+      Repo.one(
+        from o in attempts,
+          where: o.status == "delivered" and not is_nil(o.payload["webhook_delivery"]["body"]),
+          order_by: [asc: o.inserted_at, asc: o.id],
+          limit: 1,
+          select: o.payload["webhook_delivery"]["body"]
+      )
+
+    with true <- is_binary(body),
+         {:ok, %{"incident" => %{"id" => ^id}}} <- Jason.decode(body) do
+      id
+    else
+      _ -> nil
+    end
   end
 
   defp contributors(:monitoring, owner, _) do

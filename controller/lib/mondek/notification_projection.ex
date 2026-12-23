@@ -93,9 +93,10 @@ defmodule Mondek.NotificationProjection do
 
   @doc """
   Project a reviewed legacy closure from original attempted scope and
-  current selectors only. Old rendered bodies are never disclosure evidence.
+  current selectors only. An optional UUID repeats an already disclosed
+  owner. Old rendered bodies never grant access to contributors.
   """
-  def legacy_recovery(id, purpose, sources, project, recipient, restrictions)
+  def legacy_recovery(id, incident_id, purpose, sources, project, recipient, restrictions)
       when purpose in @terminal do
     visible =
       sources
@@ -107,7 +108,7 @@ defmodule Mondek.NotificationProjection do
     if visible == [] do
       {:error, :no_current_grant}
     else
-      freeze(%{
+      %{
         "recipient" => recipient,
         "fact_id" => id,
         "purpose" => purpose,
@@ -116,9 +117,14 @@ defmodule Mondek.NotificationProjection do
         "health" => if(purpose == "flapping_recovery", do: "OK"),
         "impacts" => [],
         "urgency" => nil
-      })
+      }
+      |> legacy_incident(incident_id)
+      |> freeze()
     end
   end
+
+  defp legacy_incident(source, nil), do: source
+  defp legacy_incident(source, id), do: Map.put(source, "legacy_incident_id", id)
 
   @doc "Construct a new terminal document from only still-authorized attempted scope."
   def recovery(
@@ -197,11 +203,18 @@ defmodule Mondek.NotificationProjection do
   defp freeze(source) do
     ids = Enum.map(source["contributors"], & &1["id"])
 
+    version =
+      cond do
+        source["legacy_incident_id"] -> 3
+        length(ids) > @excerpt -> 2
+        true -> 1
+      end
+
     manifest =
       source
       |> Map.delete("manifest_sha256")
       |> Map.put("supporter_ids", ids)
-      |> Map.put("version", if(length(ids) > @excerpt, do: 2, else: 1))
+      |> Map.put("version", version)
 
     cond do
       length(manifest["contributors"]) > @max_sources ->
@@ -217,7 +230,7 @@ defmodule Mondek.NotificationProjection do
         # Two equally sized groups can render identical excerpts. Bind the
         # omitted dependencies separately without disclosing their digest.
         manifest =
-          if manifest["version"] == 2,
+          if manifest["version"] >= 2,
             do: Map.put(manifest, "manifest_sha256", hash(body(manifest))),
             else: manifest
 
@@ -254,6 +267,14 @@ defmodule Mondek.NotificationProjection do
     map_size(manifest) == 12 and digest == hash(body(Map.delete(manifest, "manifest_sha256")))
   end
 
+  defp intact?(
+         %{"version" => 3, "legacy_incident_id" => id, "manifest_sha256" => digest} = manifest
+       ) do
+    map_size(manifest) == 13 and manifest["purpose"] in @terminal and
+      Ecto.UUID.cast(id) == {:ok, id} and
+      digest == hash(body(Map.delete(manifest, "manifest_sha256")))
+  end
+
   defp intact?(_), do: false
 
   defp valid?(
@@ -286,7 +307,7 @@ defmodule Mondek.NotificationProjection do
   defp render(manifest) do
     sources = manifest["contributors"]
     count = length(sources)
-    shown = if manifest["version"] == 2, do: Enum.take(sources, @excerpt), else: sources
+    shown = if manifest["version"] >= 2, do: Enum.take(sources, @excerpt), else: sources
     selectors = Enum.map(shown, & &1["selector"])
     loss = hd(selectors)["kind"] != "health"
 
@@ -298,7 +319,7 @@ defmodule Mondek.NotificationProjection do
         _ -> "Shared condition"
       end
 
-    %{
+    payload = %{
       "kind" => manifest["purpose"],
       "fact_id" => manifest["fact_id"],
       "incident_type" => if(loss, do: "monitoring_loss", else: "health"),
@@ -316,5 +337,9 @@ defmodule Mondek.NotificationProjection do
       "count" => count,
       "contributors" => selectors
     }
+
+    if manifest["version"] == 3,
+      do: Map.put(payload, "incident", %{"id" => manifest["legacy_incident_id"]}),
+      else: payload
   end
 end

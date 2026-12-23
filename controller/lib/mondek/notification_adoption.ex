@@ -108,7 +108,7 @@ defmodule Mondek.NotificationAdoption do
       guidance:
         if(blocked,
           do:
-            "Deliver or resolve pending shared condition and monitoring alerts before activating routing. Blocking messages are listed first.",
+            "Deliver or resolve pending shared condition and monitoring alerts before activating routing. Acknowledgement or maintenance can hold delivery until the hold ends. Blocking messages are listed first.",
           else: "Review pending individual alerts and recoveries separately after activation."
         )
     }
