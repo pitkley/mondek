@@ -30,7 +30,7 @@ defmodule Mondek.NotificationDecisionControls do
   end
 
   def lock("monitoring", id, _) do
-    MonitoringLoss.lock!()
+    MonitoringLoss.lock_routed!(id)
     Repo.get(MonitoringIncident, id)
   end
 

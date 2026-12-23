@@ -134,6 +134,169 @@ defmodule Mondek.MonitoringLossLockTest do
     end
   end
 
+  test "a routed loss transaction leaves unrelated reports free, even with an unrelated coverage gap" do
+    other = other_incident()
+    coverage_gap()
+
+    with_lock(
+      fn -> Mondek.NotificationDecisionControls.lock("monitoring", other.id, %{}) end,
+      fn _ ->
+        assert disposition(ingest(sample("OK", 3, 8), time(8))) == "current"
+        assert {:ok, _} = Monitoring.control(control(), time(9))
+        assert [[false]] = Repo.query!("SELECT pg_try_advisory_xact_lock(774015)").rows
+      end
+    )
+  end
+
+  test "routed admission serializes reports from the same runner" do
+    assert {:ok, _} = MonitoringLoss.reconcile(time(7))
+    owner = Repo.one!(MonitoringIncident)
+
+    assert_ingest_waits(fn ->
+      Mondek.NotificationDecisionControls.lock("monitoring", owner.id, %{})
+    end)
+
+    assert Repo.get!(MonitoringIncident, owner.id).closure_reason == "monitoring_restored"
+  end
+
+  test "two unrelated runner reductions can overlap while coverage is missing" do
+    other = other_incident()
+    coverage_gap()
+
+    with_lock(fn -> MonitoringLoss.reconcile_runner!(other.runner_id, time(7)) end, fn _ ->
+      assert disposition(ingest(sample("OK", 3, 8), time(8))) == "current"
+    end)
+  end
+
+  test "a runner depending on a coverage owner fences other coverage writers" do
+    other = other_incident()
+    assignment = Repo.get!(Mondek.Assignment, "10000000-0000-4000-8000-000000000001")
+    gap = coverage_gap(assignment.source_id)
+
+    Repo.insert!(%Mondek.MonitoringGap{
+      key: Ecto.UUID.generate(),
+      scope_key: other.scope_key,
+      since_at: at(),
+      ready_at: time(6),
+      details: %{"suppressed_by" => gap.identity}
+    })
+
+    assert_ingest_waits(fn ->
+      Mondek.NotificationDecisionControls.lock("monitoring", other.id, %{})
+    end)
+  end
+
+  test "a second reducer waits for the transaction restoring the last coverage gap" do
+    other = other_incident()
+    assignment = Repo.get!(Mondek.Assignment, "10000000-0000-4000-8000-000000000002")
+    Monitoring.change(assignment, %{runner_id: other.runner_id})
+    gap = coverage_gap(assignment.source_id)
+
+    assert_ingest_waits(fn ->
+      MonitoringLoss.lock_runner_change!(other.runner_id)
+      Repo.delete!(gap)
+    end)
+
+    refute Repo.get(Mondek.MonitoringGap, gap.key)
+  end
+
+  defp other_incident do
+    runner =
+      Repo.insert!(%Runner{
+        id: Ecto.UUID.generate(),
+        session_id: Ecto.UUID.generate(),
+        boot: 1,
+        last_seen_at: at(),
+        label: "Other"
+      })
+
+    Repo.insert!(%MonitoringIncident{
+      runner_id: runner.id,
+      scope_kind: "runner",
+      scope_key: "runner:" <> runner.id,
+      opened_at: at(),
+      label: "Other",
+      member_count: 1
+    })
+  end
+
+  defp coverage_gap(source \\ "unrelated") do
+    Repo.insert!(%Mondek.MonitoringGap{
+      key: "coverage-owner",
+      scope_key: "coverage:" <> source,
+      since_at: at(),
+      ready_at: time(6),
+      details: %{"source_id" => source}
+    })
+  end
+
+  defp assert_ingest_waits(lock) do
+    parent = self()
+
+    writer =
+      with_lock(lock, fn blocker ->
+        task =
+          Task.async(fn ->
+            Repo.checkout(fn ->
+              send(parent, {:report_backend, backend_pid()})
+              ingest(sample("OK", 3, 8), time(8))
+            end)
+          end)
+
+        assert_receive {:report_backend, waiter}, 1000
+        await_scoped_wait(waiter, blocker, System.monotonic_time(:millisecond) + 2000)
+        task
+      end)
+
+    assert disposition(Task.await(writer)) == "current"
+  end
+
+  defp with_lock(lock, check) do
+    parent = self()
+
+    holder =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          lock.()
+          send(parent, {:loss_locked, backend_pid()})
+
+          receive do
+            :commit -> :done
+          after
+            5000 -> Repo.rollback(:timeout)
+          end
+        end)
+      end)
+
+    try do
+      assert_receive {:loss_locked, backend}, 2000
+      check.(backend)
+    after
+      send(holder.pid, :commit)
+      assert {:ok, :done} = Task.await(holder)
+    end
+  end
+
+  defp await_scoped_wait(waiter, blocker, deadline) do
+    [[waiting]] =
+      Repo.query!(
+        """
+          SELECT $1=ANY(pg_blocking_pids($2)) AND EXISTS (
+            SELECT FROM pg_locks WHERE pid=$2 AND locktype='advisory' AND NOT granted
+              AND ((classid=774015 AND objsubid=2) OR (objid=774016 AND objsubid=1)))
+        """,
+        [blocker, waiter]
+      ).rows
+
+    unless waiting do
+      assert System.monotonic_time(:millisecond) < deadline,
+             "report did not reach the scoped loss lock"
+
+      Process.sleep(5)
+      await_scoped_wait(waiter, blocker, deadline)
+    end
+  end
+
   test "the runner lock still serializes ingestion with a competing session transition" do
     parent = self()
     report = sample("UNKNOWN", 3, 3)

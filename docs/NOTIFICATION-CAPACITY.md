@@ -149,4 +149,25 @@ A separate `--outage immediate 40` run measured first calls at 207 and 220 ms. I
 
 The transaction columns use `[:mondek, :monitoring_dispatch, :transaction]` telemetry. They approximate time under the monitoring lock, starting after acquiring it and loading the native owner for admission, or just after acquiring it for receipt, and ending before commit. They exclude queueing, database lock waits before acquisition and receiver I/O. Paired values are in phase completion order. These are individual local runs. They do not isolate the cost of the concurrent withdrawal reducer and comparison.
 
-Keep the 50 ms ingestion p95 target. It was missed in three of these four runs, particularly during changes. Whole-group writes still serialize with ingestion. Before enabling routing, profile reducer and comparison lock time separately and test a change to lock scope or transaction size against concurrent withdrawals, holds, receipt replay and activation. Measure latency from report arrival as well as from commit.
+Three of these four runs missed the 50 ms ingestion p95 target. A repeat with the global exclusive lock measured 219.38 ms ingestion p95 and 208.85 ms p95 in monitoring lock queries during changes. The longest lock query took 591.13 ms. This implicated contention even though the pool was available.
+
+### Runner isolation during large admissions
+
+The [runner lock protocol](TRANSACTIONS-AND-LOCKS.md) keeps admission and receipt atomic for the entire authorized group. Unrelated runners can now submit reports during those transactions. The same runner still waits. A sweep, a coverage delivery or a queued exclusive writer can also delay reports. Keep the 50 ms ingestion, 5 ms checkout and 250 ms healthy first-call targets.
+
+Repeat with `--outage changing 10` and `--outage changing 40`. Each now submits an independent CRIT report when the first large admission has locked its members. The profile waits for the Immediate health call and its durable receipt. Urgent timing starts just before constructing the report and includes controller ingestion through commit. Background ingestion timing excludes report construction. Neither includes HTTP ingress. At 10 and 40 offered reports/s respectively the calls took 152.68 and 125.68 ms from report start, including 39.11 and 27.50 ms for ingestion. Both runs withdrew 11 outputs. The two receivers got 4,991 and 4,990 members as the authorized set changed between admissions. The profile checks accepted membership and rejects duplicate attempts.
+
+| Scenario | Offered / achieved per s | Reports | Ingest p95 ms | Checkout p95 ms | Loss lock SQL p95 / max ms | Large admission ms | Large receipt ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Routine | 10 / 9.90 | 194 | 22.51 | 0.17 | 2.44 / 15.00 | 626 / 613 | 220 / 228 |
+| Immediate | 40 / 39.44 | 812 | 20.99 | 0.08 | 2.49 / 15.73 | 608 / 600 | 218 / 252 |
+| Changing | 10 / 9.86 | 261 | 27.74 | 0.12 | 2.77 / 20.16 | 680 / 601 | 226 / 210 |
+| Changing | 40 / 39.38 | 1,038 | 29.05 | 0.10 | 3.45 / 56.01 | 631 / 604 | 200 / 221 |
+| Changing with unrelated coverage gap | 10 / 9.86 | 261 | 32.17 | 0.14 | 1.57 / 19.77 | 678 / 613 | 211 / 233 |
+| Changing with unrelated coverage gap | 40 / 39.46 | 898 | 25.00 | 0.07 | 1.58 / 12.56 | 603 / 581 | 218 / 225 |
+
+Loss lock SQL measures the sum of monitoring advisory query durations per background report, including round trips and any predicates in those statements. It excludes other reducer work. The Immediate first calls arrived in 158 and 170 ms. Large groups still occupy their own runner for hundreds of milliseconds.
+
+The first four rows were measured before the final coverage refinement. The first version serialized all runner changes when any coverage gap existed. Adding a synthetic unrelated gap to the changing workload (`--outage coverage 10`, without the urgent report) pushed ingestion p95 to 55.87 and 105.49 ms. The revised coverage guard permits concurrent runner changes unless a runner can trigger coverage reconciliation.
+
+A final repeat of `--outage changing 40` with that guard measured 25.56 ms ingestion p95, 1.19 ms advisory SQL p95 and 0.08 ms checkout p95 over 1,039 reports at 39.45/s. The urgent call arrived in 134.83 ms including 36.44 ms for ingestion. Large admissions took 602 and 641 ms and receipts took 213 and 203 ms. These local runs exercise unrelated runners. They do not establish latency for the outage runner, concurrent cross-source restoration or two simultaneous large outages.

@@ -336,7 +336,25 @@ defmodule Mondek.MonitoringDispatch do
 
   def finish(id, status, delay) do
     NotificationActivation.lock!()
-    MonitoringLoss.lock!()
+
+    owners =
+      Repo.query!(
+        """
+           SELECT o.monitoring_incident_id::text FROM notification_envelope_members m
+           JOIN attempts a ON a.id=m.attempt_id JOIN occurrences o ON o.id=a.occurrence_id
+           WHERE m.envelope_id=$1 LIMIT 1
+        """,
+        [Ecto.UUID.dump!(id)]
+      ).rows
+
+    case owners do
+      [] -> {:ok, :ok}
+      [[owner]] -> settle(owner, id, status, delay)
+    end
+  end
+
+  defp settle(owner, id, status, delay) do
+    MonitoringLoss.lock_routed!(owner)
     start = System.monotonic_time()
     at = NotificationScheduler.now()
 
