@@ -133,24 +133,68 @@ defmodule Mondek.NotificationPolicy do
     validate_actor!(actor)
     mounted = NotificationProjectPreview.mounted_file()
 
-    change(live, nil, fn ->
-      guard_mode!(live)
-      inventory = NotificationReviewInventory.boundary()
-      file = Application.get_env(:mondek, :notification_destinations)
-      digest = NotificationProjectPreview.digest(:remove, inventory, file, mounted)
+    with {:ok, epoch} <- removal_check(live, expected_revision) do
+      change(live, nil, fn ->
+        guard_mode!(live)
+        inventory = NotificationReviewInventory.boundary()
+        file = Application.get_env(:mondek, :notification_destinations)
+        digest = NotificationProjectPreview.digest(:remove, inventory, file, mounted)
 
-      unless inventory.revision == expected_revision and is_map(file) and
-               Phoenix.Token.verify(MondekWeb.Endpoint, @remove_salt, review_token, max_age: 900) ==
-                 {:ok, digest},
-             do: Repo.rollback(:stale_review)
+        unless inventory.revision == expected_revision and is_map(file) and
+                 Phoenix.Token.verify(MondekWeb.Endpoint, @remove_salt, review_token,
+                   max_age: 900
+                 ) ==
+                   {:ok, digest},
+               do: Repo.rollback(:stale_review)
 
-      recipients = Enum.map(file.active_ids, &owner(identity(file, &1))) |> Enum.reject(&is_nil/1)
-      guard_removal!(["default" | recipients])
+        if epoch && epoch != removal_epoch(), do: Repo.rollback(:stale_review)
 
-      if snapshot!(expected_revision),
-        do: record!(expected_revision, nil, %{}, actor, false),
-        else: expected_revision
-    end)
+        recipients =
+          Enum.map(file.active_ids, &owner(identity(file, &1))) |> Enum.reject(&is_nil/1)
+
+        guard_removal!(["default" | recipients])
+
+        if snapshot!(expected_revision),
+          do: record!(expected_revision, nil, %{}, actor, false),
+          else: expected_revision
+      end)
+    end
+  end
+
+  # Cross the writer gate once to finish any previously admitted capture or
+  # staging transaction. Inspect owners without the exclusive lock, then
+  # recheck the watermark and reviewed revision under the gate at commit.
+  defp removal_check(false, _), do: {:ok, nil}
+
+  defp removal_check(true, revision) do
+    with {:ok, epoch} <-
+           exclusive(fn ->
+             if active_revision!() != revision, do: Repo.rollback(:stale_review)
+             removal_epoch()
+           end) do
+      if live_coverage?() or live_debt?(), do: {:error, :outstanding_endpoint}, else: {:ok, epoch}
+    end
+  end
+
+  defp removal_epoch do
+    Repo.query!("SELECT last_value, is_called FROM notification_removal_epoch").rows
+  end
+
+  # Before staging there may be no occurrence yet. Legacy-only owners can
+  # return to installation delivery without abandoning a live decision.
+  defp live_coverage? do
+    Repo.query!("""
+      WITH owners(kind, owner_id, incident_id) AS (
+        SELECT 'individual',stream_id,id FROM incidents WHERE status='open'
+        UNION ALL SELECT 'condition',id,NULL FROM condition_incidents WHERE status='open'
+        UNION ALL SELECT 'monitoring',id,NULL FROM monitoring_incidents WHERE status='open'
+      )
+      SELECT FROM owners o JOIN notification_decision_work w
+        ON o.kind=w.kind AND o.owner_id=w.owner_id
+      JOIN notification_policy_snapshots s ON s.revision=w.policy_revision
+      WHERE s.live AND (o.incident_id IS NULL OR w.evidence->>'incident_id'=o.incident_id::text)
+      LIMIT 1
+    """).num_rows == 1
   end
 
   defp enabled(false), do: :ok
@@ -267,6 +311,38 @@ defmodule Mondek.NotificationPolicy do
     )
   end
 
+  @unsettled """
+  o.status IN ('pending','retrying','delivering','exhausted') OR
+  EXISTS (SELECT FROM incidents WHERE id=o.incident_id AND status='open') OR
+  EXISTS (SELECT FROM condition_incidents WHERE id=o.condition_incident_id AND status='open') OR
+  EXISTS (SELECT FROM monitoring_incidents WHERE id=o.monitoring_incident_id AND status='open') OR
+  EXISTS (SELECT FROM correlation_reservations WHERE occurrence_id=o.id AND status='reserved') OR
+  -- Native closure can commit before the terminal message is staged.
+  -- One closure settles an endpoint, except for monitoring where
+  -- every attempted interruption requires its own restoration.
+  (o.projection IS NOT NULL AND n.purpose='failure'
+   AND EXISTS (SELECT FROM attempts WHERE occurrence_id=o.id)
+   AND NOT EXISTS (
+     SELECT FROM notification_obligations debt
+     JOIN occurrences terminal ON terminal.obligation_id=debt.id
+     WHERE debt.owner_kind=n.owner_kind AND debt.owner_id=n.owner_id
+       AND debt.destination_identity=n.destination_identity AND debt.recipient=n.recipient
+       AND debt.purpose='closure' AND terminal.status IN ('delivered','expired')
+       AND debt.evidence_key=CASE WHEN n.owner_kind='monitoring'
+         THEN n.evidence_key WHEN n.owner_kind='condition' AND o.projection->>'cycle' IS NOT NULL
+         THEN 'closure/'||(o.projection->>'cycle') ELSE 'closure' END
+   ))
+  """
+
+  defp live_debt? do
+    Repo.query!("""
+      SELECT FROM notification_obligations n JOIN occurrences o ON o.obligation_id=n.id
+      JOIN notification_policy_snapshots s ON s.revision=(o.projection->>'revision')::bigint
+      WHERE s.live AND o.projection IS NOT NULL AND (#{@unsettled})
+      LIMIT 1
+    """).num_rows == 1
+  end
+
   defp outstanding?(identity) do
     Repo.query!(
       """
@@ -274,26 +350,7 @@ defmodule Mondek.NotificationPolicy do
         EXISTS (
           SELECT FROM notification_obligations n JOIN occurrences o ON o.obligation_id=n.id
           WHERE n.destination_identity=x.destination_identity AND (
-            o.status IN ('pending','retrying','delivering','exhausted') OR
-            EXISTS (SELECT FROM incidents WHERE id=o.incident_id AND status='open') OR
-            EXISTS (SELECT FROM condition_incidents WHERE id=o.condition_incident_id AND status='open') OR
-            EXISTS (SELECT FROM monitoring_incidents WHERE id=o.monitoring_incident_id AND status='open') OR
-            EXISTS (SELECT FROM correlation_reservations WHERE occurrence_id=o.id AND status='reserved') OR
-            -- Native closure can commit before the terminal message is staged.
-            -- One closure settles an endpoint, except for monitoring where
-            -- every attempted interruption requires its own restoration.
-            (o.projection IS NOT NULL AND n.purpose='failure'
-             AND EXISTS (SELECT FROM attempts WHERE occurrence_id=o.id)
-             AND NOT EXISTS (
-               SELECT FROM notification_obligations debt
-               JOIN occurrences terminal ON terminal.obligation_id=debt.id
-               WHERE debt.owner_kind=n.owner_kind AND debt.owner_id=n.owner_id
-                 AND debt.destination_identity=n.destination_identity AND debt.recipient=n.recipient
-                 AND debt.purpose='closure' AND terminal.status IN ('delivered','expired')
-                 AND debt.evidence_key=CASE WHEN n.owner_kind='monitoring'
-                   THEN n.evidence_key WHEN n.owner_kind='condition' AND o.projection->>'cycle' IS NOT NULL
-                   THEN 'closure/'||(o.projection->>'cycle') ELSE 'closure' END
-             ))
+            #{@unsettled}
           )
         ) OR EXISTS (
           SELECT FROM correlation_batches WHERE mondek_recipient(destination,payload)=x.destination_identity
