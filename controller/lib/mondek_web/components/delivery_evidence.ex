@@ -7,16 +7,19 @@ defmodule MondekWeb.DeliveryEvidence do
   alias Phoenix.LiveView.JS
 
   attr :events, :any, required: true
+  attr :show_comparison, :boolean, default: true
 
   def summaries(assigns) do
     ~H"""
-    <span
-      :for={event <- @events || []}
-      data-delivery-summary={event["id"]}
-      class="preview-caption notification-secondary"
-    >
-      {event["summary"]}
-    </span>
+    <%= for event <- @events || [] do %>
+      <span
+        data-delivery-summary={event["id"]}
+        class="preview-caption notification-secondary"
+      >
+        {event["summary"]}
+      </span>
+      <.comparison :if={@show_comparison && event["comparison"]} record={event["comparison"]} />
+    <% end %>
     """
   end
 
@@ -40,6 +43,7 @@ defmodule MondekWeb.DeliveryEvidence do
             Event {String.slice(event["id"], 0, 8)}
           </span>
         </div>
+        <.comparison :if={event["comparison"]} record={event["comparison"]} />
         <details
           :for={{dest, index} <- Enum.with_index(event["destinations"] || [])}
           data-delivery-destination={dest["id"] || "legacy"}
@@ -99,4 +103,86 @@ defmodule MondekWeb.DeliveryEvidence do
     </PreviewDetail.card>
     """
   end
+
+  attr :record, :map, required: true
+
+  def comparison(assigns) do
+    ~H"""
+    <details
+      class="delivery-comparison"
+      data-routing-comparison
+      phx-mounted={JS.ignore_attributes("open")}
+    >
+      <summary>
+        Routing comparison · {comparison_title(@record)}
+      </summary>
+      <p class="preview-caption">
+        Policy {@record["policy_revision"]}
+        <span :if={
+          @record["checked_revision"] && @record["checked_revision"] != @record["policy_revision"]
+        }>
+          · Checked against policy {@record["checked_revision"]}
+        </span>
+        <span :if={@record["evaluated_at"]}> · Evaluated {EvidencePresentation.time(
+          @record["evaluated_at"]
+        )}</span>
+      </p>
+      <p class="preview-caption">Preview only. Installation settings control delivery.</p>
+      <p :if={@record["reason"]}>{label(@record["reason"])}</p>
+      <div
+        :for={row <- @record["recipients"]}
+        data-routing-recipient={row["recipient"]}
+        class="delivery-message"
+      >
+        <strong>{row["recipient"]}</strong>
+        <div :for={group <- row["groups"]}>
+          <div :if={group["choice"]}>Original choice · {route(group["choice"])}</div>
+          <div>Latest result · {label(group["result"]["status"])}{explanation(group)}</div>
+          <div :if={group["fact_count"] > 1} class="preview-caption">{group["fact_count"]} facts</div>
+        </div>
+        <div :if={row["gates"] != []} class="preview-caption">
+          Controls · {Enum.map_join(row["gates"], ", ", &label/1)}
+        </div>
+        <div :if={row["more_groups"]} class="preview-caption">
+          Additional routing decisions omitted.
+        </div>
+      </div>
+    </details>
+    """
+  end
+
+  defp comparison_title(%{"status" => "pending"}), do: "Awaiting evaluation"
+  defp comparison_title(%{"status" => "not_compared"}), do: "Native handling"
+  defp comparison_title(%{"recipients" => []}), do: "No recipient"
+  defp comparison_title(%{"recipients" => [row]}), do: row["recipient"]
+  defp comparison_title(record), do: "#{length(record["recipients"])} recipients"
+
+  defp explanation(%{"result" => result, "choice" => choice}) do
+    cond do
+      result["reason"] -> " · " <> label(result["reason"])
+      result != choice -> " · " <> route(result)
+      true -> ""
+    end
+  end
+
+  defp route(action) do
+    [
+      action["urgency"] && label(action["urgency"]),
+      action["origin"] != "unspecified" && action["origin"] && label(action["origin"]),
+      action["override_id"],
+      if(action["rule_id"],
+        do: "Rule " <> action["rule_id"],
+        else: action["destinations"] != [] && "Fallback"
+      ),
+      action["protected"] && "Protected",
+      action["destinations"] != [] && Enum.join(action["destinations"], ", "),
+      action["reason"] && label(action["reason"])
+    ]
+    |> Enum.filter(& &1)
+    |> Enum.join(" · ")
+  end
+
+  defp label("no_current_grant"), do: "Access no longer granted"
+  defp label("not_compared"), do: "Native handling"
+  defp label(value), do: value |> String.replace("_", " ") |> String.capitalize()
 end

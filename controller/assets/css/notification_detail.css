@@ -53,3 +53,9 @@
 .destination-tests [role=status]:empty { display: none; }
 .destination-tests details p { margin-top: 8px; }
 .destination-tests summary { cursor: pointer; }
+
+.delivery-comparison { min-width: 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 400; }
+.delivery-comparison summary { cursor: pointer; color: var(--preview-subtle); padding-block: 4px; }
+.delivery-comparison p { margin: 0 0 4px; }
+.delivery-comparison .delivery-message { margin-block: 8px; }
+[data-delivery-event] > .delivery-comparison { padding: 0 var(--preview-content-inset) 8px; }
