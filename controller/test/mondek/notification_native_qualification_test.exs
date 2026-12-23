@@ -1,0 +1,285 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationNativeQualificationTest do
+  use Mondek.DataCase, async: false
+
+  alias Mondek.{
+    MonitoringGap,
+    MonitoringIncident,
+    MonitoringLoss,
+    NotificationFanout,
+    NotificationPolicy,
+    NotificationPolicyFixture,
+    NotificationProjectPreview
+  }
+
+  alias Mondek.NotificationQualification, as: Qualification
+
+  @moduletag :tmp_dir
+
+  setup %{tmp_dir: dir} do
+    NotificationFanout.configure(dir, "https://example.invalid", ~w(a b c d))
+    NotificationPolicyFixture.reset!()
+    on_exit(&NotificationPolicyFixture.reset!/0)
+    connect()
+    runner = control()["installation_id"]
+
+    health = %{
+      "kind" => "health",
+      "runner_id" => runner,
+      "source_id" => "controller-fixture-source"
+    }
+
+    manifest = %{
+      "version" => 1,
+      "operator" => %{"recipient" => "ops", "destination" => "c"},
+      "recipients" => [
+        %{"id" => "ops", "destinations" => ["c"], "fallback" => "c"},
+        %{"id" => "support", "destinations" => ["d"], "fallback" => "d"}
+      ],
+      "mappings" => [
+        %{"id" => "health", "recipient" => "ops", "match" => health},
+        %{"id" => "support", "recipient" => "support", "match" => health},
+        %{
+          "id" => "runner",
+          "recipient" => "ops",
+          "match" => %{"kind" => "runner", "runner_id" => runner}
+        }
+      ],
+      "routes" => []
+    }
+
+    assert {:ok, %{valid: true} = preview} =
+             NotificationProjectPreview.review(%{"manifest" => manifest})
+
+    assert {:ok, 1} = NotificationPolicy.install(manifest, preview.review_token, 0, "operator")
+    :ok
+  end
+
+  defp sample(h, t, output \\ "capacity") do
+    now = DateTime.add(at(), t)
+    time = Monitoring.iso(now)
+
+    id =
+      case output do
+        "capacity" -> "10000000-0000-4000-8000-000000000001"
+        "readiness" -> "10000000-0000-4000-8000-000000000002"
+        "backlog" -> "10000000-0000-4000-8000-000000000003"
+      end
+
+    r =
+      measurement(h, t + 1, %{"evaluated_at" => time, "started_at" => time, "assignment_id" => id})
+      |> put_in(["results", Access.at(0), "source_at"], time)
+      |> put_in(["results", Access.at(0), "key"], output)
+
+    assert disposition(ingest(r, now)) == "current"
+    r["id"]
+  end
+
+  defp event(replay) do
+    [[id]] =
+      Repo.query!(
+        "SELECT id::text FROM notification_events WHERE replay_key=$1 AND kind='individual'",
+        [replay]
+      ).rows
+
+    id
+  end
+
+  defp stage(event) do
+    assert {:ok, rows} = Qualification.stage(event)
+    Enum.sort_by(rows, & &1.destination)
+  end
+
+  defp deliver(row, result) do
+    assert {:ok, {_, attempt, body}} = Qualification.admit(row.id)
+    assert {:ok, _} = Qualification.finish(attempt.id, result)
+    Jason.decode!(body)
+  end
+
+  test "a named attempt cannot create legacy closure or a legacy retry" do
+    open = event(sample("CRIT", 0))
+    [first, other] = stage(open)
+    assert {:ok, {_, attempt, _}} = Qualification.admit(first.id)
+    assert {:error, :not_found} = Monitoring.retry_notification(first.id, "Reopen")
+
+    assert {:error, :named_admission_required} =
+             Mondek.NotificationWorker.begin_attempt(first.id, at())
+
+    sample("OK", 1)
+    refute Repo.exists?(from o in Occurrence, where: o.kind == "resolved")
+    assert {:ok, :ended} = Qualification.admit(other.id)
+    [closure] = stage(open)
+    assert closure.destination == first.destination
+    assert closure.kind == "resolved"
+    assert {:ok, _} = Qualification.finish(attempt.id, :accepted)
+    assert [^closure] = stage(open)
+    assert deliver(closure, :accepted)["kind"] == "resolved"
+  end
+
+  test "flapping keeps accepted and failed receivers separate and preserves the final recovery" do
+    for {h, t} <- Enum.with_index(~w(WARN OK WARN OK)), do: sample(h, t)
+    open = event(sample("WARN", 4))
+    [a, b] = stage(open)
+    assert deliver(a, :accepted)["flap_event"] == "started"
+    assert deliver(b, :failed)["flap_event"] == "started"
+    assert stage(event(sample("OK", 5))) == []
+    [retry] = stage(event(sample("WARN", 6)))
+    assert retry.destination == b.destination
+    assert deliver(retry, :accepted)["flap_event"] == "started"
+    [higher_a, higher_b] = stage(event(sample("CRIT", 7)))
+    assert higher_a.destination == a.destination
+    assert higher_b.destination == b.destination
+    sample("OK", 8)
+    sample("OK", 3609)
+    sample("OK", 3610)
+    [end_a, end_b] = stage(open)
+    assert end_a.kind == "resolved" and end_b.kind == "resolved"
+    assert [end_a.destination, end_b.destination] == [a.destination, b.destination]
+
+    refute Repo.exists?(
+             from o in Occurrence,
+               where: is_nil(o.projection) and o.destination in ["webhook:c", "webhook:d"]
+           )
+  end
+
+  test "a delayed temporary recovery expires on a fresh failure without settling the final closure" do
+    :ok = Mondek.FlappingPolicy.save("observe", 0)
+    for {h, t} <- Enum.with_index(~w(WARN OK WARN OK)), do: sample(h, t)
+    open = event(sample("WARN", 4))
+    [first, _] = stage(open)
+    deliver(first, :accepted)
+    [recovery] = stage(event(sample("OK", 5)))
+    assert recovery.destination == first.destination
+    assert recovery.kind == "flapping_recovery"
+    sample("WARN", 6)
+    assert {:ok, :ended} = Qualification.admit(recovery.id)
+    sample("OK", 7)
+    sample("OK", 3609)
+    sample("OK", 3610)
+    [closure] = stage(open)
+    assert closure.destination == first.destination
+    assert closure.kind == "resolved"
+  end
+
+  defp outage do
+    previous = Application.get_env(:mondek, :monitoring_loss_grace_seconds)
+    Application.put_env(:mondek, :monitoring_loss_grace_seconds, 5)
+    on_exit(fn -> Application.put_env(:mondek, :monitoring_loss_grace_seconds, previous) end)
+    for output <- ~w(capacity readiness backlog), do: sample("UNKNOWN", 1, output)
+    assert {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at(), 6))
+    loss = Repo.one!(MonitoringIncident)
+
+    [[event]] =
+      Repo.query!("SELECT id::text FROM notification_events WHERE kind='monitoring'").rows
+
+    rows = stage(event)
+    assert length(rows) == 3
+
+    gap =
+      Repo.one!(
+        from g in MonitoringGap,
+          where:
+            fragment("?->>'assignment_id'=?", g.details, "10000000-0000-4000-8000-000000000001")
+      )
+
+    free = Enum.find(rows, &(&1.projection["fact"] == gap.identity))
+    {loss, event, free, rows -- [free]}
+  end
+
+  for ending <- [:manual, :timed, :automatic] do
+    @ending ending
+    test "a selected interruption after #{ending} acknowledgement end keeps its own identity" do
+      {loss, event, chosen, _} = outage()
+
+      opts = %{
+        "revision" => 0,
+        "attention_revision" => loss.attention_revision,
+        "scope" => "selected",
+        "gap_ids" => [chosen.projection["fact"]],
+        "mode" => "until_incident_ends"
+      }
+
+      opts =
+        if @ending == :timed,
+          do: Map.merge(opts, %{"mode" => "duration", "seconds" => 30}),
+          else: opts
+
+      assert {:ok, _} =
+               MonitoringLoss.acknowledge(loss.id, opts, "Only one", DateTime.add(at(), 7))
+
+      if @ending == :timed do
+        assert Monitoring.acknowledgement_active?(Repo.reload!(loss), DateTime.add(at(), 36))
+        refute Monitoring.acknowledgement_active?(Repo.reload!(loss), DateTime.add(at(), 37))
+      else
+        assert {:ok, :held} = Qualification.admit(chosen.id)
+      end
+
+      case @ending do
+        :manual ->
+          assert {:ok, _} =
+                   reviewed_monitoring_acknowledgement_fixture(
+                     loss.id,
+                     0,
+                     "Resume",
+                     DateTime.add(at(), 8)
+                   )
+
+        :automatic ->
+          sample("OK", 8)
+
+        :timed ->
+          :ok
+      end
+
+      refute Monitoring.acknowledgement_active?(Repo.reload!(loss), DateTime.add(at(), 37))
+
+      if @ending == :automatic do
+        assert {:ok, :ended} = Qualification.admit(chosen.id)
+        sample("UNKNOWN", 9)
+        assert {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at(), 14))
+
+        [[added]] =
+          Repo.query!(
+            "SELECT id::text FROM notification_events WHERE kind='monitoring' AND id<>$1",
+            [Ecto.UUID.dump!(event)]
+          ).rows
+
+        [fresh] = stage(added)
+        refute fresh.projection["fact"] == chosen.projection["fact"]
+        assert deliver(fresh, :accepted)["fact_id"] == fresh.projection["fact"]
+      else
+        assert Enum.any?(stage(event), &(&1.id == chosen.id))
+        assert deliver(chosen, :accepted)["fact_id"] == chosen.projection["fact"]
+      end
+    end
+  end
+
+  test "a selected interruption stays held and only an attempted member earns restoration" do
+    {loss, event, free, [held, unattempted]} = outage()
+    fact = free.projection["fact"]
+
+    opts = %{
+      "revision" => 0,
+      "attention_revision" => loss.attention_revision,
+      "scope" => "selected",
+      "gap_ids" => [held.projection["fact"]],
+      "mode" => "until_incident_ends"
+    }
+
+    assert {:ok, _} =
+             MonitoringLoss.acknowledge(loss.id, opts, "Only one", DateTime.add(at(), 7))
+
+    assert {:ok, :held} = Qualification.admit(held.id)
+    assert deliver(free, :failed)["fact_id"] == fact
+    sample("OK", 8)
+    [restored] = Enum.filter(stage(event), &(&1.kind == "resolved"))
+    assert restored.projection["fact"] == fact
+    assert deliver(restored, :accepted)["kind"] == "monitoring_restored"
+    sample("OK", 9, "readiness")
+    sample("OK", 9, "backlog")
+    assert {:ok, :ended} = Qualification.admit(unattempted.id)
+    assert {:ok, :ended} = Qualification.admit(held.id)
+    assert [restored.id] == Enum.map(stage(event), & &1.id)
+  end
+end
