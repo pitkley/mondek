@@ -92,6 +92,9 @@ defmodule NotificationRoutedProfile do
 
       result =
         case System.argv() do
+          ["--locks"] ->
+            locks()
+
           ["--stage"] ->
             stage()
 
@@ -205,12 +208,82 @@ defmodule NotificationRoutedProfile do
           else: Keyword.put(acc, routine, slots - 1)
       end)
 
+    # Disabling plugins also disables Oban's leader and scheduled-job staging.
+    opts =
+      if System.argv() == ["--locks"],
+        do: Keyword.merge(opts, plugins: [], peer: {Oban.Peers.Isolated, leader?: true}),
+        else: opts
+
     {:ok, pid} = Oban.start_link(Keyword.put(opts, :queues, queues))
 
     try do
       fun.()
     after
       Supervisor.stop(pid)
+    end
+  end
+
+  # Hold the same occurrence first before admission, then during the
+  # receiver call. Inspect committed counters from a separate connection.
+  defp locks do
+    sample("10000000-0000-4000-8000-000000000001", "capacity", "WARN")
+    job = Repo.one!(from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker")
+    :ok = Mondek.NotificationStagingWorker.perform(job)
+    Repo.delete!(job)
+    row = Repo.one!(Occurrence)
+    job = Repo.one!(from j in Oban.Job, where: j.worker == "Mondek.RoutedNotificationWorker")
+    first = hold(row.id)
+
+    workers(2, fn ->
+      wait(fn -> snoozed(job, 2) end)
+      0 = Repo.aggregate(Attempt, :count)
+      0 = (Repo.get(Mondek.CorrelationCredit, row.id) || %{spent: 0}).spent
+      send(first.pid, :release)
+      {:ok, :ok} = Task.await(first)
+      {pid, id, _} = arrival("routine", "/sink")
+      true = id == row.id
+      second = hold(id)
+      send(pid, :release)
+      wait(fn -> snoozed(job, 4) and Repo.reload!(job).args["receipt"] != nil end)
+      1 = Repo.aggregate(Attempt, :count)
+      1 = Repo.get!(Mondek.CorrelationCredit, id).spent
+      send(second.pid, :release)
+      {:ok, :ok} = Task.await(second)
+      wait(fn -> Repo.reload!(job).state == "completed" end)
+      "delivered" = Repo.reload!(row).status
+      1 = Repo.aggregate(Attempt, :count)
+      1 = Repo.get!(Mondek.CorrelationCredit, id).spent
+      %{snoozes: Repo.reload!(job).meta["snoozed"], attempts: Repo.reload!(job).attempt, spent: 1}
+    end)
+  end
+
+  defp snoozed(job, count) do
+    j = Repo.reload!(job)
+
+    j.state == "scheduled" and j.attempt == 0 and (j.meta["snoozed"] || 0) >= count
+  end
+
+  defp hold(id) do
+    parent = self()
+
+    task =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          Repo.one!(from o in Occurrence, where: o.id == ^id, lock: "FOR UPDATE")
+          send(parent, :locked)
+
+          receive do
+            :release -> :ok
+          after
+            10000 -> raise "lock probe timed out"
+          end
+        end)
+      end)
+
+    receive do
+      :locked -> task
+    after
+      2000 -> raise "owner lock unavailable"
     end
   end
 
@@ -355,6 +428,16 @@ defmodule NotificationRoutedProfile do
       wait(fn -> Repo.exists?(Occurrence) end)
       urgent = probe(@peer, "readiness", "/peer")
 
+      {deny_us, {:ok, "pending"}} =
+        :timer.tc(fn ->
+          Mondek.NotificationRestrictions.deny(
+            Ecto.UUID.generate(),
+            "ops",
+            "runner:" <> Ecto.UUID.generate(),
+            "profile"
+          )
+        end)
+
       true =
         Repo.exists?(
           from j in Oban.Job,
@@ -389,14 +472,76 @@ defmodule NotificationRoutedProfile do
       expected = 2 * @gaps
       ^expected = count
 
+      elapsed = now() - started
+
+      [[event]] =
+        Repo.query!(
+          "SELECT event_id::text FROM notification_decision_work WHERE kind='monitoring'"
+        ).rows
+
+      ids =
+        Repo.all(from o in Occurrence, where: not is_nil(o.monitoring_incident_id), select: o.id)
+        |> MapSet.new()
+
+      parent = self()
+
+      replay =
+        Task.async(fn ->
+          :ok =
+            :telemetry.attach(
+              __MODULE__,
+              [:mondek, :repo, :query],
+              &__MODULE__.guard/4,
+              {self(), parent}
+            )
+
+          try do
+            Mondek.NotificationQualification.stage(event)
+          after
+            :telemetry.detach(__MODULE__)
+          end
+        end)
+
+      receive do
+        :guard -> :ok
+      after
+        5000 -> raise "Replay never acquired the recipient guard"
+      end
+
+      {revoke_us, {:ok, "pending"}} =
+        :timer.tc(fn ->
+          Mondek.NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "profile")
+        end)
+
+      nil = Task.yield(replay, 0)
+      {:ok, reused} = Task.await(replay, 120_000)
+      true = Enum.all?(reused, &(&1.id in ids))
+
+      ^expected =
+        Repo.aggregate(from(o in Occurrence, where: not is_nil(o.monitoring_incident_id)), :count)
+
+      {:ok, :blocked} = Mondek.NotificationQualification.admit_routed(Enum.at(ids, 0))
+
       %{
+        deny_ms: deny_us / 1000,
+        revoke_ms: revoke_us / 1000,
+        replay_ms: (now() - started - elapsed) / 1000,
+        reused: length(reused),
         interruptions: @gaps,
         messages: count,
-        elapsed_ms: (now() - started) / 1000,
+        elapsed_ms: elapsed / 1000,
         urgent: urgent
       }
     end)
   end
+
+  def guard(_, _, %{query: sql}, {pid, parent}) when self() == pid do
+    if String.contains?(sql, "notification_recipient_guards") and
+         String.contains?(sql, "FOR SHARE") and !Process.put(:triggered, true),
+       do: send(parent, :guard)
+  end
+
+  def guard(_, _, _, _), do: :ok
 
   defp sample(id, key, health) do
     report =

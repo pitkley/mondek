@@ -156,3 +156,9 @@ The condition lock protects the latest captured event, each recipient’s cycle 
 Monitoring staging takes independent transactions sized by endpoint fanout. Release the guards between pages and recheck all live controls on the next page. Only the frozen event and policy revision carry forward. Each restoration query is restricted to that page’s interruptions, even after the owner closes.
 
 When replacing a blocked projection, lock the original owner again, verify the current version and review token, check for late receipts and transfer the remaining credit in the same transaction. The old version and its attempts remain immutable evidence. An earlier acceptance can settle the obligation after replacement. Superseding a pending opening at closure never discards an admitted attempt or its recovery scope.
+
+## Routed delivery and capacity
+
+Staging commits durable jobs with their named obligations. Monitoring loss pages target at most 32 messages per transaction and reacquire owner and recipient guards for each page. A replay starts at the beginning. An admission takes a transaction permit before checkout, uses a 60 ms local lock timeout, resolves the latest version and commits its attempt before transport. Release the permit during I/O. If receipt recording times out, save only the attempt ID, result class, delivery class and delay on the job and retry recording. A crash before that handoff can leave an ambiguous attempt.
+
+The [cutover protocol](NOTIFICATION-CUTOVER.md) keeps producer drains outside activation locks. Removal snapshots a change counter, scans for outstanding coverage outside the writer gate and rechecks under the gate. A concurrent change invalidates the review. Persist a required denial independently so a timeout during a later capacity change cannot restore disclosure.

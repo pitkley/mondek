@@ -1,6 +1,6 @@
 # Comparing proposed notification decisions
 
-This is an internal controller qualification tool. Production continues to use the installation's existing recipient, delivery controls and destination selection. The [operator preview](NOTIFICATION-PROJECT.md) remains read-only. No HTTP endpoint installs a policy or accepts a restriction. Comparison grants and denials affect the recorded proposal and the isolated qualification path below. Keep every live receiver appropriate for the full installation audience.
+This guide covers isolated comparison and manual qualification. Production continues to use the installation's existing recipient, delivery controls and destination selection. The [operator preview](NOTIFICATION-PROJECT.md) remains read-only. The [cutover rehearsal](NOTIFICATION-CUTOVER.md) also exercises guarded policy writes, automatic staging and real loopback transport. Keep every live receiver appropriate for the full installation audience.
 
 ## Reproduce the comparison
 

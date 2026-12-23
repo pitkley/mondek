@@ -91,3 +91,7 @@ Send `POST /api/v1/incidents/monitoring-loss/{id}/acknowledge` with `revision` s
 ## Correlation cases
 
 [Runtime correlation](RUNTIME-INCIDENT-CORRELATION.md) adds cases, a manual candidate picker, and read-only provenance. Health detail includes its episode’s current membership and a separate [hint-based candidate ranking](RUNTIME-INCIDENT-CORRELATION.md#inspect-hinted-candidates). Manual mutations use the reviewed preview/apply endpoints. Individual controls remain independent. Membership changes can end case acknowledgements and release unstarted batch reservations. See [opt-in exact batch delivery](EXACT-BATCH-DELIVERY.md).
+
+## Notification project changes
+
+The [preview](NOTIFICATION-PROJECT.md) is read-only. The additional POST operations under `/api/v1/notification-project` are for the [guarded cutover rehearsal](NOTIFICATION-CUTOVER.md). A fresh production installation returns HTTP 409 with `routing_disabled` for these changes. Treat review tokens as short-lived confirmations bound to the reviewed inputs. Handle a stale review by fetching current evidence and asking the operator to decide again. See the [route list](API-ROUTES.md) and [request schemas](../contracts/http/v1/openapi.json).

@@ -22,6 +22,12 @@ Migration `20261223080000` adds current condition membership per recipient and r
 
 The initial revision has no comparison policy. Existing delivery stays on the installation selection. No historical events, proposed decisions, attempts or credits are synthesized. Startup adds the comparison queue and control invalidations. Keep the matching database backup for binary rollback after new writes. Removing an internal [comparison policy](NOTIFICATION-COMPARISON.md) leaves the database schema and historical decisions in place.
 
+### Guarded routing rehearsal
+
+Stop older controllers and back up PostgreSQL and the matching destination and application configuration together. Migration `20261223090000` checks both directions of endpoint ownership, the unique index and historical messages in 500-row pages. Allow time for the scan. After interruption restart with the same files and database to resume from the last committed page. Investigate validation failures before starting delivery. Never clear the cursor to skip a failure.
+
+Migrations `20261224010000` through `20261224040000` add the live policy marker, routing health, removal fence and missed notification and release records. Upgrading alone leaves installation delivery selected. A [reviewed policy removal](NOTIFICATION-CUTOVER.md) preserves the new history. Returning to an older binary after new writes requires restoring the matching backup. The disposable upgrade profile exercises policy rollback and two application restarts with loopback transport, without testing a packaged binary downgrade.
+
 ## Notification destination activation
 
 Migration `20261222170000` creates one activation record. Existing installations keep their settings and activate automatically on startup. Stop pre-upgrade controllers before migration because they do not check the generation. To adopt a [private destination file](NOTIFICATION-DESTINATIONS.md), include prior receivers whose work must drain. After first activation an enabled controller requires a valid file. Roll back configuration with a higher file revision. Never clear the activation record to bypass a mismatch.
