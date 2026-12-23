@@ -86,8 +86,134 @@ defmodule Mondek.NotificationQualification do
   def finish_group(id, result),
     do: Mondek.NotificationEnvelope.finish(id, result, &finish_locked/3)
 
+  def stage_page(event_id, job_id),
+    do:
+      Mondek.MonitoringQualification.stage_page(event_id, job_id, &transaction/4, &stage_locked/1)
+
   def stage(event_id),
     do: Mondek.MonitoringQualification.stage(event_id, &transaction/4, &stage_locked/1)
+
+  def admit_monitoring(job) do
+    event = job.args["monitoring_event"]
+
+    transaction(event, nil, fn c ->
+      unless c.kind == "monitoring" and c.live, do: Repo.rollback(:inactive_route)
+
+      case Mondek.MonitoringDispatch.rows(job, c.at) do
+        {:wait, _} = delay ->
+          delay
+
+        [] ->
+          :ended
+
+        [{first, _} | _] = members ->
+          p = first.projection
+
+          unless p["event"] == event and p["revision"] == c.revision,
+            do: Repo.rollback(:inactive_route)
+
+          if Enum.any?(members, fn {o, _} -> o.status == "delivering" end) and
+               Repo.exists?(
+                 from a in Attempt,
+                   join: o in Occurrence,
+                   on: o.id == a.occurrence_id,
+                   where:
+                     fragment("?.monitoring_dispatch_id=?", o, ^job.id) and a.status == "started" and
+                       a.started_at > ^DateTime.add(c.at, -60)
+               ) do
+            :busy
+          else
+            opening = p["purpose"] == "failure"
+
+            actions =
+              if opening,
+                do: Map.new(actions(c), &{{&1["fact_id"], &1["recipient"]}, &1}),
+                else: %{}
+
+            legacy =
+              if opening,
+                do:
+                  Mondek.MonitoringQualification.legacy_attempts(
+                    c.owner,
+                    Enum.map(members, fn {o, _} -> o.projection["fact"] end),
+                    [p["endpoint"]]
+                  ),
+                else: MapSet.new()
+
+            members = if opening, do: members, else: refresh_closures(c, job, members)
+
+            groups =
+              Enum.group_by(
+                members,
+                fn {o, credit} ->
+                  key = {o.projection["fact"], p["recipient"]}
+                  monitoring_state(c, o, credit, actions[key], legacy)
+                end,
+                &elem(&1, 0)
+              )
+
+            Mondek.MonitoringDispatch.admit(c, job, groups)
+          end
+      end
+    end)
+  end
+
+  # A denial at closure leaves an obligation without disclosable bytes.
+  # On restoration rebuild only from the actual attempted memberships.
+  defp refresh_closures(c, job, members) do
+    for {o, credit} = pair <- members do
+      p = o.projection
+
+      with true <-
+             is_nil(p["body"]) and credit.spent == 0 and
+               not NotificationDelivery.expired?(o, c.at),
+           true <- permitted(c, p),
+           {:ok, body, manifest} <- render_recovery(c, p) do
+        fresh = successor(%{c | row: o}, %{p | "body" => body, "manifest" => manifest}, nil)
+        Mondek.MonitoringDispatch.assign!([Ecto.UUID.dump!(fresh.id)], job.id)
+        {fresh, credit}
+      else
+        _ -> pair
+      end
+    end
+  end
+
+  defp monitoring_state(c, o, credit, action, legacy) do
+    p = o.projection
+    opening = p["purpose"] == "failure"
+
+    cond do
+      opening and (c.terminal or p["fact"] in c.restored or {p["fact"], p["endpoint"]} in legacy) ->
+        :ended
+
+      NotificationDelivery.expired?(o, c.at) ->
+        :expired
+
+      credit.spent >= credit.limit ->
+        :exhausted
+
+      not permitted(c, p) or
+          not NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied) ->
+        :blocked
+
+      is_nil(p["body"]) or not NotificationProjection.matches?(p["manifest"], p["body"]) ->
+        :blocked
+
+      not NotificationDelivery.enabled?() ->
+        :held
+
+      opening and not is_nil(action) and action["status"] == "held" ->
+        :held
+
+      opening and
+          (is_nil(action) or action["status"] != "direct" or
+             p["destination"] not in action["destinations"]) ->
+        :blocked
+
+      true ->
+        :send
+    end
+  end
 
   def admit(id), do: message(id, &admission/1)
 
@@ -251,8 +377,42 @@ defmodule Mondek.NotificationQualification do
   end
 
   @doc false
-  def with_exhausted(id, action, fun) do
-    message(id, fn c ->
+  def with_exhausted(ids, action, fun) when is_list(ids) do
+    snapshots = interruption_snapshots(ids)
+    Map.new(ids, fn id -> {id, exhausted(id, action, snapshots, fun)} end)
+  end
+
+  def with_exhausted(id, action, fun), do: exhausted(id, action, %{}, fun)
+
+  # Decode only the reviewed interruptions from each immutable outage.
+  # Each member still checks current permission, support and receipts in
+  # its own transaction. Do not retain live gates between members.
+  defp interruption_snapshots(ids) do
+    rows =
+      Repo.query!(
+        """
+        WITH selected AS (
+          SELECT (projection->>'event')::uuid AS event_id, jsonb_agg(projection->>'fact') AS facts
+          FROM occurrences
+          WHERE id=ANY($1::uuid[]) AND monitoring_incident_id IS NOT NULL
+          GROUP BY 1
+        )
+        SELECT event_id::text, owner_id::text, policy_revision, evidence-'facts',
+          jsonb_path_query_array(evidence->'facts', '$[*] ? (@.id == $ids[*])',
+            jsonb_build_object('ids', selected.facts))
+        FROM selected JOIN notification_decision_work USING(event_id)
+        WHERE kind='monitoring'
+        """,
+        [Enum.map(ids, &Ecto.UUID.dump!/1)]
+      ).rows
+
+    for [event, owner, revision, evidence, facts] <- rows, fact <- facts, into: %{} do
+      {{event, fact["id"]}, [["monitoring", owner, revision, Map.put(evidence, "facts", [fact])]]}
+    end
+  end
+
+  defp exhausted(id, action, snapshots, fun) do
+    message(id, snapshots, fn c ->
       o = c.row
       p = o.projection
 
@@ -286,10 +446,15 @@ defmodule Mondek.NotificationQualification do
     end)
   end
 
-  defp message(id, fun) do
+  defp message(id, fun), do: message(id, %{}, fun)
+
+  defp message(id, snapshots, fun) do
     case Repo.get(Occurrence, id) do
-      %Occurrence{projection: %{"event" => event}} -> transaction(event, id, fun)
-      _ -> {:error, :unknown_message}
+      %Occurrence{projection: %{"event" => event} = projection} ->
+        transaction(event, id, fun, snapshots[{event, projection["fact"]}])
+
+      _ ->
+        {:error, :unknown_message}
     end
   end
 
@@ -910,7 +1075,7 @@ defmodule Mondek.NotificationQualification do
   defp insert(c, p, target, prior) do
     row = Repo.insert!(build(c, p, target, prior))
 
-    if is_nil(prior) and c.live and
+    if is_nil(prior) and c.live and (c.kind != "monitoring" or is_binary(p["released_by"])) and
          (p["revision"] == c.revision or NotificationPolicy.live?(p["revision"])) do
       Mondek.RoutedNotificationWorker.enqueue!(row)
     end
@@ -1000,52 +1165,89 @@ defmodule Mondek.NotificationQualification do
         |> Enum.group_by(fn [r, endpoint, cycle, _] -> {r, endpoint, cycle} end, &List.last/1)
       end
 
-    for {scope, [o | _] = versions} <- Enum.sort(groups),
-        ids = if(resolved, do: Map.get(resolved, scope, []), else: :all),
-        ids != [] do
-      p = o.projection
+    monitoring = c.kind == "monitoring" and c.live
 
-      reason =
-        if c.kind == "monitoring",
-          do: Mondek.MonitoringMembership.terminal_kind(p["fact"]),
-          else: reason
+    restored =
+      if monitoring do
+        Repo.all(
+          from i in Mondek.MonitoringInterruption,
+            where: i.gap_id in ^MapSet.to_list(c.restored) and not is_nil(i.evidence),
+            select: i.gap_id
+        )
+        |> MapSet.new()
+      end
 
-      key =
-        cond do
-          temporary -> c.id
-          c.kind == "monitoring" -> p["fact"]
-          p["cycle"] -> "closure/" <> p["cycle"]
-          true -> "closure"
-        end
+    rows =
+      for {scope, [o | _] = versions} <- Enum.sort(groups),
+          ids = if(resolved, do: Map.get(resolved, scope, []), else: :all),
+          ids != [] do
+        p = o.projection
 
-      terminal =
-        Map.merge(p, %{
-          "key" => key,
-          "purpose" => if(temporary, do: "temporary_recovery", else: "closure"),
-          "boundary" => reason,
-          "origins" => Enum.map(versions, & &1.id),
-          "resolved_ids" => if(ids != :all, do: ids),
-          "incident" => o.incident_id,
-          "temporary_revision" => c.evidence["revision"],
-          "delivery_class" =>
-            if(Enum.any?(versions, &(&1.projection["delivery_class"] == "immediate")),
-              do: "immediate",
-              else: "routine"
-            ),
-          "exact_case_eligible" => false
-        })
+        reason =
+          cond do
+            monitoring -> if p["fact"] in restored, do: "monitoring_restored", else: "withdrawal"
+            c.kind == "monitoring" -> Mondek.MonitoringMembership.terminal_kind(p["fact"])
+            true -> reason
+          end
 
-      target = %{
-        payload: Map.take(o.payload, ~w(webhook_delivery email)),
-        destination: o.destination
-      }
+        key =
+          cond do
+            temporary -> c.id
+            c.kind == "monitoring" -> p["fact"]
+            p["cycle"] -> "closure/" <> p["cycle"]
+            true -> "closure"
+          end
 
-      candidate =
-        case render_recovery(c, terminal) do
-          {:ok, payload, manifest} -> %{terminal | "manifest" => manifest, "body" => payload}
-          _ -> %{terminal | "body" => nil}
-        end
+        terminal =
+          Map.merge(p, %{
+            "key" => key,
+            "purpose" => if(temporary, do: "temporary_recovery", else: "closure"),
+            "boundary" => reason,
+            "origins" => Enum.map(versions, & &1.id),
+            "resolved_ids" => if(ids != :all, do: ids),
+            "incident" => o.incident_id,
+            "temporary_revision" => c.evidence["revision"],
+            "stage_event" => c.id,
+            "delivery_class" =>
+              if(Enum.any?(versions, &(&1.projection["delivery_class"] == "immediate")),
+                do: "immediate",
+                else: "routine"
+              ),
+            "exact_case_eligible" => false
+          })
 
+        target = %{
+          payload: Map.take(o.payload, ~w(webhook_delivery email)),
+          destination: o.destination
+        }
+
+        candidate =
+          case render_recovery(
+                 c,
+                 terminal,
+                 Enum.sort_by(versions, & &1.id) |> Enum.map(& &1.projection)
+               ) do
+            {:ok, payload, manifest} -> %{terminal | "manifest" => manifest, "body" => payload}
+            _ -> %{terminal | "body" => nil}
+          end
+
+        {candidate, target}
+      end
+
+    if monitoring do
+      rows
+      |> Enum.group_by(fn {p, _} -> is_binary(p["released_by"]) end)
+      |> Enum.flat_map(fn
+        {false, grouped} -> Mondek.MonitoringQualification.reserve_page(c, grouped)
+        {true, released} -> reserve_recoveries(c, released)
+      end)
+    else
+      reserve_recoveries(c, rows)
+    end
+  end
+
+  defp reserve_recoveries(c, rows) do
+    for {candidate, target} <- rows do
       row = reserve(c, {candidate, target})
 
       if row && is_nil(candidate["body"]) && row.status == "pending" do
@@ -1063,6 +1265,10 @@ defmodule Mondek.NotificationQualification do
         from o in Occurrence, where: o.id in ^p["origins"], order_by: o.id, select: o.projection
       )
 
+    render_recovery(c, p, originals)
+  end
+
+  defp render_recovery(c, p, originals) do
     if length(originals) != length(p["origins"]), do: Repo.rollback(:missing_provenance)
 
     NotificationProjection.recovery(

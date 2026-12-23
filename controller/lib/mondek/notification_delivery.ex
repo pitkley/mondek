@@ -241,10 +241,13 @@ defmodule Mondek.NotificationDelivery do
   @doc "The group admission checks each member and binds the complete envelope digest."
   def render_group(row, bytes) when is_binary(bytes) do
     with true <- byte_size(bytes) <= @max_projection,
-         {:ok, %{"kind" => kind, "members" => members, "count" => count}} <- Jason.decode(bytes),
+         {:ok, %{"kind" => kind, "members" => members, "count" => count} = doc} <-
+           Jason.decode(bytes),
          true <-
            kind in ~w(exact_case interruptions) and is_list(members) and
-             count in 2..100 and length(members) == count do
+             ((count in 2..100 and length(members) == count) or
+                (kind == "interruptions" and is_integer(count) and count > 0 and
+                   length(members) == min(count, 20) and doc["path"] == "/notifications")) do
       encode_projection(row, bytes)
     else
       _ -> {:error, :unsafe_projection}

@@ -76,14 +76,14 @@ defmodule Mondek.MonitoringQualification do
     case Repo.query!(
            """
            WITH page AS (
-             SELECT w.*, j.queue,
+             SELECT w.*, j.queue, (j.args->>'terminal')::boolean AS prior_terminal,
                greatest(1,$3::int / greatest(1,(SELECT count(*)::int FROM jsonb_object_keys(s.endpoints)))) AS page_size
              FROM notification_decision_work w
              JOIN notification_policy_snapshots s ON s.revision=w.policy_revision
              JOIN oban_jobs j ON j.id=w.staging_job
              WHERE w.event_id=$1 AND w.staging_job=$2 AND w.kind='monitoring'
            )
-           SELECT owner_id::text, policy_revision, queue, staging_offset,
+           SELECT owner_id::text, policy_revision, queue, prior_terminal, staging_offset,
              coalesce(staging_pass_version, staging_version), jsonb_array_length(evidence->'facts'),
              evidence - 'facts',
              jsonb_path_query_array(evidence->'facts', '$[$first to $last]',
@@ -95,7 +95,7 @@ defmodule Mondek.MonitoringQualification do
       [] ->
         {:ok, :obsolete}
 
-      [[owner, revision, queue, offset, version, total, evidence, facts]] ->
+      [[owner, revision, queue, prior_terminal, offset, version, total, evidence, facts]] ->
         snapshot = [["monitoring", owner, revision, Map.put(evidence, "facts", facts)]]
 
         stage = fn c ->
@@ -115,15 +115,18 @@ defmodule Mondek.MonitoringQualification do
               stage_locked.(c)
               next = offset + length(facts)
 
-              if next < total do
-                # A new Oban ID yields to other waiting events on this queue.
-                NotificationStagingWorker.schedule!(event, queue, next, version)
-              else
-                MonitoringDispatch.ready!(event)
+              cond do
+                current != version or (offset > 0 and prior_terminal != c.terminal) ->
+                  # An outage may have ended partway through this pass.
+                  # Revisit the prefix before dispatching any partial recovery.
+                  NotificationStagingWorker.schedule!(event, queue, 0, nil)
 
-                if current != version,
-                  do: NotificationStagingWorker.schedule!(event, queue, 0, nil),
-                  else: complete!(id)
+                next < total ->
+                  NotificationStagingWorker.schedule!(event, queue, next, version, c.terminal)
+
+                true ->
+                  MonitoringDispatch.ready!(event)
+                  complete!(id)
               end
 
             [[_]] ->
@@ -146,7 +149,7 @@ defmodule Mondek.MonitoringQualification do
 
   @doc """
   Under the monitoring and recipient guards, persist one page of live
-  interruption openings. The obligation key excludes the recipient, so
+  interruption openings or closures. The obligation key excludes the recipient, so
   neither adoption nor a changed grant can mint another credit.
   """
   def reserve_page(%{kind: "monitoring", live: true}, []), do: []
@@ -155,15 +158,22 @@ defmodule Mondek.MonitoringQualification do
     candidates = Enum.uniq_by(candidates, fn {p, _} -> key(p) end)
     facts = Enum.uniq(for {p, _} <- candidates, do: p["fact"])
     endpoints = Enum.uniq(for {p, _} <- candidates, do: p["endpoint"])
-    prior = existing(c.owner, facts, endpoints)
+    [{%{"purpose" => purpose}, _} | _] = candidates
+    prior = existing(c.owner, facts, endpoints, purpose)
     pending = Enum.reject(candidates, fn {p, _} -> Map.has_key?(prior, key(p)) end)
 
     attempted =
-      if pending == [], do: MapSet.new(), else: legacy_attempts(c.owner, facts, endpoints)
+      if pending == [] or purpose == "closure",
+        do: MapSet.new(),
+        else: legacy_attempts(c.owner, facts, endpoints)
 
     new =
       for {p, target} <- pending, key(p) not in attempted do
         NotificationQualification.build(c, p, target, nil)
+        |> Map.put(
+          :transport_expires_at,
+          if(is_nil(p["body"]), do: Mondek.NotificationDelivery.transport_deadline(c.at))
+        )
         |> Map.take(Occurrence.__schema__(:fields))
       end
 
@@ -175,16 +185,16 @@ defmodule Mondek.MonitoringQualification do
         do: row
   end
 
-  defp key(%{"purpose" => "failure", "fact" => id, "key" => id, "endpoint" => endpoint}),
+  defp key(%{"fact" => id, "key" => id, "endpoint" => endpoint}),
     do: {id, endpoint}
 
-  defp existing(owner, facts, endpoints) do
+  defp existing(owner, facts, endpoints, purpose) do
     Repo.all(
       from n in NotificationObligation,
         join: o in Occurrence,
         on: o.obligation_id == n.id,
         where:
-          n.owner_kind == "monitoring" and n.owner_id == ^owner and n.purpose == "failure" and
+          n.owner_kind == "monitoring" and n.owner_id == ^owner and n.purpose == ^purpose and
             n.evidence_key in ^facts and n.destination_identity in ^endpoints,
         distinct: [n.evidence_key, n.destination_identity],
         order_by: [desc: o.message_version],
@@ -227,9 +237,14 @@ defmodule Mondek.MonitoringQualification do
     # rows for dispatch, independent of the order of RETURNING.
     {count, rows} = Repo.insert_all(Occurrence, attrs, returning: true)
     limit = Application.get_env(:mondek, :notification_max_attempts, 100)
-    members = for o <- rows, do: %{occurrence_id: o.id, gap_id: o.projection["fact"], position: 1}
+
+    members =
+      for o <- rows,
+          o.kind == "firing",
+          do: %{occurrence_id: o.id, gap_id: o.projection["fact"], position: 1}
+
     credits = for o <- rows, do: %{occurrence_id: o.id, epoch: 1, limit: limit, spent: 0}
-    {^count, _} = Repo.insert_all(MonitoringNoticeMember, members)
+    Repo.insert_all(MonitoringNoticeMember, members)
     {^count, _} = Repo.insert_all(CorrelationCredit, credits)
     Map.new(rows, &{key(&1.projection), &1})
   end

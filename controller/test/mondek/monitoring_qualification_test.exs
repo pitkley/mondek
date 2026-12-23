@@ -152,12 +152,45 @@ defmodule Mondek.MonitoringQualificationTest do
     assert staging_job(event) == second
     :ok = NotificationStagingWorker.perform(second)
     assert routed_jobs() == []
+
+    for _ <- 1..2 do
+      :ok = NotificationStagingWorker.perform(staging_job(event))
+      assert routed_jobs() == []
+    end
+
     :ok = NotificationStagingWorker.perform(staging_job(event))
-    assert length(routed_jobs()) == 2
-    for _ <- 1..3, do: :ok = NotificationStagingWorker.perform(staging_job(event))
     assert is_nil(staging_job(event))
     assert length(routed_jobs()) == 2
     assert Repo.aggregate(Occurrence, :count) == 78
+  end
+
+  test "closing midway through replay revisits the first page before dispatch even before comparison" do
+    expand()
+    {event, _} = outage()
+    for _ <- 1..3, do: :ok = NotificationStagingWorker.perform(staging_job(event))
+    opening = routed_jobs()
+
+    for job <- opening do
+      {:ok, envelope} = NotificationQualification.admit_monitoring(job)
+
+      {:ok, {:ok, :ok}} =
+        Repo.transaction(fn -> Mondek.MonitoringDispatch.finish(envelope.id, :accepted, nil) end)
+    end
+
+    Repo.transaction(fn -> NotificationStagingWorker.enqueue!(event) end)
+    :ok = NotificationStagingWorker.perform(staging_job(event))
+    Repo.update_all(ResultStream, set: [retired_at: DateTime.add(at(), 86401)])
+    {:ok, _} = MonitoringLoss.reconcile(DateTime.add(at(), 86402))
+
+    for _ <- 1..3 do
+      :ok = NotificationStagingWorker.perform(staging_job(event))
+      assert routed_jobs() -- opening == []
+    end
+
+    :ok = NotificationStagingWorker.perform(staging_job(event))
+    assert is_nil(staging_job(event))
+    assert [_, _] = routed_jobs() -- opening
+    assert 78 == Repo.aggregate(from(o in Occurrence, where: o.kind == "resolved"), :count)
   end
 
   test "a recipient-specific Immediate preference reserves a separate queue across pages" do
