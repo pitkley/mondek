@@ -113,19 +113,22 @@ Run the same routed profile with the following arguments in isolated test Postgr
 | --- | --- |
 | `--held 0`, `--held 100`, `--held 400` | New Immediate calls after 128, 102 and 100 ms from commit. Receipts after 163, 137 and 125 ms. The count is acknowledged individual alerts on the same receiver. This excludes acknowledgement writes. |
 | `--stage 2` | Two 5,000-interruption events on the same runner, two destinations and real comparison workers. The unrelated urgent call took 102 ms from commit, 217 ms from the start of ingestion and 127 ms from commit to receipt. Staging and dispatch lag measured 122 and 32 ms. All 20,000 obligations staged in 51.1 s. Denial during staging took 32 ms and revocation during replay took 21 ms. Replay took 11.1 s. Routine transport was disabled for this measurement. |
-| `--groups` | With live Routine workers, 128 interruptions and two loopback receivers, one receiver accepted four opening calls and four withdrawals. The other accepted five of each. Both received the full set with individual receipts for all 512 obligations. The largest call contained 32 members. |
+| `--groups` and `--groups 5000` | Two loopback receivers each got one opening and one withdrawal for 128 and 5,000 interruptions respectively. Each summary contains the authorized total, 20 examples and the controller path. The larger run checked 20,000 accepted member attempts across four calls. |
+| `--groups retry` | For 128 interruptions, one receiver returned 503 and the other 429 with a 32-second Retry-After. Each got two opening calls including the failure, then one withdrawal. All 512 obligations had accepted receipts after 768 member attempts. |
 
 Acknowledging an individual incident parks available first attempts in the acknowledgement transaction. Timed ends and control changes wake held work. Other scopes can require one admission pass before parking. Exercise a cold maintenance window and an installation with multiple runners separately before inferring a general latency bound.
 
 ### Immediate monitoring loss during a Routine outage
 
-The current worker processes one page of up to 32 projected messages per job. It commits the cursor, obligations and tail-queued successor together. Replayed jobs must still own the cursor. Changes during a pass request one further pass. Immediate monitoring loss has a separate staging slot. A monitoring event shares one runner or coverage selector across all interruptions, so the most urgent mapped recipient determines its staging queue. Each recipient still has its own delivery class and admission checks.
+The current worker processes one page of up to 32 projected messages per job. It commits the cursor, obligations and tail-queued successor together. Replayed jobs must still own the cursor. A change in staging version or incident closure during a pass restarts it before dispatch. A closure racing replay previously split a 5,000-member withdrawal into 4,920 and 80 per receiver. The profile now requires exactly one call for each wave and receiver. Immediate monitoring loss has a separate staging slot. A monitoring event shares one runner or coverage selector across all interruptions, so the most urgent mapped recipient determines its staging queue. Each recipient still has its own delivery class and admission checks.
 
 Use `--urgent-loss 10` or `--urgent-loss 40` with the routed profile. A second runner loses one output after the first runner has started staging 5,000 Routine interruptions across two destinations. Both Routine workers run. Measurements start after the first comparison and include ongoing ingestion through delivery of all 10,001 obligations. First call and receipt are timed from the second loss commit, excluding loss detection. Receipt includes polling.
 
 | Offered/s | Achieved/s | Reports | Ingest / checkout p95 ms | Routine messages staged before loss | Loss transaction ms | First call / receipt ms | Full observation s |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 10 | 8.89 | 190 | 71.63 / 0.075 | 64 | 34.59 | 225.42 / 276.14 | 21.38 |
-| 40 | 34.93 | 670 | 52.00 / 0.057 | 128 | 15.46 | 151.56 / 187.55 | 19.18 |
+| 10 | 8.85 | 170 | 50.75 / 0.111 | 64 | 22.85 | 119.76 / 147.39 | 19.21 |
+| 40 | 35.29 | 684 | 51.54 / 0.060 | 64 | 27.87 | 150.49 / 202.95 | 19.38 |
 
-Both Immediate calls arrived before the Routine event finished staging and within the 250 ms target. Both ingestion p95 values exceeded 50 ms, despite low checkout waits. These single local runs include concurrent development work. They do not measure a second loss during the final large dispatch transaction, or establish a production latency guarantee.
+Both Immediate calls arrived before the Routine event finished staging and within the 250 ms target. Both ingestion p95 values exceeded 50 ms, despite low checkout waits. Earlier runs during concurrent development measured 71.63 and 52.00 ms respectively. These local runs measure through final delivery. They do not measure a second loss arriving during the final large dispatch transaction, or establish a production latency guarantee.
+
+On a freshly populated database the original qualification join across gaps, streams and assignments sometimes exceeded the 15-second database timeout. Large runner events now load eligible gaps and check their stream and assignment IDs separately under the same loss lock. The 5,000-member opening and withdrawal run completed without a timeout after that change. Keep the ingestion target open and repeat on representative hardware before cutover.
