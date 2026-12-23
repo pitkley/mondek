@@ -85,6 +85,10 @@ defmodule Mondek.NotificationPolicy do
 
       change(live, project, fn ->
         guard_mode!(live)
+
+        if live and not live?() and Mondek.NotificationAdoption.blocks_activation?(),
+          do: Repo.rollback(:unsent_legacy_work)
+
         if live, do: Mondek.NotificationCapacity.verify!(project)
         NotificationProjectPreview.verify!(manifest, review_token, mounted)
 
@@ -148,6 +152,7 @@ defmodule Mondek.NotificationPolicy do
                do: Repo.rollback(:stale_review)
 
         if epoch && epoch != removal_epoch(), do: Repo.rollback(:stale_review)
+        if live and Mondek.LegacyRecovery.outstanding?(), do: Repo.rollback(:outstanding_endpoint)
 
         recipients =
           Enum.map(file.active_ids, &owner(identity(file, &1))) |> Enum.reject(&is_nil/1)

@@ -164,11 +164,15 @@ defmodule Mondek.NotificationWorker do
           {occurrence, eligibility}
         end
 
-      eligibility =
-        if eligibility == :eligible and
-             not Mondek.NotificationLegacyAdmission.allowed?(occurrence),
-           do: {:gated, ["legacy_disclosure"], DateTime.add(at, 30)},
-           else: eligibility
+      {eligibility, payload} =
+        if eligibility == :eligible do
+          case Mondek.NotificationLegacyAdmission.payload(occurrence) do
+            {:ok, payload} -> {:eligible, payload}
+            :blocked -> {{:gated, ["legacy_disclosure"], DateTime.add(at, 30)}, nil}
+          end
+        else
+          {eligibility, nil}
+        end
 
       {reasons, due} =
         case eligibility do
@@ -235,7 +239,7 @@ defmodule Mondek.NotificationWorker do
                 Repo.insert!(%Attempt{occurrence_id: id, status: "started", started_at: at})
 
               occurrence = Monitoring.change(occurrence, %{status: "delivering"})
-              {occurrence, attempt}
+              {%{occurrence | payload: payload}, attempt}
           end
       end
     end)

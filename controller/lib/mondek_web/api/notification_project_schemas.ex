@@ -145,6 +145,9 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
           ),
         legacy_work:
           S.record(%{
+            blocks_activation: S.boolean(),
+            guidance: S.string(),
+            total: S.integer(),
             by_destination:
               S.array(
                 S.record(%{destination: S.string(), open: S.integer(), unsettled: S.integer()})
@@ -154,6 +157,9 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
                 S.record(%{
                   id: S.string(),
                   owner: S.string(),
+                  owner_kind: S.string(),
+                  kind: S.string(),
+                  blocks_activation: S.boolean(),
                   status: S.string(),
                   open: S.boolean(),
                   destination: S.string()
@@ -163,6 +169,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
         routing_health:
           S.nullable(
             S.record(%{
+              exhausted: S.integer(),
               status: S.string(),
               count: S.integer(),
               attempts: S.integer(),
