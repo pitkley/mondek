@@ -20,7 +20,7 @@ defmodule Mondek.RoutedNotificationDocument do
         "created_at" => Mondek.Monitoring.iso(at)
       },
       "incident" => %{
-        "id" => nil,
+        "id" => get_in(body, ["incident", "id"]),
         "type" => body["incident_type"],
         "url" => String.trim_trailing(origin, "/") <> "/notifications",
         "closure_reason" => closure(body["kind"])
