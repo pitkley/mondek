@@ -162,7 +162,9 @@ defmodule MondekWeb.CorrelationTest do
     tmp_dir: dir
   } do
     Mondek.NotificationFanout.configure(dir)
+    Mondek.NotificationComparisonFixture.install!()
     refs = [episode(), ref(app_incident())]
+    Mondek.NotificationComparisonFixture.compare!()
     {:ok, draft} = Mondek.Correlations.preview(proposal(refs), at())
     {:ok, receipt} = Mondek.Correlations.apply(draft["review_token"], at())
     id = receipt["case_id"]
@@ -180,9 +182,20 @@ defmodule MondekWeb.CorrelationTest do
     assert {:ok, {:gated, _}} = Mondek.NotificationWorker.begin_attempt(first.id, at())
     {:ok, view, _} = live(build_conn(), "/incidents/cases/#{id}")
 
+    conn = get(build_conn(), "/api/v1/incidents/cases/#{id}")
+    assert_operation_response(conn)
+    assert [%{"members" => members}] = json_response(conn, 200)["data"]["delivery"]["batches"]
+    assert length(members) == 2
+
+    for member <- members do
+      assert [%{"total" => 2, "comparison" => %{"recipients" => [_, _]}}] =
+               member["delivery_events"]
+    end
+
     for member <- [first, second] do
       selector = "a[href='/notifications/#{member.id}/full'] + [data-delivery-summary]"
       assert has_element?(view, selector, "0 of 2 delivered")
+      assert has_element?(view, selector <> " + [data-routing-comparison]", "2 recipients")
     end
   end
 

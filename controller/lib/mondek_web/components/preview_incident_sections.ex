@@ -546,12 +546,20 @@ defmodule MondekWeb.PreviewIncidentSections do
                   <tr :if={notice["delivery_events"] not in [nil, []]}>
                     <th scope="row">Destinations</th>
                     <td>
-                      <MondekWeb.DeliveryEvidence.summaries events={notice["delivery_events"]} />
+                      <MondekWeb.DeliveryEvidence.summaries
+                        events={notice["delivery_events"]}
+                        show_comparison={false}
+                      />
                       <.link patch={@notification_path.(notice["id"])}>
                         View notification<span :if={notice["destination_id"]}> · {notice[
                           "destination_id"
                         ]}</span>
                       </.link>
+                    </td>
+                  </tr>
+                  <tr :for={event <- notice["delivery_events"] || []} :if={event["comparison"]}>
+                    <td colspan="2">
+                      <MondekWeb.DeliveryEvidence.comparison record={event["comparison"]} />
                     </td>
                   </tr>
                   <tr>

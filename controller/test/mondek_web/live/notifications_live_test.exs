@@ -53,7 +53,9 @@ defmodule MondekWeb.NotificationsLiveTest do
     {:ok, {_, port}} = ThousandIsland.listener_info(pid)
     Mondek.NotificationFanout.configure(dir, "http://127.0.0.1:#{port}")
     connect()
+    Mondek.NotificationComparisonFixture.install!()
     ingest(measurement("CRIT"))
+    Mondek.NotificationComparisonFixture.compare!()
 
     [accepted, retrying] = Repo.all(from o in Occurrence, order_by: o.destination)
 
@@ -69,6 +71,7 @@ defmodule MondekWeb.NotificationsLiveTest do
     row = "#notification-row-#{retrying.id}"
     assert has_element?(listing, row <> " [data-delivery-summary]", summary)
     assert has_element?(listing, row <> " [data-receiver-id]", "b")
+    assert_routes(listing, row)
 
     stream = Repo.get_by!(Mondek.ResultStream, result_key: "capacity")
 
@@ -78,6 +81,7 @@ defmodule MondekWeb.NotificationsLiveTest do
       scope = if suffix == "", do: "#overview-panel", else: "#notification-page"
       event = scope <> " [data-notification-body] [data-delivery-event]"
       assert has_element?(view, event <> " [data-delivery-summary]", summary)
+      assert_routes(view, event)
       a = event <> " [data-delivery-destination=a]"
       b = event <> " [data-delivery-destination=b]"
       assert has_element?(view, a <> " summary", "Receiver accepted")
@@ -101,9 +105,17 @@ defmodule MondekWeb.NotificationsLiveTest do
       delivery = scope <> " [aria-label='Delivery details']"
       assert has_element?(incident, delivery <> " [data-delivery-summary]", summary)
       assert has_element?(incident, delivery <> " a", "View notification · b")
+      assert_routes(incident, delivery)
+
+      assert has_element?(
+               incident,
+               scope <> " #preview-incident-ack-form input[value=until_incident_ends][checked]"
+             )
 
       {:ok, result, _} = live(build_conn(), "/results/#{stream.id}#{suffix}")
       scope = if suffix == "", do: "#overview-panel", else: "#preview-result-page"
+      assert_routes(result, scope <> " [data-result-timeline]")
+      assert_routes(result, scope <> " [data-result-notifications]")
 
       assert has_element?(
                result,
@@ -130,6 +142,20 @@ defmodule MondekWeb.NotificationsLiveTest do
     set_notification_adapter(:webhook)
     {:ok, resumed, _} = live(build_conn(), "/notifications/#{retrying.id}")
     assert has_element?(resumed, "#overview-panel [data-delivery-summary]", summary)
+  end
+
+  defp assert_routes(view, scope) do
+    for {recipient, id} <- [{"ops", "a"}, {"support", "b"}] do
+      node = scope <> " [data-routing-recipient=#{recipient}]"
+
+      assert has_element?(
+               view,
+               node,
+               "Original choice · Immediate · Installation default · Rule #{recipient}-page · #{id}"
+             )
+
+      assert has_element?(view, node, "Latest result · Direct")
+    end
   end
 
   test "a missing transport explains the hold in the panel and full page" do

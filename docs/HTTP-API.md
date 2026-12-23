@@ -6,6 +6,10 @@ Open `/api/docs` for the operation viewer or download `/api/v1/openapi.json`. Th
 
 ## Investigate monitoring
 
+When an internal [comparison policy](NOTIFICATION-COMPARISON.md) was installed at capture, `delivery_events[].comparison` shows the original choice and latest evaluation in the operator UI and API. Open **Routing comparison** on a result, incident, notification or case batch member. Its recipient groups count facts that share the same choice and result. Up to eight groups appear per recipient, with `more_groups` set when others are omitted. Each route's destinations are intended IDs. Only the event's delivery totals and destination histories reflect actual receipts.
+
+A pending comparison has no evaluation time. Native recovery and flap outcomes can have a null choice. A historical evaluation may predate stored choices. An access change can leave an original choice visible to operators with a blocked result. Do not copy this operator evidence into receiver messages.
+
 For individual incidents, `notification_event=flapping_recovery` selects temporary OK transitions while the incident remains open. Its payload has `health=OK` and a null `closure_reason`. A renewed failure on the same incident is an `update`. Standalone boundaries use `flapping_started` and `flapping_ended`. A boundary carried by another event keeps that event’s kind and records the boundary in `payload.flapping.event`.
 
 Use `GET /api/v1/notifications?notification_status=suppressed` for policy decisions, newest first. In list and detail responses, a suppressed notification has `status=suppressed` and a `suppression` object with `policy=flapping`, `reason=repeat_failure|recovery` and `episode_id`. Other records return `suppression=null`. Suppression excludes work from the outstanding count and prevents retry. A direct retry returns HTTP 409 with code `suppressed` when delivery is enabled. See [notification settings](RUNNERS-AND-NOTIFICATIONS.md#flapping-settings).
