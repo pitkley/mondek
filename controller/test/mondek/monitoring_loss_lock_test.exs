@@ -48,7 +48,8 @@ defmodule Mondek.MonitoringLossLockTest do
               send(parent, {:sweep_holds_advisory, backend_pid()})
 
               receive do
-                :reconcile -> MonitoringLoss.reconcile(time(7))
+                :reconcile ->
+                  {:ok, MonitoringLoss.reconcile_runner!(control()["installation_id"], time(7))}
               after
                 5000 -> raise "Monitoring-loss reconciliation was not released"
               end
@@ -165,6 +166,20 @@ defmodule Mondek.MonitoringLossLockTest do
 
     with_lock(fn -> MonitoringLoss.reconcile_runner!(other.runner_id, time(7)) end, fn _ ->
       assert disposition(ingest(sample("OK", 3, 8), time(8))) == "current"
+    end)
+  end
+
+  test "a sweep on a matching source shares coverage with unrelated reductions" do
+    other = other_incident()
+    assignment = Repo.get!(Assignment, "10000000-0000-4000-8000-000000000001")
+    coverage_gap(assignment.source_id)
+
+    with_lock(fn -> MonitoringLoss.reconcile_runner!(assignment.runner_id, time(7)) end, fn _ ->
+      assert {:ok, _} =
+               Repo.transaction(fn ->
+                 Repo.query!("SET LOCAL lock_timeout = '1s'")
+                 MonitoringLoss.reconcile_runner!(other.runner_id, time(7))
+               end)
     end)
   end
 
@@ -368,7 +383,42 @@ defmodule Mondek.MonitoringLossLockTest do
     end
   end
 
-  test "a twelve-runner sweep acquires one loss lock and reads runner metadata once" do
+  test "an earlier runner commits and can recover while the sweep waits on another runner" do
+    later = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+
+    Repo.insert!(%Runner{
+      id: later,
+      session_id: Ecto.UUID.generate(),
+      boot: 1,
+      last_seen_at: at(),
+      label: "Later"
+    })
+
+    parent = self()
+
+    sweep =
+      with_lock(fn -> MonitoringLoss.lock_runner_change!(later) end, fn blocker ->
+        task =
+          Task.async(fn ->
+            Repo.checkout(fn ->
+              send(parent, {:sweeping, backend_pid()})
+              MonitoringLoss.reconcile(time(7))
+            end)
+          end)
+
+        assert_receive {:sweeping, waiter}, 1000
+        await_scoped_wait(waiter, blocker, System.monotonic_time(:millisecond) + 2000)
+        assert Repo.one!(MonitoringIncident).status == "open"
+        assert disposition(ingest(sample("OK", 3, 8), time(8))) == "current"
+        assert Repo.one!(MonitoringIncident).closure_reason == "monitoring_restored"
+        task
+      end)
+
+    assert {:ok, _} = Task.await(sweep)
+    assert Repo.one!(MonitoringIncident).status == "closed"
+  end
+
+  test "a sweep reloads every runner separately and skips the exclusive gate without coverage work" do
     for _ <- 1..11 do
       Repo.insert!(%Runner{
         id: Ecto.UUID.generate(),
@@ -396,8 +446,10 @@ defmodule Mondek.MonitoringLossLockTest do
     end
 
     queries = collected_queries(handler, [])
-    assert Enum.count(queries, &String.contains?(&1, ~s(FROM "runners" AS))) == 1
-    assert Enum.count(queries, &(&1 == "SELECT pg_advisory_xact_lock(774015)")) == 1
+    assert Enum.count(queries, &String.contains?(&1, ~s(FROM "runners" AS))) == 13
+    assert Enum.count(queries, &(&1 == "SELECT pg_advisory_xact_lock_shared(774015)")) == 13
+    assert Enum.count(queries, &(&1 == "commit")) == 13
+    refute "SELECT pg_advisory_xact_lock(774015)" in queries
     assert Repo.one!(MonitoringIncident).member_count == 1
     assert Repo.aggregate(Occurrence, :count) == 1
   end
@@ -441,7 +493,7 @@ defmodule Mondek.MonitoringLossLockTest do
     try do
       assert_receive {:replacement_backend, replacement_backend}, 1000
 
-      await_advisory_wait(
+      await_scoped_wait(
         replacement_backend,
         sweep_backend,
         System.monotonic_time(:millisecond) + 2000
@@ -491,7 +543,7 @@ defmodule Mondek.MonitoringLossLockTest do
   @doc false
   def pause_after_runner_snapshot(_event, _measurements, metadata, config) do
     if self() == config.owner and String.contains?(metadata.query, ~s(FROM "runners" AS)) and
-         not String.contains?(metadata.query, "WHERE") do
+         String.contains?(metadata.query, "WHERE") do
       send(config.parent, {:runner_snapshot_loaded, config.backend})
 
       receive do

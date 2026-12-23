@@ -1,6 +1,6 @@
 # Notification routing cutover rehearsal
 
-**Independent review is still required.** There is no deployment switch for first activation. Use an isolated test controller, disposable PostgreSQL and loopback receivers. The test harness opens the internal gate. Ordinary deployments keep the existing file or legacy selection and require no project. A persisted live revision continues to protect its recipients on restart. Never edit the policy pointer directly.
+**Live routing remains disabled.** Phase 3a.5 passed independent code review through `42d23f2`. Before first activation, review the earlier stabilization changes, run full CI including runner and browser coverage, verify a packaged upgrade from the previous release and agree on the operator opt-in. There is no deployment switch for first activation. Use an isolated test controller, disposable PostgreSQL and loopback receivers. The test harness opens the internal gate. Ordinary deployments keep the existing file or legacy selection and require no project. A persisted live revision continues to protect its recipients on restart. Never edit the policy pointer directly.
 
 ## Review and apply
 

@@ -135,28 +135,93 @@ defmodule Mondek.MonitoringLoss do
   def grace_seconds, do: Application.get_env(:mondek, :monitoring_loss_grace_seconds, 120)
   def contact_seconds, do: Application.get_env(:mondek, :monitoring_contact_seconds, 60)
 
-  def reconcile(at \\ Monitoring.now()) do
+  def reconcile(at \\ nil) do
+    # Each commit releases the runner before the next one and before the
+    # exclusive coverage pass. Never upgrade a shared gate in an outer tx.
+    if Repo.in_transaction?(), do: raise("monitoring sweep requires independent transactions")
+
+    ids = Repo.all(from r in Runner, order_by: r.id, select: r.id)
+
+    result =
+      Enum.reduce_while(ids, :ok, fn id, :ok ->
+        case sweep_transaction(fn -> reconcile_runner!(id, at) end) do
+          {:ok, _} -> {:cont, :ok}
+          {:error, _} = error -> {:halt, error}
+        end
+      end)
+
+    with :ok <- result do
+      started = System.monotonic_time()
+
+      result = sweep_coverage(at)
+
+      :telemetry.execute(
+        [:mondek, :monitoring_loss, :coverage],
+        %{duration: System.monotonic_time() - started},
+        %{}
+      )
+
+      result
+    end
+  end
+
+  # An exclusive waiter behind a large admission also blocks later shared
+  # requests. Avoid queueing it when no coverage work exists. Release the
+  # shared gate before taking the exclusive one and recompute from scratch.
+  defp sweep_coverage(at) do
+    pending =
+      sweep_transaction(fn ->
+        Repo.query!("SELECT pg_advisory_xact_lock_shared(774015)")
+
+        Repo.exists?(from g in MonitoringGap, where: like(g.scope_key, "coverage:%")) or
+          Repo.exists?(
+            from i in MonitoringIncident, where: i.scope_kind == "coverage" and i.status == "open"
+          ) or
+          Mondek.Coverage.potential_loss?()
+      end)
+
+    case pending do
+      {:ok, true} ->
+        sweep_transaction(fn ->
+          lock!()
+          reconcile_coverage!(at || Monitoring.now())
+        end)
+
+      {:ok, false} ->
+        {:ok, []}
+
+      error ->
+        error
+    end
+  end
+
+  defp sweep_transaction(fun) do
     Repo.transaction(fn ->
       Mondek.NotificationActivation.lock!()
       Maintenance.lock!(:shared)
-      lock!()
-      runners = Repo.all(Runner)
-      Enum.each(runners, &reconcile_loaded_runner!(&1, at, nil))
-      reconcile_coverage!(at)
+      fun.()
     end)
   end
 
   @doc false
   def reconcile_runner!(runner_id, at, assignment_id \\ nil) do
-    lock_runner_change!(runner_id)
-    runner = Repo.get(Runner, runner_id)
-    reconcile_loaded_runner!(runner, at, assignment_id)
+    # Sweeps and withdrawal reductions read ownership but never restore
+    # coverage. Even a matching source only needs a shared coverage lock.
+    lock_runner!(runner_id)
+    Repo.query!("SELECT pg_advisory_xact_lock_shared(774016)")
+
+    if runner = Repo.get(Runner, runner_id),
+      do: reconcile_loaded_runner!(runner, at || Monitoring.now(), assignment_id)
   end
 
-  # The sweep already holds the monitoring-loss lock before loading runners.
-  # Control and inventory cannot commit contact/session changes until they take
-  # that same lock, so this snapshot stays authoritative throughout the sweep.
-  # Other callers retain the public wrapper's lock and fresh runner lookup.
+  @doc false
+  def reconcile_report!(assignment, at) do
+    lock_runner_change!(assignment.runner_id)
+    runner = Repo.get!(Runner, assignment.runner_id)
+    reconcile_loaded_runner!(runner, at, assignment.id)
+    if assignment.source_id, do: observe_coverage!(assignment.source_id, at)
+  end
+
   defp reconcile_loaded_runner!(%Runner{id: runner_id} = runner, at, assignment_id) do
     scope = "runner:" <> runner_id
     previous = gaps(scope, assignment_id)
@@ -266,8 +331,8 @@ defmodule Mondek.MonitoringLoss do
   end
 
   defp reconcile_coverage!(at) do
-    scopes = Mondek.Coverage.monitoring_scopes(at)
     existing = Repo.all(from g in MonitoringGap, where: like(g.scope_key, "coverage:%"))
+    scopes = Mondek.Coverage.loss_scopes(at, Enum.map(existing, & &1.key))
     by_key = Map.new(existing, &{&1.key, &1})
     current = Map.new(scopes, &{&1["id"], &1})
 
@@ -364,8 +429,7 @@ defmodule Mondek.MonitoringLoss do
     if gap.details != details, do: Monitoring.change(gap, %{details: details}), else: gap
   end
 
-  @doc false
-  def observe_coverage!(source, at) do
+  defp observe_coverage!(source, at) do
     if Repo.exists?(from g in MonitoringGap, where: g.scope_key == ^("coverage:" <> source)),
       do: reconcile_coverage!(at)
   end
@@ -953,10 +1017,9 @@ defmodule Mondek.MonitoringLoss do
   end
 
   defp closing_evidence(incident, at) do
-    ids = MapSet.new(Enum.map(incident.member_snapshot, & &1["coverage_id"]))
+    ids = Enum.map(incident.member_snapshot, & &1["coverage_id"])
 
-    Mondek.Coverage.monitoring_scopes(at)
-    |> Enum.filter(&MapSet.member?(ids, &1["id"]))
+    Mondek.Coverage.monitoring_scopes(at, ids)
     |> Enum.take(@snapshot_limit)
     |> Enum.map(&coverage_evidence/1)
   end

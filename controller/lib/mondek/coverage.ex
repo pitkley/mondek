@@ -193,7 +193,7 @@ defmodule Mondek.Coverage do
 
   # One row is one publisher's output declaration. Its own accepted assignment is
   # the only authority for observation; an unrelated observer never fills it in.
-  @declarations """
+  @scope_query """
   WITH declarations AS (
     SELECT d.*, d.runner_id::text AS runner_id_text,p.coverage_confirmed AS audit_confirmed, p.coverage_code_revision AS code_revision,
       p.coverage_runtime_revision AS runtime_revision, p.coverage_context AS runner_context,
@@ -221,6 +221,8 @@ defmodule Mondek.Coverage do
       AND s.result_key=d.result_key AND s.environment IS NOT DISTINCT FROM d.environment
       AND s.target->>'kind'=d.target_kind AND s.target->>'key'=d.target_key
     LEFT JOIN configurations c ON c.assignment_id=a.id AND c.generation=(s.current->>'generation')::bigint
+  """
+  @classification """
   ), classified AS (
     SELECT *,
       CASE WHEN NOT audit_confirmed THEN 'unconfirmed'
@@ -278,8 +280,41 @@ defmodule Mondek.Coverage do
   )
   """
 
+  @declarations @scope_query <> @classification
+
+  # Only an excluded, confirmed declaration can introduce missing coverage.
+  # Include existing gaps even when all declarations are selected again.
+  # Classify every publisher of each candidate with the normal scope query.
+  defp excluded_scopes do
+    from d in CoverageDeclaration,
+      join: p in SourceInventory,
+      on: p.id == d.source_inventory_id,
+      where:
+        d.scope_resolved and p.coverage_confirmed and
+          is_nil(p.retired_at) and is_nil(p.resume_after_revision),
+      group_by: d.scope_id,
+      having: fragment("NOT bool_or(?)", d.selected),
+      select: d.scope_id
+  end
+
   @doc false
-  def monitoring_scopes(at), do: query(@declarations <> "SELECT * FROM scopes", [%{}, at])
+  def potential_loss?, do: Repo.exists?(excluded_scopes())
+
+  @doc false
+  def loss_scopes(at, existing) do
+    monitoring_scopes(at, Enum.uniq(existing ++ Repo.all(excluded_scopes())))
+  end
+
+  @doc false
+  def monitoring_scopes(_, []), do: []
+
+  def monitoring_scopes(at, ids) do
+    query(
+      @scope_query <>
+        " WHERE d.scope_id = ANY($3::text[]) " <> @classification <> "SELECT * FROM scopes",
+      [%{}, at, ids]
+    )
+  end
 
   def scopes(filters \\ %{}, at \\ Monitoring.now()) do
     read(fn -> read_scopes(filters, at) end)
