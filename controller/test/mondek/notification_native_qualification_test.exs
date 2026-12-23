@@ -315,6 +315,65 @@ defmodule Mondek.NotificationNativeQualificationTest do
     end
   end
 
+  test "an acknowledgement splits coalesced attempts and the terminal scope remains exact" do
+    {loss, event, held, [left, right]} = outage()
+
+    opts = %{
+      "revision" => 0,
+      "attention_revision" => loss.attention_revision,
+      "scope" => "selected",
+      "gap_ids" => [held.projection["fact"]],
+      "mode" => "until_incident_ends"
+    }
+
+    assert {:ok, _} =
+             MonitoringLoss.acknowledge(loss.id, opts, "Investigating", DateTime.add(at(), 7))
+
+    assert {:error, :held} = Qualification.admit_group([left.id, right.id, held.id])
+
+    for row <- [held, left, right] do
+      assert Repo.get!(Mondek.CorrelationCredit, row.id).spent == 0
+      refute Repo.exists?(from a in Attempt, where: a.occurrence_id == ^row.id)
+    end
+
+    assert {:ok, envelope} = Qualification.admit_group([right.id, left.id])
+
+    assert %{"kind" => "interruptions", "count" => 2, "members" => members} =
+             Jason.decode!(envelope.body)
+
+    expected = MapSet.new([left, right], & &1.projection["fact"])
+    assert MapSet.new(members, & &1["fact_id"]) == expected
+    digest = :crypto.hash(:sha256, envelope.body)
+
+    assert [[^digest, 2]] =
+             Repo.query!(
+               "SELECT digest,count(*) FROM notification_envelope_members WHERE envelope_id=$1 GROUP BY digest",
+               [Ecto.UUID.dump!(envelope.id)]
+             ).rows
+
+    receipt = Repo.get_by!(Attempt, occurrence_id: left.id)
+    assert {:error, :envelope_receipt_required} = Qualification.finish(receipt.id, :accepted)
+    for output <- ~w(capacity readiness backlog), do: sample("OK", 8, output)
+    closures = stage(event)
+    assert length(closures) == 2
+    assert MapSet.new(closures, & &1.projection["fact"]) == expected
+    assert {:ok, :ok} = Qualification.finish_group(envelope.id, :accepted)
+
+    for row <- [left, right] do
+      assert Repo.reload!(row).status == "delivered"
+      assert Repo.get!(Mondek.CorrelationCredit, row.id).spent == 1
+    end
+
+    assert {:ok, :ended} = Qualification.admit(held.id)
+    assert MapSet.new(stage(event), & &1.id) == MapSet.new(closures, & &1.id)
+
+    assert {:ok, "pending"} =
+             Mondek.NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "operator")
+
+    for row <- closures, do: assert({:ok, :blocked} = Qualification.admit(row.id))
+    assert MapSet.new(Qualification.issues(), & &1.id) == MapSet.new(closures, & &1.id)
+  end
+
   test "a selected interruption stays held and only an attempted member earns restoration" do
     {loss, event, free, [held, unattempted]} = outage()
     fact = free.projection["fact"]
