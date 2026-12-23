@@ -56,6 +56,14 @@ defmodule Mondek.NotificationActivation do
 
         NotificationQueues.reassign()
 
+        if NotificationDelivery.enabled?() do
+          Repo.query!("""
+            UPDATE occurrences SET gate_revision=gate_revision+1
+            WHERE projection IS NOT NULL AND held_job_id IS NOT NULL
+              AND 'delivery_paused'=ANY(hold_reasons)
+          """)
+        end
+
         [[generation]] =
           Repo.query!(
             """
