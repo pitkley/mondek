@@ -598,6 +598,31 @@ defmodule MondekWeb.API.Schemas do
              ] ->
           MondekWeb.API.ExhaustedNotificationSchemas.response(a)
 
+        :notification_project_review_legacy_recovery ->
+          MondekWeb.API.LegacyRecoverySchemas.response(
+            :notification_project_review_legacy_recovery
+          )
+
+        :notification_project_resolve_legacy_recovery ->
+          MondekWeb.API.LegacyRecoverySchemas.response(
+            :notification_project_resolve_legacy_recovery
+          )
+
+        :notification_project_list_exhausted ->
+          MondekWeb.API.ExhaustedNotificationSchemas.response(
+            :notification_project_list_exhausted
+          )
+
+        :notification_project_review_exhausted_destination ->
+          MondekWeb.API.ExhaustedNotificationSchemas.response(
+            :notification_project_review_exhausted_destination
+          )
+
+        :notification_project_resolve_exhausted_destination ->
+          MondekWeb.API.ExhaustedNotificationSchemas.response(
+            :notification_project_resolve_exhausted_destination
+          )
+
         :notification_project_preview ->
           MondekWeb.API.NotificationProjectSchemas.response()
 
