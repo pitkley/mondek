@@ -73,7 +73,8 @@ defmodule Mondek.NotificationCollection do
     {first, deadline, released} =
       case history do
         [] ->
-          {row.inserted_at, DateTime.add(row.inserted_at, definition["window_seconds"]), false}
+          ready = first_ready(row)
+          {ready, DateTime.add(ready, definition["window_seconds"]), false}
 
         [[first, prior, state]] ->
           {first, Enum.min([prior, DateTime.add(first, definition["window_seconds"])], DateTime),
@@ -118,6 +119,37 @@ defmodule Mondek.NotificationCollection do
           set: [state: "scheduled", scheduled_at: DateTime.add(row.inserted_at, 86400)]
         )
     end
+  end
+
+  # Event time is the controller's durable capture clock. Only a known
+  # release can move it forward. A superseded acknowledgement's original
+  # expiry must not extend an interval after it was ended manually.
+  defp first_ready(row) do
+    incident = Repo.get!(Mondek.Incident, row.incident_id)
+    assignment = Repo.get!(Mondek.Assignment, incident.assignment_id)
+
+    [[capture, ack, case_ack]] =
+      Repo.query!(
+        """
+        SELECT e.inserted_at,
+          (SELECT until FROM controls WHERE incident_id=$2 AND kind IN ('acknowledgement','acknowledgement_ended')
+           ORDER BY acknowledgement_revision DESC LIMIT 1),
+          (SELECT max(least(a.until,a.ended_at,w.invalidated_at))
+           FROM correlation_witnesses w JOIN correlation_acknowledgements a ON a.id=w.ack_id
+           WHERE w.incident_id=$2)
+        FROM notification_events e WHERE e.id=$1
+        """,
+        [dump(row.projection["event"]), dump(incident.id)]
+      ).rows
+
+    at = row.inserted_at
+    start = Enum.min([at, DateTime.from_naive!(capture, "Etc/UTC")], DateTime)
+    maintenance = Mondek.Maintenance.last_release(incident, assignment, start, at)
+    ends = for %NaiveDateTime{} = t <- [ack, case_ack], do: DateTime.from_naive!(t, "Etc/UTC")
+
+    [start, maintenance | ends]
+    |> Enum.reject(&(is_nil(&1) or DateTime.after?(&1, at)))
+    |> Enum.max(DateTime)
   end
 
   defp dump(id), do: Ecto.UUID.dump!(id)
@@ -239,106 +271,115 @@ defmodule Mondek.NotificationCollection do
 
     NotificationTransactions.transaction(:routine, fn ->
       {selected, owners, deadline} = NotificationCollectionChecks.lock_subset!(prepared)
-      accepted = MapSet.new(selected.rows, &elem(&1, 0))
-      busy = MapSet.size(accepted) < length(snapshot)
-      snapshot = Enum.filter(snapshot, fn [id] -> MapSet.member?(accepted, id) end)
-      ids = Enum.map(snapshot, fn [id] -> dump(id) end)
-      # Serializes the first window and the handover at equality.
-      Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 773824))", [key])
 
-      NotificationCollectionChecks.budget!(deadline)
-
-      Repo.query!(
-        """
-        SELECT id FROM notification_windows WHERE partition_key=$1 AND state<>'empty'
-        AND (state='open' OR id IN (SELECT window_id FROM notification_window_members WHERE occurrence_id=ANY($2)))
-        ORDER BY id FOR UPDATE
-        """,
-        [key, ids]
-      )
-
-      NotificationCollectionChecks.budget!(deadline)
-
-      members =
-        Repo.query!(
-          """
-          SELECT occurrence_id::text,job_id,deadline,state,estimated_bytes,definition
-          FROM notification_window_members WHERE occurrence_id=ANY($1)
-          AND state IN ('candidate','waiting') ORDER BY obligation_id FOR UPDATE
-          """,
-          [ids]
-        ).rows
-        |> Map.new(fn [id | data] -> {id, data} end)
-
-      if map_size(members) != length(ids), do: Repo.rollback(:stale_member)
-
-      checks =
-        NotificationCollectionChecks.evaluate!(selected, owners, deadline)
-        |> Map.new(&{&1.row.id, &1})
-
-      eligible = credited(ids)
-      # Apply departures before selecting the remaining capacity. A departed
-      # member cannot extend a surviving window or consume a second allowance.
-      ready =
-        Enum.flat_map(snapshot, fn [id] ->
-          check = checks[id]
-          [job, deadline, state, size, definition] = members[id]
-
-          case check.result do
-            {:ok, p} when p == check.row.projection ->
-              if MapSet.member?(eligible, id) do
-                [{id, state, deadline, size, definition}]
-              else
-                release(check, job, "direct")
-                []
-              end
-
-            other ->
-              disposition =
-                case other do
-                  :held -> "held"
-                  :blocked -> "blocked"
-                  {:ok, _} -> "direct"
-                  _ -> "ended"
-                end
-
-              release(check, job, disposition)
-              []
-          end
-        end)
-
-      at = clock.()
-      overdue = assign_windows(key, ready, at)
-      for id <- overdue, do: release(checks[id], hd(members[id]), "direct")
-      retained = for {id, _, _, _, _} <- ready, id not in overdue, do: dump(id)
-
-      if retained != [] do
-        Repo.query!(
-          "UPDATE notification_window_members SET due_at=$2 WHERE occurrence_id=ANY($1)",
-          [retained, DateTime.add(at, 30)]
-        )
-
-        # The rows are locked. Never clear a generation that wasn't checked.
-        revisions =
-          for {id, _, _, _, _} <- ready, id not in overdue, do: checks[id].row.collection_revision
-
-        Repo.query!(
-          """
-          UPDATE occurrences o SET collection_dirty=false
-          FROM unnest($1::uuid[],$2::bigint[]) AS x(id,rev)
-          WHERE o.id=x.id AND o.collection_revision=x.rev AND o.collection_dirty
-          """,
-          [retained, revisions]
-        )
+      if selected.rows == [] do
+        {0, snapshot != []}
+      else
+        collect_locked(key, clock, snapshot, selected, owners, deadline)
       end
-
-      {length(ids), busy}
     end)
   rescue
     error in Postgrex.Error ->
       if error.postgres[:code] == :query_canceled,
         do: {:error, :budget},
         else: reraise(error, __STACKTRACE__)
+  end
+
+  defp collect_locked(key, clock, snapshot, selected, owners, deadline) do
+    accepted = MapSet.new(selected.rows, &elem(&1, 0))
+    busy = MapSet.size(accepted) < length(snapshot)
+    snapshot = Enum.filter(snapshot, fn [id] -> MapSet.member?(accepted, id) end)
+    ids = Enum.map(snapshot, fn [id] -> dump(id) end)
+    # Serializes the first window and the handover at equality.
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 773824))", [key])
+
+    NotificationCollectionChecks.budget!(deadline)
+
+    Repo.query!(
+      """
+      SELECT id FROM notification_windows WHERE partition_key=$1 AND state<>'empty'
+      AND (state='open' OR id IN (SELECT window_id FROM notification_window_members WHERE occurrence_id=ANY($2)))
+      ORDER BY id FOR UPDATE
+      """,
+      [key, ids]
+    )
+
+    NotificationCollectionChecks.budget!(deadline)
+
+    members =
+      Repo.query!(
+        """
+        SELECT occurrence_id::text,job_id,deadline,state,estimated_bytes,definition
+        FROM notification_window_members WHERE occurrence_id=ANY($1)
+        AND state IN ('candidate','waiting') ORDER BY obligation_id FOR UPDATE
+        """,
+        [ids]
+      ).rows
+      |> Map.new(fn [id | data] -> {id, data} end)
+
+    if map_size(members) != length(ids), do: Repo.rollback(:stale_member)
+
+    checks =
+      NotificationCollectionChecks.evaluate!(selected, owners, deadline)
+      |> Map.new(&{&1.row.id, &1})
+
+    eligible = credited(ids)
+    # Apply departures before selecting the remaining capacity. A departed
+    # member cannot extend a surviving window or consume a second allowance.
+    ready =
+      Enum.flat_map(snapshot, fn [id] ->
+        check = checks[id]
+        [job, deadline, state, size, definition] = members[id]
+
+        case check.result do
+          {:ok, p} when p == check.row.projection ->
+            if MapSet.member?(eligible, id) do
+              [{id, state, deadline, size, definition}]
+            else
+              release(check, job, "direct")
+              []
+            end
+
+          other ->
+            disposition =
+              case other do
+                :held -> "held"
+                :blocked -> "blocked"
+                {:ok, _} -> "direct"
+                _ -> "ended"
+              end
+
+            release(check, job, disposition)
+            []
+        end
+      end)
+
+    at = clock.()
+    overdue = assign_windows(key, ready, at)
+    for id <- overdue, do: release(checks[id], hd(members[id]), "direct")
+    retained = for {id, _, _, _, _} <- ready, id not in overdue, do: dump(id)
+
+    if retained != [] do
+      Repo.query!(
+        "UPDATE notification_window_members SET due_at=$2 WHERE occurrence_id=ANY($1)",
+        [retained, DateTime.add(at, 30)]
+      )
+
+      # The rows are locked. Never clear a generation that wasn't checked.
+      revisions =
+        for {id, _, _, _, _} <- ready, id not in overdue, do: checks[id].row.collection_revision
+
+      Repo.query!(
+        """
+        UPDATE occurrences o SET collection_dirty=false
+        FROM unnest($1::uuid[],$2::bigint[]) AS x(id,rev)
+        WHERE o.id=x.id AND o.collection_revision=x.rev AND o.collection_dirty
+        """,
+        [retained, revisions]
+      )
+    end
+
+    {length(ids), busy}
   end
 
   defp credited(ids) do

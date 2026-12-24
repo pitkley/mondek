@@ -90,8 +90,21 @@ defmodule Mondek.NotificationCollectionTest do
   end
 
   defp stage(health \\ "CRIT", sequence \\ 1) do
-    assert disposition(ingest(measurement(health, sequence))) == "current"
+    assert disposition(capture_report(measurement(health, sequence), NotificationScheduler.now())) ==
+             "current"
 
+    run_staging()
+  end
+
+  defp capture_report(report, time) do
+    report
+    |> Map.put("started_at", DateTime.to_iso8601(DateTime.add(time, -50, :millisecond)))
+    |> Map.put("evaluated_at", DateTime.to_iso8601(time))
+    |> put_in(["results", Access.at(0), "source_at"], DateTime.to_iso8601(time))
+    |> ingest(time)
+  end
+
+  defp run_staging do
     for job <-
           Repo.all(from j in Oban.Job, where: j.worker == ^inspect(NotificationStagingWorker)),
         do: :ok = NotificationStagingWorker.perform(job)
@@ -102,6 +115,35 @@ defmodule Mondek.NotificationCollectionTest do
       ).rows
 
     row
+  end
+
+  for gate <- [:none, :ack, :maintenance] do
+    test "delayed staging counts time since release of #{gate}" do
+      capture = DateTime.add(NotificationScheduler.now(), -120)
+      assert disposition(capture_report(measurement("CRIT"), capture)) == "current"
+      incident = Repo.one!(Incident)
+
+      expected =
+        case unquote(gate) do
+          :none ->
+            capture
+
+          :ack ->
+            {:ok, _} = reviewed_acknowledgement_fixture(incident.id, 60, "checking", capture)
+            DateTime.add(capture, 60)
+
+          :maintenance ->
+            {:ok, _} =
+              reviewed_maintenance_fixture(incident.assignment_id, 60, "checking", capture)
+
+            Repo.one!(Mondek.MaintenanceWindow).ends_at
+        end
+
+      [key, _, ^expected, deadline] = run_staging()
+      assert deadline == DateTime.add(expected, 30)
+      assert {:ok, 1} = NotificationCollection.collect(key)
+      assert [["direct"]] = Repo.query!("SELECT state FROM notification_window_members").rows
+    end
   end
 
   defp parity(id) do
@@ -123,7 +165,12 @@ defmodule Mondek.NotificationCollectionTest do
     assert length(ids) == 12
 
     for id <- ids do
-      assert disposition(ingest(measurement("CRIT", 1, %{"assignment_id" => id}))) == "current"
+      assert disposition(
+               capture_report(
+                 measurement("CRIT", 1, %{"assignment_id" => id}),
+                 NotificationScheduler.now()
+               )
+             ) == "current"
     end
 
     for job <-
@@ -232,20 +279,9 @@ defmodule Mondek.NotificationCollectionTest do
 
   test "competing collectors leave one membership, one parked job and no debit" do
     [key, _, _, _] = stage()
-    results = for _ <- 1..4, do: Task.async(fn -> NotificationCollection.collect(key) end)
-    replies = Task.await_many(results)
-    assert {:ok, 1} in replies
-
-    assert Enum.all?(
-             replies,
-             &(&1 in [
-                 {:ok, 0},
-                 {:ok, 1},
-                 {:error, :busy},
-                 {:error, :budget},
-                 {:error, :notification_lock_timeout}
-               ])
-           )
+    job = %Oban.Job{args: %{"partition" => key}}
+    results = for _ <- 1..4, do: Task.async(fn -> NotificationCollection.perform(job) end)
+    assert [:ok, :ok, :ok, :ok] = Task.await_many(results)
 
     assert [[1, 1, 1]] =
              Repo.query!(
@@ -261,7 +297,9 @@ defmodule Mondek.NotificationCollectionTest do
   test "a genuine end cancels the unsent failure and owes no recovery" do
     [key, id, _, deadline] = stage()
     assert {:ok, 1} = NotificationCollection.collect(key)
-    assert disposition(ingest(measurement("OK", 2))) == "current"
+
+    assert disposition(capture_report(measurement("OK", 2), NotificationScheduler.now())) ==
+             "current"
 
     for job <-
           Repo.all(from j in Oban.Job, where: j.worker == ^inspect(NotificationStagingWorker)),

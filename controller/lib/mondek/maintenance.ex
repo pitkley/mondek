@@ -483,12 +483,26 @@ defmodule Mondek.Maintenance do
   end
 
   def active_for(incident, assignment, at) do
+    Repo.all(
+      from w in incident_windows(incident, assignment),
+        where: is_nil(w.cancelled_at) and w.starts_at <= ^at and w.ends_at > ^at,
+        order_by: [asc: w.ends_at, asc: w.id]
+    )
+  end
+
+  def last_release(incident, assignment, since, at) do
+    Repo.one(
+      from w in incident_windows(incident, assignment),
+        where:
+          w.ends_at > ^since and w.starts_at < ^at and
+            (is_nil(w.cancelled_at) or w.cancelled_at > w.starts_at) and
+            fragment("LEAST(?,?)", w.ends_at, w.cancelled_at) <= type(^at, :utc_datetime_usec),
+        select: type(fragment("max(LEAST(?,?))", w.ends_at, w.cancelled_at), :utc_datetime_usec)
+    )
+  end
+
+  defp incident_windows(incident, assignment) do
     stream = incident.stream_id && Repo.get(ResultStream, incident.stream_id)
-
-    query =
-      from w in MaintenanceWindow,
-        where: is_nil(w.cancelled_at) and w.starts_at <= ^at and w.ends_at > ^at
-
     check = dynamic([w], w.scope == "check" and w.assignment_id == ^assignment.id)
 
     match =
@@ -524,7 +538,7 @@ defmodule Mondek.Maintenance do
              fragment("? && ?", w.selections, type(^selectors, {:array, :map})))
       )
 
-    Repo.all(from w in query, where: ^match, order_by: [asc: w.ends_at, asc: w.id])
+    from w in MaintenanceWindow, where: ^match
   end
 
   def active_for_many(parents, at) do
