@@ -11,4 +11,7 @@ unless Mix.env() == :test and Regex.match?(~r/^mondek_ci_[a-f0-9]+_[123]_[123]$/
   raise "Unexpected partition database configuration"
 end
 
+# Mix resolves the failures manifest before loading test_helper.exs.
+report = System.fetch_env!("MONDEK_PARTITION_REPORT")
+Application.put_env(:ex_unit, :failures_manifest_path, report <> ".failures")
 Mix.Task.run("test", System.argv())
