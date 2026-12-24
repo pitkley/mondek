@@ -1,0 +1,127 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
+  use Ecto.Migration
+
+  def up do
+    execute """
+    CREATE TABLE notification_claims (
+      obligation_id uuid PRIMARY KEY REFERENCES notification_obligations ON DELETE CASCADE,
+      occurrence_id uuid NOT NULL REFERENCES occurrences ON DELETE CASCADE,
+      version bigint NOT NULL, epoch bigint NOT NULL, token uuid NOT NULL,
+      kind text NOT NULL CHECK(kind IN ('native','direct','case','reservation','burst')),
+      claimant uuid NOT NULL
+    )
+    """
+
+    execute "CREATE INDEX notification_claim_owner ON notification_claims(kind,claimant)"
+    execute "CREATE INDEX notification_claim_token ON notification_claims(token)"
+    # A started attempt is the fence. Existing native retry/lease checks still
+    # govern renewal. A late receipt can only release its own attempt token.
+    execute """
+    CREATE FUNCTION mondek_attempt_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.status='started' THEN
+        INSERT INTO notification_claims
+        SELECT o.obligation_id,o.id,o.message_version,coalesce(c.epoch,1),NEW.id,
+               CASE WHEN o.projection IS NULL THEN 'native' ELSE 'direct' END,NEW.id
+        FROM occurrences o LEFT JOIN correlation_credits c ON c.occurrence_id=o.id
+        WHERE o.id=NEW.occurrence_id AND o.monitoring_incident_id IS NULL
+        ON CONFLICT(obligation_id) DO UPDATE SET
+          token=excluded.token,claimant=excluded.claimant,kind=excluded.kind,
+          occurrence_id=excluded.occurrence_id,version=excluded.version,epoch=excluded.epoch
+        WHERE notification_claims.kind NOT IN ('burst','reservation');
+        IF NOT FOUND AND EXISTS(SELECT FROM occurrences WHERE id=NEW.occurrence_id AND monitoring_incident_id IS NULL)
+        THEN RAISE EXCEPTION 'notification obligation already reserved'; END IF;
+      ELSE
+        DELETE FROM notification_claims WHERE obligation_id=(SELECT obligation_id FROM occurrences WHERE id=NEW.occurrence_id)
+          AND token=NEW.id;
+      END IF;
+      RETURN NEW;
+    END $$
+    """
+
+    execute "CREATE TRIGGER claim_attempt AFTER INSERT OR UPDATE OF status ON attempts FOR EACH ROW EXECUTE FUNCTION mondek_attempt_claim()"
+
+    execute """
+    CREATE FUNCTION mondek_reservation_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.status='reserved' THEN
+        INSERT INTO notification_claims
+        SELECT obligation_id,id,message_version,NEW.epoch,NEW.batch_id,'reservation',NEW.batch_id
+        FROM occurrences WHERE id=NEW.occurrence_id AND monitoring_incident_id IS NULL;
+      ELSE
+        DELETE FROM notification_claims WHERE claimant=NEW.batch_id AND kind='reservation'
+          AND occurrence_id=NEW.occurrence_id AND epoch=NEW.epoch;
+      END IF;
+      RETURN NEW;
+    END $$
+    """
+
+    execute "CREATE TRIGGER claim_reservation AFTER INSERT OR UPDATE OF status ON correlation_reservations FOR EACH ROW EXECUTE FUNCTION mondek_reservation_claim()"
+
+    execute """
+    INSERT INTO notification_claims
+      SELECT o.obligation_id,o.id,o.message_version,r.epoch,r.batch_id,'reservation',r.batch_id
+      FROM correlation_reservations r JOIN occurrences o ON o.id=r.occurrence_id
+      WHERE r.status='reserved' AND o.monitoring_incident_id IS NULL
+    """
+
+    execute """
+    INSERT INTO notification_claims
+      SELECT DISTINCT ON(o.obligation_id) o.obligation_id,o.id,o.message_version,coalesce(c.epoch,1),a.id,
+        CASE WHEN m.envelope_id IS NOT NULL THEN 'case' WHEN o.projection IS NULL THEN 'native' ELSE 'direct' END,
+        coalesce(m.envelope_id,a.id)
+      FROM occurrences o JOIN attempts a ON a.occurrence_id=o.id
+      LEFT JOIN correlation_credits c ON c.occurrence_id=o.id
+      LEFT JOIN notification_envelope_members m ON m.attempt_id=a.id
+      WHERE o.status='delivering' AND a.status='started' AND o.monitoring_incident_id IS NULL
+      ORDER BY o.obligation_id,a.started_at DESC,a.id ON CONFLICT DO NOTHING
+    """
+
+    execute """
+    ALTER TABLE notification_windows ADD COLUMN closer_job bigint, ADD COLUMN queued_generation bigint,
+      ADD COLUMN contention_at timestamptz, ADD COLUMN degraded boolean NOT NULL DEFAULT false
+    """
+
+    execute """
+    ALTER TABLE notification_window_members ADD COLUMN busy_count integer NOT NULL DEFAULT 0,
+      ADD COLUMN busy_generation bigint, ADD COLUMN release_pending boolean NOT NULL DEFAULT false,
+      ADD COLUMN frozen boolean NOT NULL DEFAULT false, ADD COLUMN case_taken boolean NOT NULL DEFAULT false
+    """
+
+    execute "CREATE INDEX sealed_notification_repair ON notification_windows(id) WHERE state='sealed'"
+
+    execute """
+    CREATE TABLE notification_bursts (
+      id uuid PRIMARY KEY REFERENCES notification_windows,
+      generation bigint NOT NULL, attempt_id uuid NOT NULL UNIQUE,
+      job_id bigint NOT NULL, body bytea NOT NULL CHECK(octet_length(body)<=262144),
+      digest bytea NOT NULL, admitted_at timestamptz NOT NULL,
+      receipt text CHECK(receipt IN ('accepted','failed')), settled_at timestamptz
+    )
+    """
+
+    execute """
+    CREATE TABLE notification_burst_links (
+      burst_id uuid NOT NULL REFERENCES notification_bursts ON DELETE CASCADE,
+      position integer NOT NULL, attempt_id uuid NOT NULL UNIQUE REFERENCES attempts,
+      PRIMARY KEY(burst_id,position)
+    )
+    """
+  end
+
+  def down do
+    execute "DROP TABLE notification_burst_links,notification_bursts"
+    execute "DROP INDEX sealed_notification_repair"
+
+    execute "ALTER TABLE notification_window_members DROP COLUMN busy_count,DROP COLUMN busy_generation,DROP COLUMN release_pending,DROP COLUMN frozen,DROP COLUMN case_taken"
+
+    execute "ALTER TABLE notification_windows DROP COLUMN closer_job,DROP COLUMN queued_generation,DROP COLUMN contention_at,DROP COLUMN degraded"
+
+    execute "DROP TRIGGER claim_reservation ON correlation_reservations"
+    execute "DROP TRIGGER claim_attempt ON attempts"
+    execute "DROP FUNCTION mondek_attempt_claim(),mondek_reservation_claim()"
+    execute "DROP TABLE notification_claims"
+  end
+end
