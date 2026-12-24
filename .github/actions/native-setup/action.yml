@@ -6,6 +6,12 @@ inputs:
   cache:
     description: Use restore on CI, seed on main and off for release callers
     required: true
+  cache-prefix:
+    description: Optional isolated cache namespace for manual comparisons
+    default: ''
+  require-hit:
+    description: Reject a cold restore when measuring warm builds
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -14,21 +20,23 @@ runs:
       if: inputs.cache == 'restore' || inputs.cache == 'seed'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
+        fail-on-cache-miss: ${{ inputs.require-hit }}
         lookup-only: ${{ inputs.cache == 'seed' }}
         path: |
           .devenv/profiles/ci/state/mix
           .devenv/profiles/ci/state/hex
           controller/deps
           controller/_build
-        key: mix-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('devenv.lock', 'devenv.nix', 'controller/mix.lock', 'controller/config/*.exs') }}
+        key: ${{ inputs.cache-prefix }}mix-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('devenv.lock', 'devenv.nix', 'controller/mix.lock', 'controller/config/*.exs') }}
     - name: Python downloads
       id: python
       if: inputs.cache == 'restore' || inputs.cache == 'seed'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
+        fail-on-cache-miss: ${{ inputs.require-hit }}
         lookup-only: ${{ inputs.cache == 'seed' }}
         path: .devenv/profiles/ci/state/uv-cache
-        key: uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('devenv.lock', 'devenv.nix', '**/uv.lock') }}
+        key: ${{ inputs.cache-prefix }}uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('devenv.lock', 'devenv.nix', '**/uv.lock') }}
     - id: ready
       shell: bash
       if: inputs.cache != 'seed' || steps.elixir.outputs.cache-hit != 'true' || steps.python.outputs.cache-hit != 'true'

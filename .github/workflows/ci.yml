@@ -14,7 +14,7 @@ on:
       mode:
         description: Coverage or standalone controller timing diagnostic
         type: choice
-        options: [full, smoke, browser, profile, partitions]
+        options: [full, smoke, browser, profile, partitions, compare]
         default: smoke
       browser_suites:
         description: Space-separated browser suite names (browser mode only; blank runs all)
@@ -26,6 +26,54 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  comparison-seed:
+    name: Prepare isolated warm caches
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'compare'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/native-setup
+        with:
+          cache: seed
+          cache-prefix: compare-${{ github.run_id }}-
+  comparison:
+    name: Native comparison ${{ matrix.cache }} ${{ matrix.order }}
+    needs: comparison-seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        cache: [cold, warm]
+        order: ['123', '231', '312']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/native-setup
+        with:
+          cache: ${{ matrix.cache == 'warm' && 'restore' || 'off' }}
+          cache-prefix: compare-${{ github.run_id }}-
+          require-hit: ${{ matrix.cache == 'warm' }}
+      - name: Run three complete native variants with matching test coverage
+        env:
+          ORDER: ${{ matrix.order }}
+          CACHE_STATE: ${{ matrix.cache }}
+        run: python3 scripts/ci_compare.py "$ORDER" "$CACHE_STATE"
+      - name: Stop the disposable test service on interruption
+        if: always()
+        run: docker compose -p mondek-tests down --volumes --remove-orphans
+      - name: Retain comparison results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: comparison-${{ matrix.cache }}-${{ matrix.order }}
+          path: .local/comparison/
+          include-hidden-files: true
+          retention-days: 7
   partition-pilot:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'partitions'
     name: Controller pilot ${{ matrix.order }}
@@ -63,8 +111,8 @@ jobs:
           include-hidden-files: true
           retention-days: 7
   checks:
-    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'partitions'
-    name: ${{ github.event_name == 'workflow_dispatch' && (inputs.mode == 'profile' || inputs.mode == 'partitions') && 'Controller timing diagnostic' || 'Unit tests and checks' }}
+    if: github.event_name != 'workflow_dispatch' || (inputs.mode != 'partitions' && inputs.mode != 'compare')
+    name: ${{ github.event_name == 'workflow_dispatch' && (inputs.mode == 'profile' || inputs.mode == 'partitions' || inputs.mode == 'compare') && 'Controller timing diagnostic' || 'Unit tests and checks' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -117,13 +165,13 @@ jobs:
           include-hidden-files: true
           retention-days: 7
   integration:
-    name: ${{ github.event_name == 'workflow_dispatch' && (inputs.mode == 'profile' || inputs.mode == 'partitions') && 'Packaged tests excluded from diagnostic' || 'Integration and browser tests' }}
+    name: ${{ github.event_name == 'workflow_dispatch' && (inputs.mode == 'profile' || inputs.mode == 'partitions' || inputs.mode == 'compare') && 'Diagnostic packaged smoke' || 'Integration and browser tests' }}
     if: github.event_name != 'workflow_dispatch' || (inputs.mode != 'profile' && inputs.mode != 'partitions')
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'full' && 90 || github.event_name == 'workflow_dispatch' && inputs.mode == 'browser' && 60 || 25 }}
     env:
       MONDEK_CI_REF: ${{ github.sha }}
-      MONDEK_CI_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'smoke' }}
+      MONDEK_CI_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'compare' && inputs.mode || 'smoke' }}
       MONDEK_CI_BROWSER_SUITES: ${{ github.event_name == 'workflow_dispatch' && inputs.browser_suites || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
