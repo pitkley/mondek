@@ -42,16 +42,30 @@ defmodule Mondek.NotificationCollectionChecks do
     %{active: active, projects: projects, rows: rows}
   end
 
-  def lock!(prepared) do
+  def budget!(deadline) do
+    remaining = div(deadline - System.monotonic_time(:microsecond), 1000)
+    if remaining < 1, do: Repo.rollback(:budget)
+
+    Repo.query!(
+      "SELECT set_config('statement_timeout',$1,true),set_config('lock_timeout',$1,true)",
+      ["#{remaining}ms"]
+    )
+  end
+
+  def lock_subset!(prepared) do
     NotificationActivation.lock!()
     if prepared.active != NotificationPolicy.active_revision!(), do: Repo.rollback(:stale_policy)
     Maintenance.lock!(:shared)
     Mondek.Correlations.lock!(:shared)
     incidents = Enum.map(prepared.rows, &elem(&1, 1))
 
-    owners =
-      Repo.all(from i in Incident, where: i.id in ^incidents, select: i.assignment_id)
-      |> Enum.uniq()
+    assignments =
+      Repo.all(from i in Incident, where: i.id in ^incidents, select: {i.id, i.assignment_id})
+      |> Map.new()
+
+    owners = Map.values(assignments) |> Enum.uniq()
+    deadline = System.monotonic_time(:microsecond) + 50_000
+    budget!(deadline)
 
     locked =
       Repo.all(
@@ -61,7 +75,15 @@ defmodule Mondek.NotificationCollectionChecks do
           lock: "FOR UPDATE SKIP LOCKED"
       )
 
-    if length(locked) != length(owners), do: Repo.rollback(:busy)
+    budget!(deadline)
+    available = Map.new(locked, &{&1.id, &1})
+
+    selected =
+      Enum.filter(prepared.rows, fn {_, id, _} ->
+        Map.has_key?(available, Map.fetch!(assignments, id))
+      end)
+
+    incidents = Enum.map(selected, &elem(&1, 1))
 
     memberships =
       Repo.all(
@@ -73,6 +95,8 @@ defmodule Mondek.NotificationCollectionChecks do
 
     cases = Map.values(memberships) |> Enum.uniq()
 
+    budget!(deadline)
+
     if cases != [] do
       Repo.all(
         from c in Mondek.CorrelationCase,
@@ -83,16 +107,18 @@ defmodule Mondek.NotificationCollectionChecks do
       )
     end
 
-    {Map.new(locked, &{&1.id, &1}), memberships}
+    budget!(deadline)
+    {%{prepared | rows: selected}, {available, memberships}, deadline}
   end
 
-  def evaluate!(prepared, {owners, memberships}) do
+  def evaluate!(prepared, {owners, memberships}, deadline) do
     ids = Enum.map(prepared.rows, &elem(&1, 0))
     rows = Repo.all(from o in Occurrence, where: o.id in ^ids, order_by: o.id, lock: "FOR UPDATE")
 
     if Enum.sort(prepared.rows) != Enum.map(rows, &{&1.id, &1.incident_id, &1.projection}),
       do: Repo.rollback(:stale_member)
 
+    budget!(deadline)
     events = Enum.map(rows, &Ecto.UUID.dump!(&1.projection["event"]))
 
     sources =
@@ -105,6 +131,8 @@ defmodule Mondek.NotificationCollectionChecks do
     recipients = Enum.uniq(Enum.map(rows, & &1.projection["recipient"]))
     incident_ids = Enum.map(rows, & &1.incident_id)
 
+    budget!(deadline)
+
     incidents =
       Repo.all(
         from i in Incident,
@@ -115,7 +143,13 @@ defmodule Mondek.NotificationCollectionChecks do
       )
       |> Map.new(fn {i, s} -> {i.id, {i, s}} end)
 
+    budget!(deadline)
     NotificationRestrictions.guard!(recipients)
+
+    budget!(deadline)
+    Repo.query!("SET LOCAL statement_timeout = DEFAULT")
+    Repo.query!("SET LOCAL lock_timeout = '60ms'")
+
     at = NotificationScheduler.now()
     denied = NotificationRestrictions.by_scope(recipients)
     parents = for {_, {i, _}} <- incidents, do: {i, Map.fetch!(owners, i.assignment_id)}

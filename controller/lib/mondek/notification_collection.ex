@@ -194,13 +194,36 @@ defmodule Mondek.NotificationCollection do
   end
 
   def perform(%Oban.Job{args: %{"partition" => key}}) do
-    case collect(key) do
-      {:ok, _} -> :ok
-      {:error, _} -> {:snooze, 1}
+    retry(key, 3)
+  end
+
+  # Oban snoozes have whole-second resolution. Retry briefly outside all
+  # transaction permits, then yield the queue slot to other partitions.
+  defp retry(key, left) do
+    case reconcile(key, &NotificationScheduler.now/0) do
+      {:ok, {_, false}} ->
+        :ok
+
+      _ when left > 0 ->
+        Process.sleep(49 + :rand.uniform(101))
+        retry(key, left - 1)
+
+      _ ->
+        {:snooze, 1}
     end
   end
 
   def collect(key, clock \\ &NotificationScheduler.now/0) do
+    with {:ok, {count, _}} <- reconcile(key, clock), do: {:ok, count}
+  end
+
+  defp reconcile(key, clock) do
+    with {:ok, _} <- NotificationTransactions.transaction(:routine, fn -> seal(key, clock.()) end) do
+      join_due(key, clock)
+    end
+  end
+
+  defp join_due(key, clock) do
     snapshot =
       Repo.query!(
         """
@@ -213,12 +236,17 @@ defmodule Mondek.NotificationCollection do
       ).rows
 
     prepared = NotificationCollectionChecks.prepare(Enum.map(snapshot, &hd/1))
-    ids = Enum.map(snapshot, fn [id] -> dump(id) end)
 
     NotificationTransactions.transaction(:routine, fn ->
-      owners = NotificationCollectionChecks.lock!(prepared)
+      {selected, owners, deadline} = NotificationCollectionChecks.lock_subset!(prepared)
+      accepted = MapSet.new(selected.rows, &elem(&1, 0))
+      busy = MapSet.size(accepted) < length(snapshot)
+      snapshot = Enum.filter(snapshot, fn [id] -> MapSet.member?(accepted, id) end)
+      ids = Enum.map(snapshot, fn [id] -> dump(id) end)
       # Serializes the first window and the handover at equality.
       Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 773824))", [key])
+
+      NotificationCollectionChecks.budget!(deadline)
 
       Repo.query!(
         """
@@ -228,6 +256,8 @@ defmodule Mondek.NotificationCollection do
         """,
         [key, ids]
       )
+
+      NotificationCollectionChecks.budget!(deadline)
 
       members =
         Repo.query!(
@@ -243,7 +273,8 @@ defmodule Mondek.NotificationCollection do
       if map_size(members) != length(ids), do: Repo.rollback(:stale_member)
 
       checks =
-        NotificationCollectionChecks.evaluate!(prepared, owners) |> Map.new(&{&1.row.id, &1})
+        NotificationCollectionChecks.evaluate!(selected, owners, deadline)
+        |> Map.new(&{&1.row.id, &1})
 
       eligible = credited(ids)
       # Apply departures before selecting the remaining capacity. A departed
@@ -277,7 +308,6 @@ defmodule Mondek.NotificationCollection do
         end)
 
       at = clock.()
-      seal(key, at)
       overdue = assign_windows(key, ready, at)
       for id <- overdue, do: release(checks[id], hd(members[id]), "direct")
       retained = for {id, _, _, _, _} <- ready, id not in overdue, do: dump(id)
@@ -302,8 +332,13 @@ defmodule Mondek.NotificationCollection do
         )
       end
 
-      length(ids)
+      {length(ids), busy}
     end)
+  rescue
+    error in Postgrex.Error ->
+      if error.postgres[:code] == :query_canceled,
+        do: {:error, :budget},
+        else: reraise(error, __STACKTRACE__)
   end
 
   defp credited(ids) do
@@ -347,6 +382,7 @@ defmodule Mondek.NotificationCollection do
           nil
 
         [[id, close, ^definition, count, bytes]] ->
+          if DateTime.compare(at, close) != :lt, do: Repo.rollback(:due_window)
           %{id: id, close: close, count: count, bytes: bytes, joined: [], sealed: false}
 
         _ ->
