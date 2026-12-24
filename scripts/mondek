@@ -199,10 +199,10 @@ case "${1:-help}" in
     (cd controller && mix format --check-formatted)
     uv run --project runner --locked ruff check runner examples tests
     uv run --project runner --locked ruff check scripts/*licenses.py
-    uv run --project runner --locked ruff check scripts/ci.py scripts/dependency_pins.py scripts/release.py
+    uv run --project runner --locked ruff check scripts/ci*.py scripts/dependency_pins.py scripts/release.py
     uv run --project runner --locked ruff format --check runner examples tests
     uv run --project runner --locked ruff format --check scripts/*licenses.py
-    uv run --project runner --locked ruff format --check scripts/ci.py scripts/dependency_pins.py scripts/release.py
+    uv run --project runner --locked ruff format --check scripts/ci*.py scripts/dependency_pins.py scripts/release.py
     python3 tests/typing/run.py
     ;;
   licenses)

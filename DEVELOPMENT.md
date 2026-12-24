@@ -33,6 +33,6 @@ See [source installation and distribution](docs/DISTRIBUTION.md) for a portable 
 
 `mondek check` includes actionlint and the pinned zizmor workflow security audit, with strict input parsing and the auditor persona. The audit runs offline, without a GitHub token; checks requiring GitHub API access are outside this gate. Workflow actions use immutable commit pins, checkout credentials are not persisted, and validation receives only read permissions.
 
-Use the manual CI `profile` mode to identify slow controller tests independently of qualification.
+Use manual CI `profile` to identify slow controller tests, or `partitions` for six same-host comparisons of serial and partitioned tests. Both are diagnostics outside qualification.
 
 Pull requests and main pushes run packaged acceptance, TLS gateway/restart checks and empty/lifecycle browser journeys. Manual runs default to the same smoke subset. Explicitly select full for all fifteen service acceptance and eighteen browser suites; budget tens of minutes for this deliberate qualification run. Every qualification mode retains native/license gates. Native and packaged stage timings, image identities, license inventories and failure evidence are retained as workflow artifacts. Locally, `devenv --profile ci shell -- python3 scripts/ci.py native` runs the native CI path; ordinary `mondek` commands keep their local build behavior.

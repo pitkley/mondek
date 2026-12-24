@@ -14,7 +14,7 @@ on:
       mode:
         description: Coverage or standalone controller timing diagnostic
         type: choice
-        options: [full, smoke, browser, profile]
+        options: [full, smoke, browser, profile, partitions]
         default: smoke
       browser_suites:
         description: Space-separated browser suite names (browser mode only; blank runs all)
@@ -26,8 +26,45 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  partition-pilot:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'partitions'
+    name: Controller pilot ${{ matrix.order }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        order: ['123', '132', '213', '231', '312', '321']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/native-setup
+        with:
+          cache: 'off'
+      - name: Compile once and compare isolated test databases
+        env:
+          ORDER: ${{ matrix.order }}
+        run: |
+          devenv --profile ci shell -- bash -ec '
+            bash scripts/mondek test-prepare
+            (cd controller && MIX_ENV=test mix compile)
+          '
+          devenv --profile ci shell -- python3 scripts/ci_partitions.py "$ORDER"
+      - name: Remove pilot PostgreSQL service and databases
+        if: always()
+        run: docker compose -p mondek-tests down --volumes --remove-orphans
+      - name: Save per-process logs, test identities and timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: partition-${{ matrix.order }}
+          path: .local/ci/partitions/
+          include-hidden-files: true
+          retention-days: 7
   checks:
-    name: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'profile' && 'Controller timing diagnostic' || 'Unit tests and checks' }}
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'partitions'
+    name: ${{ github.event_name == 'workflow_dispatch' && (inputs.mode == 'profile' || inputs.mode == 'partitions') && 'Controller timing diagnostic' || 'Unit tests and checks' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -80,8 +117,8 @@ jobs:
           include-hidden-files: true
           retention-days: 7
   integration:
-    name: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'profile' && 'Packaged tests excluded from diagnostic' || 'Integration and browser tests' }}
-    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'profile'
+    name: ${{ github.event_name == 'workflow_dispatch' && (inputs.mode == 'profile' || inputs.mode == 'partitions') && 'Packaged tests excluded from diagnostic' || 'Integration and browser tests' }}
+    if: github.event_name != 'workflow_dispatch' || (inputs.mode != 'profile' && inputs.mode != 'partitions')
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'full' && 90 || github.event_name == 'workflow_dispatch' && inputs.mode == 'browser' && 60 || 25 }}
     env:
