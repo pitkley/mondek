@@ -6,7 +6,7 @@ See [the CI entry guide](CI.md) for job failures, retained evidence and the imag
 
 The native controller suite includes `test/mondek_web/mcp_test.exs`, which runs the read-only MCP protocol against PostgreSQL and a real HTTP server with a Python stdio subprocess. Runner `test_mcp.py` exercises EOF, bounded input/output and refused redirects. These tests are part of ordinary native CI; they do not exercise hosted ChatGPT/Claude accounts. See [agent integration](AGENT-INTEGRATION.md).
 
-A separate manual `profile` dispatch runs the controller diagnostic described in [CI](CI.md) outside the qualification modes.
+Manual `profile` and `partitions` dispatches run the controller diagnostics described in [CI](CI.md) outside the qualification modes.
 
 ## Default CI
 
