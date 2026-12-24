@@ -33,6 +33,18 @@ def response(expected, fresh):
 
 
 class BrowserFixtureTests(unittest.TestCase):
+    def test_all_runs_each_catalog_entry_including_overview(self):
+        with (
+            patch.object(browser.sys, "argv", ["run.py", "--suite", "all"]),
+            patch.object(browser.signal, "signal"),
+            patch.object(browser, "run_suite", return_value=True) as run,
+        ):
+            self.assertEqual(browser.main(), 0)
+        names = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(names, browser.BROWSER_SUITES)
+        self.assertIn("overview", names)
+        self.assertEqual(len(names), len(set(names)))
+
     def setUp(self):
         self.clock = 0
         self.directory = tempfile.TemporaryDirectory()
