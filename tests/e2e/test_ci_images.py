@@ -21,7 +21,7 @@ class PrebuiltImagesTests(unittest.TestCase):
         ci_images._overlays.clear()
         ci_images._verified.clear()
 
-    def test_focused_browser_selection_preserves_audits_and_omits_service_suites(self):
+    def browser_commands(self, selection):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             output = root / ".local/ci"
@@ -45,7 +45,7 @@ class PrebuiltImagesTests(unittest.TestCase):
                         "--mode",
                         "browser",
                         "--browser-suites",
-                        "inventory coverage",
+                        selection,
                     ],
                 ),
                 patch.dict(os.environ, {}, clear=True),
@@ -57,12 +57,24 @@ class PrebuiltImagesTests(unittest.TestCase):
             ):
                 ci.main()
             commands = [call.args[0] for call in run.call_args_list]
-            self.assertEqual(len(commands), 5)
             self.assertIn("scripts/runtime_licenses.py", commands[0])
             self.assertIn("scripts/image_licenses.py", commands[1])
             self.assertIn("scripts/image_licenses.py", commands[2])
-            self.assertEqual(commands[3][-2:], ["--suite", "inventory"])
-            self.assertEqual(commands[4][-2:], ["--suite", "coverage"])
+            for command in commands[3:]:
+                self.assertEqual(command[1:3], ["tests/browser/run.py", "--suite"])
+            return [command[-1] for command in commands[3:]]
+
+    def test_focused_browser_selection_preserves_audits_and_omits_service_suites(self):
+        self.assertEqual(
+            self.browser_commands("inventory overview coverage"),
+            ["inventory", "overview", "coverage"],
+        )
+
+    def test_blank_browser_selection_runs_the_whole_catalog_once(self):
+        suites = self.browser_commands("")
+        self.assertEqual(suites, ci.BROWSER_SUITES)
+        self.assertEqual(len(set(suites)), 18)
+        self.assertIn("overview", suites)
 
     def test_invalid_browser_selection_fails_before_any_commands(self):
         for suites in ("inventory typo", "inventory inventory", "inventory;echo"):

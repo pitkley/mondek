@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+BROWSER_SUITES = json.loads(Path(__file__).with_name("suites.json").read_text())
 
 
 def wait_for_scale_fixture(controller: str, expected: int, output: Path) -> None:
@@ -433,27 +434,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--suite",
-        choices=[
-            "lifecycle",
-            "diagnostics",
-            "discovery",
-            "monitoring-loss",
-            "fleet",
-            "empty",
-            "parity",
-            "bulk",
-            "rules",
-            "policy",
-            "acknowledgements",
-            "maintenance",
-            "inventory",
-            "check-groups",
-            "grouped",
-            "coverage",
-            "overview",
-            "publishers",
-            "all",
-        ],
+        choices=[*BROWSER_SUITES, "all"],
         default="all",
     )
     args = parser.parse_args()
@@ -462,30 +443,7 @@ def main() -> int:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
-    suites = (
-        [
-            "lifecycle",
-            "diagnostics",
-            "discovery",
-            "monitoring-loss",
-            "fleet",
-            "empty",
-            "parity",
-            "bulk",
-            "rules",
-            "policy",
-            "acknowledgements",
-            "maintenance",
-            "inventory",
-            "check-groups",
-            "grouped",
-            "coverage",
-            "overview",
-            "publishers",
-        ]
-        if args.suite == "all"
-        else [args.suite]
-    )
+    suites = BROWSER_SUITES if args.suite == "all" else [args.suite]
     try:
         results = [run_suite(suite) for suite in suites]
     except KeyboardInterrupt:

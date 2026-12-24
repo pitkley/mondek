@@ -1,0 +1,20 @@
+[
+  "lifecycle",
+  "diagnostics",
+  "discovery",
+  "monitoring-loss",
+  "fleet",
+  "empty",
+  "parity",
+  "bulk",
+  "rules",
+  "policy",
+  "acknowledgements",
+  "maintenance",
+  "inventory",
+  "check-groups",
+  "grouped",
+  "coverage",
+  "overview",
+  "publishers"
+]

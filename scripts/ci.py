@@ -45,25 +45,7 @@ FULL_ACCEPTANCE = [
     "coverage",
     "publishers",
 ]
-BROWSER_SUITES = [
-    "lifecycle",
-    "diagnostics",
-    "discovery",
-    "monitoring-loss",
-    "fleet",
-    "empty",
-    "parity",
-    "bulk",
-    "rules",
-    "policy",
-    "acknowledgements",
-    "maintenance",
-    "inventory",
-    "check-groups",
-    "grouped",
-    "coverage",
-    "publishers",
-]
+BROWSER_SUITES = json.loads((ROOT / "tests/browser/suites.json").read_text())
 
 
 def main() -> None:
