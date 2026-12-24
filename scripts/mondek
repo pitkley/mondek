@@ -174,7 +174,7 @@ case "${1:-help}" in
     bash -n scripts/ci-disk.sh
     shellcheck scripts/mondek scripts/ci-disk.sh
     actionlint .github/workflows/*.yml
-    zizmor --offline --strict-collection --persona auditor .github/workflows
+    zizmor --offline --strict-collection --persona auditor .github/workflows .github/actions
     nixfmt --check devenv.nix
     docker compose config --quiet
     docker compose -f compose.yaml -f examples/compose/parity.yaml config --quiet
