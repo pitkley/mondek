@@ -160,6 +160,158 @@ defmodule Mondek.NotificationCollectionTest do
     direct.result
   end
 
+  test "a blocked occurrence rolls back the acquisition and stays due" do
+    [key, id, _, _] = stage()
+
+    Repo.transaction(fn ->
+      Repo.one!(from o in Occurrence, where: o.id == ^id, lock: "FOR UPDATE")
+      result = Task.async(fn -> NotificationCollection.collect(key) end) |> Task.await()
+      assert result in [{:error, :budget}, {:error, :notification_lock_timeout}]
+
+      assert [["candidate", true]] =
+               Repo.query!("SELECT state,due_at IS NOT NULL FROM notification_window_members").rows
+
+      assert [] = Repo.query!("SELECT id FROM notification_windows").rows
+    end)
+
+    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert [["waiting"]] = Repo.query!("SELECT state FROM notification_window_members").rows
+  end
+
+  test "paused delivery holds both paths" do
+    [_, id, _, _] = stage()
+    set_notification_adapter(:off)
+    assert :held = parity(id)
+  end
+
+  for edit <- [:grant, :endpoint, :batch] do
+    test "both loaders honor pinned ownership after changing #{edit}" do
+      [_, id, _, _] = stage()
+      %{manifest: m, endpoints: e} = NotificationPolicy.snapshot!(2)
+
+      {manifest, endpoints} =
+        case unquote(edit) do
+          :grant ->
+            {Map.update!(m, "mappings", &Enum.reject(&1, fn r -> r["id"] == "primary" end)), e}
+
+          :endpoint ->
+            {m, Map.put(e, "a", e["b"])}
+
+          :batch ->
+            {update_in(m, ["routes", Access.all()], &Map.delete(&1, "batch")), e}
+        end
+
+      Repo.query!(
+        "INSERT INTO notification_policy_snapshots(revision,manifest,endpoints,actor,live) VALUES(3,$1,$2,'test',true)",
+        [manifest, endpoints]
+      )
+
+      Repo.query!("UPDATE notification_policy_pointer SET revision=3")
+
+      if unquote(edit) == :batch do
+        assert {:ok, _} = parity(id)
+      else
+        assert :blocked = parity(id)
+      end
+    end
+  end
+
+  test "denial takes precedence over an acknowledgement" do
+    [_, id, _, _] = stage()
+
+    {:ok, _} =
+      reviewed_acknowledgement_fixture(
+        Repo.one!(Incident).id,
+        3600,
+        "checking",
+        NotificationScheduler.now()
+      )
+
+    {:ok, _} = Mondek.NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "operator")
+    assert :blocked = parity(id)
+  end
+
+  test "a retired output ends both paths" do
+    [_, id, _, _] = stage()
+    stream = Repo.one!(Incident).stream_id
+
+    Repo.update_all(from(s in ResultStream, where: s.id == ^stream),
+      set: [retired_at: NotificationScheduler.now()]
+    )
+
+    assert :ended = parity(id)
+  end
+
+  @tag :reboot
+  test "a case acknowledgement holds a collected member" do
+    reboot()
+
+    episodes =
+      Repo.all(Incident) |> Enum.take(2) |> Enum.map(&%{"type" => "individual", "id" => &1.id})
+
+    proposal = %{
+      "action" => "create",
+      "request_id" => Ecto.UUID.generate(),
+      "title" => "Related",
+      "reason" => "Reboot",
+      "episodes" => episodes
+    }
+
+    now = NotificationScheduler.now()
+    {:ok, review} = Mondek.Correlations.preview(proposal, now)
+    {:ok, r} = Mondek.Correlations.apply(review["review_token"], now)
+
+    {:ok, preview} =
+      Mondek.CaseControls.preview(
+        r["case_id"],
+        %{
+          "action" => "acknowledge",
+          "note" => "Investigating",
+          "request_id" => Ecto.UUID.generate()
+        },
+        now
+      )
+
+    {:ok, _} = Mondek.CaseControls.apply(preview["review_token"], now)
+    incident_id = hd(episodes)["id"]
+
+    id =
+      Repo.one!(
+        from o in Occurrence,
+          where: o.incident_id == ^incident_id and not is_nil(o.collection_revision),
+          select: o.id
+      )
+
+    assert :held = parity(id)
+  end
+
+  test "an attempted legacy delivery ends the named failure" do
+    [_, id, _, _] = stage()
+
+    # Simulate the outstanding pre-cutover message on the same endpoint.
+    named = Repo.get!(Occurrence, id)
+    legacy_id = Ecto.UUID.generate()
+
+    legacy =
+      Repo.insert!(%Occurrence{
+        id: legacy_id,
+        incident_id: named.incident_id,
+        destination: named.destination,
+        kind: named.kind,
+        attention_revision: named.attention_revision,
+        payload: Map.put(named.payload, "occurrence_id", legacy_id),
+        inserted_at: named.inserted_at
+      })
+
+    Repo.insert!(%Attempt{
+      occurrence_id: legacy.id,
+      status: "started",
+      started_at: named.inserted_at
+    })
+
+    assert :ended = parity(id)
+  end
+
   defp reboot do
     ids = Repo.all(from a in Assignment, where: like(a.label, "Service %"), select: a.id)
     assert length(ids) == 12
