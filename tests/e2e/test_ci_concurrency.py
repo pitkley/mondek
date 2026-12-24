@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -71,53 +72,93 @@ sys.exit(17 if name == 'acceptance' else 0)
             self.assertIn("Browser lifecycle", [row["stage"] for row in rows])
             self.assertIn("| Fail |", (root / "summary").read_text())
 
-    def test_native_lanes_share_preparation_and_wait_for_both_before_checks(self):
+    def run_native(self, failures=""):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "scripts").mkdir()
+            (root / "controller").mkdir()
             worker = root / "scripts/worker.py"
             worker.write_text("""
 from pathlib import Path
-import sys, time
+import os, sys, time
+root = Path(__file__).parent.parent
 stage = sys.argv[1]
-if stage == 'test-prepare':
-    Path('prepared').touch()
-elif stage in {'test-python', 'test-controller'}:
-    assert Path('prepared').exists()
-    Path(stage + '.started').touch()
-    peer = 'test-python' if stage == 'test-controller' else 'test-controller'
+if stage == "compile":
+    assert (root / "test-prepare.finished").exists()
+    assert os.environ["MIX_ENV"] == "test"
+    assert Path.cwd() == root / "controller"
+elif stage in {"check", "test-controller"}:
+    assert (root / "compile.finished").exists()
+    (root / (stage + ".started")).touch()
+    peer = "check" if stage == "test-controller" else "test-controller"
     deadline = time.monotonic() + 5
-    while not Path(peer + '.started').exists():
+    while not (root / (peer + ".started")).exists():
         if time.monotonic() > deadline:
-            raise RuntimeError('peer lane never started')
+            raise RuntimeError("peer lane never started")
         time.sleep(0.01)
-    Path(stage + '.finished').touch()
+elif stage == "hex.audit":
+    assert (root / "check.finished").exists()
+elif stage == "test-python":
+    assert (root / "hex.audit.finished").exists()
 else:
-    assert Path('test-python.finished').exists()
-    assert Path('test-controller.finished').exists()
-print(stage)
+    assert stage == "test-prepare"
+(root / (stage + ".finished")).touch()
+sys.exit(17 if stage in os.environ["FAIL_STAGES"].split() else 0)
 """)
-            (root / "scripts/mondek").write_text(
-                f'exec {shlex.quote(sys.executable)} {shlex.quote(str(worker))} "$1"\n'
-            )
-            (root / "controller").mkdir()
+            for script in (root / "scripts/mondek", root / "mix"):
+                script.write_text(
+                    f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(worker))} "$1"\n'
+                )
+                script.chmod(0o755)
             with (
                 patch.object(ci, "ROOT", root),
                 patch.object(sys, "argv", ["ci.py", "native"]),
                 patch.dict(
-                    os.environ, {"PATH": str(root) + os.pathsep + os.environ["PATH"]}
+                    os.environ,
+                    {
+                        "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                        "FAIL_STAGES": failures,
+                        "GITHUB_STEP_SUMMARY": str(root / "summary"),
+                    },
                 ),
             ):
-                # Keep the advisory command local too; no real toolchain/services.
-                mix = root / "mix"
-                mix.write_text("#!/bin/sh\nexit 0\n")
-                mix.chmod(0o755)
-                ci.main()
+                if failures == "compile":
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        ci.main()
+                elif failures:
+                    with self.assertRaisesRegex(SystemExit, "Failed suites"):
+                        ci.main()
+                else:
+                    ci.main()
             rows = json.loads((root / ".local/ci/native-timings.json").read_text())
-            self.assertEqual(len(rows), 5)
-            self.assertTrue(all(row["returncode"] == 0 for row in rows))
-            self.assertEqual(rows[0]["stage"], "Prepare native tests")
-            self.assertEqual(rows[3]["stage"], "Code style, types and installed SDK")
+            return [(row["stage"], row["returncode"]) for row in rows]
+
+    def test_native_compiles_before_overlapping_checks_with_controller(self):
+        rows = self.run_native()
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(
+            [stage for stage, _ in rows[:2]],
+            ["Prepare native tests", "Compile controller tests"],
+        )
+        self.assertTrue(all(code == 0 for _, code in rows))
+
+    def test_failed_compile_stops_both_lanes(self):
+        self.assertEqual(
+            self.run_native("compile"),
+            [("Prepare native tests", 0), ("Compile controller tests", 17)],
+        )
+
+    def test_native_failure_in_either_lane_retains_all_results(self):
+        for command, label in [
+            ("check", "Code style, types and installed SDK"),
+            ("test-controller", "Controller database tests"),
+        ]:
+            with self.subTest(command=command):
+                rows = self.run_native(command)
+                self.assertEqual(len(rows), 6)
+                self.assertEqual(
+                    [(stage, code) for stage, code in rows if code], [(label, 17)]
+                )
 
 
 if __name__ == "__main__":

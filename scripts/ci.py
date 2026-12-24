@@ -165,9 +165,23 @@ def main() -> None:
 
     if args.phase == "native":
         run("Prepare native tests", ["bash", "scripts/mondek", "test-prepare"])
+        run(
+            "Compile controller tests",
+            ["bash", "-c", "cd controller && MIX_ENV=test mix compile"],
+        )
         run_lanes(
             [
-                [("Python tests", ["bash", "scripts/mondek", "test-python"])],
+                [
+                    (
+                        "Code style, types and installed SDK",
+                        ["bash", "scripts/mondek", "check"],
+                    ),
+                    (
+                        "Elixir dependency advisories",
+                        ["bash", "-c", "cd controller && mix hex.audit"],
+                    ),
+                    ("Python tests", ["bash", "scripts/mondek", "test-python"]),
+                ],
                 [
                     (
                         "Controller database tests",
@@ -175,11 +189,6 @@ def main() -> None:
                     )
                 ],
             ]
-        )
-        run("Code style, types and installed SDK", ["bash", "scripts/mondek", "check"])
-        run(
-            "Elixir dependency advisories",
-            ["bash", "-c", "cd controller && mix hex.audit"],
         )
     elif args.phase == "images":
         manifest = {}
