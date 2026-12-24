@@ -110,9 +110,12 @@ defmodule Mondek.NotificationActivationTest do
       assert System.monotonic_time(:millisecond) - started < 2500
     after
       Repo.put_dynamic_repo(previous)
-      stop_supervised!(Repo)
-      :gen_tcp.close(client)
-      :gen_tcp.close(socket)
+      # Release the stalled PostgreSQL handshake before waiting for pool shutdown.
+      capture_log(fn ->
+        :gen_tcp.close(socket)
+        :gen_tcp.close(client)
+        stop_supervised!(Repo)
+      end)
     end
   end
 
