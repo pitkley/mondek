@@ -79,7 +79,7 @@ sys.exit(17 if name == 'acceptance' else 0)
             argv = ["ci.py", "native"]
             if compare:
                 argv += [
-                    "--compare-processes",
+                    "--controller-processes",
                     "3",
                     "--seed",
                     "42123",

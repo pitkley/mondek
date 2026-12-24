@@ -142,7 +142,13 @@ jobs:
           echo "MONDEK_SDK_WHEEL=$GITHUB_WORKSPACE/$(find .local/release/sdk -maxdepth 1 -name '*.whl')" >> "$GITHUB_ENV"
       - name: Run unit/database tests, code checks, SDK and dependency gates
         if: github.event_name != 'workflow_dispatch' || inputs.mode != 'profile'
-        run: devenv --profile ci shell -- python3 scripts/ci.py native
+        shell: bash
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            args=(--controller-processes 3 --sha "$GITHUB_SHA" --seed "$((GITHUB_RUN_ID % 1000000))")
+          fi
+          devenv --profile ci shell -- python3 scripts/ci.py native "${args[@]}"
       - name: Identify slow controller tests and modules
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'profile'
         run: |

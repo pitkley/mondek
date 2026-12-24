@@ -19,7 +19,10 @@ class PartitionTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        (self.root / "controller").mkdir()
+        tests = self.root / "controller/test"
+        tests.mkdir(parents=True)
+        for i in range(1, 7):
+            (tests / f"{i}_test.exs").touch()
         mix = self.root / "mix"
         mix.write_text(
             f"#!{sys.executable}\n"
@@ -43,7 +46,7 @@ if mode == "hang":
     time.sleep(60)
 if mode == "missing":
     sys.exit(0)
-rows = [[str(i),"Module","test","passed"] for i in range(index,7,count)]
+rows = [[f"test/{i}_test.exs","Module","test","passed"] for i in range(index,7,count)]
 if mode == "drift" and count == 3:
     rows[0][2] = "different"
 if mode == "duplicate":
@@ -69,6 +72,12 @@ if mode == "fail" and index == 1:
     async def run_case(self, mode, order="231"):
         os.environ["CASE"] = mode
         await pilot.compare(order, 123, 55433, self.root / mode, sha="test-revision")
+
+    async def test_pr_requires_full_file_coverage_without_a_serial_reference(self):
+        await self.run_case("pr", "3")
+        (self.root / "controller/test/forgotten_test.exs").touch()
+        with self.assertRaisesRegex(ValueError, "forgotten_test.exs"):
+            await self.run_case("partial", "3")
 
     async def test_complete_order_and_matching_suites(self):
         await self.run_case("success")

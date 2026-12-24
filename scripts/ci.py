@@ -53,18 +53,20 @@ def main() -> None:
     parser.add_argument("phase", choices=["native", "images", "packaged"])
     parser.add_argument("--mode", choices=["smoke", "full", "browser"], default="smoke")
     parser.add_argument("--browser-suites", default="")
-    parser.add_argument("--compare-processes", choices=["1", "2", "3"])
+    parser.add_argument("--controller-processes", choices=["1", "2", "3"])
     parser.add_argument("--seed", type=int)
     parser.add_argument("--sha")
     args = parser.parse_args()
-    if args.compare_processes or args.sha is not None or args.seed is not None:
+    if args.controller_processes or args.sha is not None or args.seed is not None:
         if not (
             args.phase == "native"
-            and args.compare_processes
+            and args.controller_processes
             and args.sha
             and args.seed is not None
         ):
-            parser.error("Native comparison requires process count, seed and SHA")
+            parser.error(
+                "Partitioned native testing requires process count, seed and SHA"
+            )
     selected = args.browser_suites.split() or BROWSER_SUITES
     if any(suite not in BROWSER_SUITES for suite in selected) or len(selected) != len(
         set(selected)
@@ -163,11 +165,11 @@ def main() -> None:
             ["bash", "-c", "cd controller && MIX_ENV=test mix compile"],
         )
         controller = ["bash", "scripts/mondek", "test-controller"]
-        if args.compare_processes:
+        if args.controller_processes:
             controller = [
                 sys.executable,
                 "scripts/ci_partitions.py",
-                args.compare_processes,
+                args.controller_processes,
                 "--sha",
                 args.sha,
                 "--seed",
