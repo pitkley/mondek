@@ -59,6 +59,80 @@ defmodule Mondek.NotificationPolicyTest do
     preview
   end
 
+  test "batch review binds host mapping and is comparison-only" do
+    connect()
+
+    route = %{
+      "id" => "services",
+      "recipient" => "ops",
+      "priority" => 1,
+      "match" => %{"kind" => "health", "urgency" => "routine"},
+      "destinations" => ["a"],
+      "batch" => %{}
+    }
+
+    target = %{
+      "environment" => "prod",
+      "target_kind" => "host",
+      "target_key" => "server",
+      "host" => "web"
+    }
+
+    proposal =
+      manifest()
+      |> Map.merge(%{
+        "defaults" => %{"crit" => "routine"},
+        "routes" => [route],
+        "batch_hosts" => [target]
+      })
+
+    preview = review(proposal)
+    refute preview.batching.live_apply
+
+    assert Enum.any?(preview.rows, fn row ->
+             Enum.any?(row.actions, &(&1.batch["window_seconds"] == 30))
+           end)
+
+    changed = Map.put(proposal, "batch_hosts", [%{target | "host" => "other"}])
+
+    assert {:error, {:conflict, _}} =
+             NotificationProjectPreview.review(%{
+               "manifest" => changed,
+               "review_token" => preview.review_token
+             })
+
+    assert {:error, :invalid_project} =
+             NotificationPolicy.install(proposal, preview.review_token, 0, "ops", live: true)
+
+    assert {:ok, 1} = install(proposal)
+    assert NotificationPolicy.snapshot!(1).manifest == proposal
+    refute NotificationPolicy.live?()
+
+    for invalid <- [nil, 0, 301, 1.5, true, "30"] do
+      assert_raise ArgumentError, fn ->
+        Mondek.NotificationProject.compile!(
+          Map.put(proposal, "routes", [put_in(route, ["batch", "window_seconds"], invalid)])
+        )
+      end
+    end
+
+    for invalid <- [
+          Map.put(route, "protected", true),
+          put_in(route, ["match", "urgency"], "immediate"),
+          %{route | "batch" => nil},
+          %{route | "batch" => %{"unknown" => 1}},
+          %{route | "match" => %{"kind" => "runner"}}
+        ] do
+      assert_raise ArgumentError, fn ->
+        Mondek.NotificationProject.compile!(Map.put(proposal, "routes", [invalid]))
+      end
+    end
+
+    assert_raise ArgumentError, fn ->
+      Mondek.NotificationProject.compile!(Map.put(proposal, "batch_hosts", [target, target]))
+    end
+  end
+
   defp install(project) do
     preview = review(project)
     NotificationPolicy.install(project, preview.review_token, preview.revision, "operator")

@@ -77,15 +77,17 @@ defmodule Mondek.NotificationReviewInventory do
           limit: ^(@limit + 1),
           select:
             {s.id, a.runner_id, a.source_id, a.source_key, s.result_key, s.environment, s.target,
-             s.condition, i.id, i.condition_incident_id, i.health, i.impacts, m.case_id}
+             s.condition, i.id, i.condition_incident_id, i.health, i.impacts, m.case_id,
+             a.interval_seconds}
       )
 
     for {stream, runner, source, check, output, environment, target, condition, incident, group,
-         health, impacts, case_id} <- rows do
+         health, impacts, case_id, interval} <- rows do
       selector = health_selector(runner, source, check, output, environment, target, condition)
 
       %{
         id: "output:" <> stream,
+        interval_seconds: interval,
         selector: selector,
         impacts: Enum.map(impacts || [], & &1["key"]) |> Enum.sort(),
         open:

@@ -93,6 +93,12 @@ defmodule Mondek.WebhookNotification do
       url: options["url"],
       headers: headers,
       timeout_ms: timeout,
+      batch_renderer:
+        case options["template"] do
+          nil -> "json"
+          "teams" -> "teams"
+          _ -> "custom"
+        end,
       template: template,
       cacertfile: ca && Path.expand(ca, Path.dirname(path))
     }

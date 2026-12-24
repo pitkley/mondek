@@ -70,6 +70,19 @@ defmodule Mondek.NotificationProjectPreview do
       {inventory.revision, manifest, scopes, inventory.generation, identity(file),
        identity(mounted), mounted == :invalid, NotificationDelivery.enabled?()}
 
+    state =
+      if is_map(manifest) and Enum.any?(manifest["routes"] || [], &Map.has_key?(&1, "batch")) do
+        renderers =
+          for config <- [file, mounted],
+              is_map(config),
+              id <- Enum.sort(Map.keys(config.destinations)),
+              do: {id, Mondek.NotificationBatchPolicy.renderer(config, id)}
+
+        {state, renderers, Enum.map(inventory.scopes, &Map.get(&1, :interval_seconds))}
+      else
+        state
+      end
+
     :crypto.hash(:sha256, :erlang.term_to_binary(state, [:deterministic]))
   end
 
@@ -92,7 +105,11 @@ defmodule Mondek.NotificationProjectPreview do
 
     if valid?(token, digest) do
       available = MapSet.new(Map.keys(current.endpoints))
-      review = NotificationRoutingPreview.evaluate(project, inventory.scopes, available, page)
+
+      review =
+        NotificationRoutingPreview.evaluate(project, inventory.scopes, available, page)
+        |> Mondek.NotificationBatchPolicy.preview(project, inventory.scopes, file)
+
       missing = (Map.keys(project.endpoints) -- Map.keys(current.endpoints)) |> Enum.sort()
 
       changed =

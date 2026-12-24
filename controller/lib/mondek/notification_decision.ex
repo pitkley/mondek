@@ -106,7 +106,7 @@ defmodule Mondek.NotificationDecision do
     {action, _} =
       NotificationRoute.select(pinned.recipients[recipient], strongest, pinned.routes, owned)
 
-    action
+    Mondek.NotificationBatchPolicy.resolve(action, pinned)
   end
 
   defp held(recipient) do
