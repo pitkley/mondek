@@ -177,6 +177,9 @@ defmodule Mondek.NotificationCollection do
   end
 
   def tick do
+    Mondek.NotificationBurstWorker.repair()
+    Mondek.NotificationCaseProbe.tick()
+
     if Repo.query!("SELECT FROM notification_collection_changes LIMIT 1").num_rows > 0,
       do: Oban.insert!(new(%{expand: true}))
 
@@ -188,7 +191,7 @@ defmodule Mondek.NotificationCollection do
           ORDER BY due_at LIMIT 500)
         UNION ALL
         (SELECT m.partition_key FROM occurrences o JOIN notification_window_members m ON m.occurrence_id=o.id
-          WHERE o.collection_dirty LIMIT 500)
+          WHERE o.collection_dirty AND m.due_at IS NOT NULL LIMIT 500)
         UNION ALL
         (SELECT partition_key FROM notification_windows WHERE state='open' AND closes_at<=statement_timestamp()
           ORDER BY closes_at LIMIT 100)
@@ -309,9 +312,9 @@ defmodule Mondek.NotificationCollection do
     members =
       Repo.query!(
         """
-        SELECT occurrence_id::text,job_id,deadline,state,estimated_bytes,definition
+        SELECT occurrence_id::text,job_id,deadline,state,estimated_bytes,definition,release_pending
         FROM notification_window_members WHERE occurrence_id=ANY($1)
-        AND state IN ('candidate','waiting') ORDER BY obligation_id FOR UPDATE
+        AND state IN ('candidate','waiting') AND NOT frozen ORDER BY obligation_id FOR UPDATE
         """,
         [ids]
       ).rows
@@ -329,11 +332,11 @@ defmodule Mondek.NotificationCollection do
     ready =
       Enum.flat_map(snapshot, fn [id] ->
         check = checks[id]
-        [job, deadline, state, size, definition] = members[id]
+        [job, deadline, state, size, definition, pending] = members[id]
 
         case check.result do
           {:ok, p} when p == check.row.projection ->
-            if MapSet.member?(eligible, id) do
+            if not pending and MapSet.member?(eligible, id) do
               [{id, state, deadline, size, definition}]
             else
               release(check, job, "direct")
@@ -382,12 +385,13 @@ defmodule Mondek.NotificationCollection do
     {length(ids), busy}
   end
 
-  defp credited(ids) do
+  def credited(ids) do
     Repo.query!(
       """
       SELECT o.id::text FROM occurrences o JOIN correlation_credits c ON c.occurrence_id=o.id
       WHERE o.id=ANY($1) AND c.epoch=1 AND c.spent=0 AND c."limit">=2 AND o.message_version=1
         AND o.transport_expires_at IS NULL AND o.collection_revision IS NOT NULL
+        AND NOT EXISTS(SELECT FROM notification_claims WHERE obligation_id=o.obligation_id)
         AND NOT EXISTS(SELECT FROM correlation_reservations WHERE occurrence_id=o.id)
         AND NOT EXISTS(SELECT FROM occurrences v LEFT JOIN attempts a ON a.occurrence_id=v.id
           WHERE v.obligation_id=o.obligation_id AND (v.message_version>1 OR a.id IS NOT NULL))
@@ -399,9 +403,10 @@ defmodule Mondek.NotificationCollection do
 
   defp seal(key, at) do
     Repo.query!(
-      "UPDATE notification_windows SET state='sealed',generation=generation+1 WHERE partition_key=$1 AND state='open' AND closes_at<=$2",
+      "UPDATE notification_windows SET state='sealed',generation=generation+1 WHERE partition_key=$1 AND state='open' AND closes_at<=$2 RETURNING id,generation",
       [key, at]
-    )
+    ).rows
+    |> Enum.each(fn [id, g] -> Mondek.NotificationBurstWorker.enqueue!(id, g) end)
   end
 
   defp assign_windows(_, [], _), do: []
@@ -452,12 +457,19 @@ defmodule Mondek.NotificationCollection do
         "UPDATE notification_window_members SET window_id=$2,state='waiting' WHERE occurrence_id=ANY($1)",
         [Enum.map(group.joined, &dump/1), window]
       )
+
+      if group.sealed do
+        [[generation]] =
+          Repo.query!("SELECT generation FROM notification_windows WHERE id=$1", [window]).rows
+
+        Mondek.NotificationBurstWorker.enqueue!(window, generation)
+      end
     end
 
     direct
   end
 
-  defp release(check, job_id, state) do
+  def release(check, job_id, state) do
     id = dump(check.row.id)
     job = Repo.one!(from j in Oban.Job, where: j.id == ^job_id, lock: "FOR UPDATE")
 
@@ -467,7 +479,7 @@ defmodule Mondek.NotificationCollection do
 
     [[window]] =
       Repo.query!(
-        "UPDATE notification_window_members SET state=$2,due_at=NULL WHERE occurrence_id=$1 RETURNING window_id",
+        "UPDATE notification_window_members SET state=$2,due_at=NULL,release_pending=false WHERE occurrence_id=$1 RETURNING window_id",
         [id, state]
       ).rows
 

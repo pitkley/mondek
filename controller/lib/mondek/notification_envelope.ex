@@ -104,7 +104,11 @@ defmodule Mondek.NotificationEnvelope do
               )
             ) and
             is_nil(fragment("?->>'episode'", o.projection)) and
-            fragment("?.held_job_id IS NULL", o),
+            fragment("?.held_job_id IS NULL", o) and
+            fragment(
+              "NOT EXISTS (SELECT FROM notification_window_members m WHERE m.occurrence_id=? AND (m.release_pending OR m.frozen OR (m.due_at IS NULL AND NOT m.case_taken)))",
+              o.id
+            ),
         order_by: o.id,
         limit: 31,
         select: o.id
@@ -116,7 +120,8 @@ defmodule Mondek.NotificationEnvelope do
   def admit(ids, prepare, live) when is_list(ids) and length(ids) in 2..100 do
     Repo.transaction(fn ->
       {kind, rows} = lock!(ids, live)
-      unless compatible?(rows, kind), do: Repo.rollback(:incompatible)
+
+      unless length(rows) >= 2 and compatible?(rows, kind), do: Repo.rollback(:incompatible)
       [first | _] = rows
       contexts = if live, do: prepare.(rows), else: Enum.map(rows, prepare)
       recipient = first.projection["recipient"]
@@ -179,6 +184,7 @@ defmodule Mondek.NotificationEnvelope do
         end)
 
       Repo.insert_all("notification_envelope_members", links)
+      if kind == "exact_case", do: Mondek.NotificationCaseProbe.take!(admitted, id)
 
       if live,
         do: %{id: id, encoded: encoded},
@@ -241,9 +247,17 @@ defmodule Mondek.NotificationEnvelope do
         "exact_case"
       end
 
-    retry = live and kind == "exact_case" and first.status in ["retrying", "delivering"]
+    # The shortlist can predate a freeze. Drop its now-owned peers before
+    # looking at spent credits or deciding whether this is an envelope retry.
+    rows =
+      if live and kind == "exact_case",
+        do: Mondek.NotificationCaseProbe.lock!(rows, hd(ids)),
+        else: rows
 
-    if retry and Enum.sort(ids) != Enum.sort([first.id | candidates(first)]),
+    leader = Enum.find(rows, &(&1.id == hd(ids)))
+    retry = live and kind == "exact_case" and leader.status in ["retrying", "delivering"]
+
+    if retry and Enum.sort(ids) != Enum.sort([leader.id | candidates(leader)]),
       do: Repo.rollback(:incompatible)
 
     for o <- rows do

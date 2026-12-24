@@ -225,3 +225,22 @@ Cold trials loaded two fixture revisions, each with 5,000 host mappings and 100 
 The last two scenarios held an assignment lock continuously, drove reports on the other 99 owners and excluded the contended owner after three failed acquisitions. The profile checked every committed summary, attempt set and credit delta, then dropped its database. One abort hit the 50 ms acquisition budget. The others found locked owners. A separate cumulative-delay check verified rollback of a pending debit. The warm worker often collided with ingestion and retried after 50–150 ms jitter. The faster preparation did not translate into more commits. Track retry counts and oldest queued age under real workloads.
 
 This probe uses real activation, maintenance, topology and recipient guards, ordered assignment locking, open incidents, maintenance lookup, acknowledgement controls and projected permissions. It assumes stable eligible individual failures. Host indexing, the two-revision cache, split counters and batch writes are local fixtures. It does not exercise complete direct-path eligibility parity, actual collection windows, durable fallback, case takeover, receiver calls or receipt settlement. The busy scenarios repeatedly commit the surviving set to sustain load. They measure database progress only.
+
+## Routine dispatch qualification
+
+Run in the controller test environment with isolated PostgreSQL and manual background queues. These tests use disposable fixtures and a loopback HTTP receiver. The queue profile starts one temporary Oban producer. Allow about two minutes for the set.
+
+```sh
+MONDEK_BURST_PROFILE=1 mix test test/mondek/notification_collection_test.exs test/mondek/monitoring_qualification_test.exs --only burst_profile --only queue_profile
+```
+
+With a full 100-member window, lock one assignment throughout dispatch. The test drives 99 reports on the other assignments at 40 reports/s and measures p95 from scheduled report time. It checks the count received by the loopback destination and times completion including local receipt handling. The independent installations match the prototype contention topology. These are individual local runs with one real freeze per scenario.
+
+| Locked assignment | Scheduled ingestion p95 | 99-member dispatch |
+| --- | ---: | ---: |
+| First | 18 ms | 443 ms |
+| Last | 35 ms | 525 ms |
+
+The one-slot queue test puts four ten-second jobs ahead of twelve collected services and verifies exactly one raw summary with twelve accepted attempts. A separate 5,000-interruption fixture creates 10,000 routed messages, starts monitoring dispatch and verifies zero collection members and zero shared claims.
+
+For the additional single-runner stress case, set `MONDEK_BURST_RUNNERS=single` and select only `--only burst_profile` in the collection test file. Reports for the same installation serialize on its runner row. One paired run measured 74 and 27 ms scheduled p95 with first and last owner blocked, respectively. Both summaries arrived within one second. Earlier runs also exceeded the 50 ms ingestion target. Treat the single-runner result as an open performance issue before enabling live batching. Profile baseline ingestion and transaction time separately before attributing the delay to a specific operation. Repeat on the finished retry and settlement path before rollout.

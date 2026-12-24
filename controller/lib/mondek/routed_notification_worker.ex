@@ -87,35 +87,42 @@ defmodule Mondek.RoutedNotificationWorker do
             direct(job, row, class)
 
           peers ->
-            case NotificationTransactions.transaction(class, fn ->
-                   with {:ok, envelope} <-
-                          NotificationQualification.admit_routed_group([row.id | peers]) do
-                     Mondek.NotificationEnvelope.bind!(envelope.id, job.id)
-                     {:ok, envelope}
-                   end
-                 end) do
-              {:ok, {:ok, envelope}} ->
-                result =
-                  NotificationDelivery.deliver_named(envelope.encoded)
-
-                finish(job, %{
-                  "group" => envelope.id,
-                  "class" => "routine",
-                  "accepted" => accepted?(result),
-                  "wait" => retry_after(result),
-                  "message" => row.id
-                })
-
-              {:error, :notification_lock_timeout} ->
-                {:snooze, 1}
-
-              _ ->
-                direct(job, row, class)
-            end
+            group(job, row, peers, class)
         end
 
       _ ->
         :ok
+    end
+  end
+
+  def group(job, row, peers, class) do
+    case NotificationTransactions.transaction(class, fn ->
+           with {:ok, envelope} <-
+                  NotificationQualification.admit_routed_group([row.id | peers]) do
+             Mondek.NotificationEnvelope.bind!(envelope.id, job.id)
+             {:ok, envelope}
+           end
+         end) do
+      {:ok, {:ok, envelope}} ->
+        result =
+          NotificationDelivery.deliver_named(envelope.encoded)
+
+        finish(job, %{
+          "group" => envelope.id,
+          "class" => "routine",
+          "accepted" => accepted?(result),
+          "wait" => retry_after(result),
+          "message" => row.id
+        })
+
+      {:error, :notification_lock_timeout} ->
+        {:snooze, 1}
+
+      _ when job.worker == "Mondek.NotificationCaseProbe" ->
+        :ok
+
+      _ ->
+        direct(job, row, class)
     end
   end
 

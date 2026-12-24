@@ -74,7 +74,9 @@ defmodule Mondek.NotificationQualification do
           fn at ->
             evaluate.(at, fn c ->
               unless c.live, do: Repo.rollback(:inactive_route)
-              admission(c)
+              # Exact-case admission holds the window locks. A successful
+              # group transfers only admitted children in the same commit.
+              admission(%{c | row: %{c.row | collection_revision: nil}})
             end)
           end
         end
@@ -463,7 +465,7 @@ defmodule Mondek.NotificationQualification do
       unless o.status == "exhausted" and NotificationObligation.current?(o) and not accepted?(o),
         do: Repo.rollback(:not_exhausted)
 
-      if in_flight?(o, c.at) or
+      if o.collection_revision != nil or in_flight?(o, c.at) or
            Repo.exists?(
              from r in Mondek.CorrelationReservation,
                where: r.occurrence_id == ^id and r.status == "reserved"
@@ -1645,7 +1647,8 @@ defmodule Mondek.NotificationQualification do
     o = c.row
     credit = Repo.get(CorrelationCredit, o.id)
 
-    unless credit && credit.spent < credit.limit && NotificationObligation.current?(o) &&
+    unless is_nil(o.collection_revision) && credit && credit.spent < credit.limit &&
+             NotificationObligation.current?(o) &&
              o.transport_expires_at && !NotificationDelivery.expired?(o, c.at) &&
              o.status in ~w(delivering retrying) && !accepted?(o),
            do: Repo.rollback(:not_replaceable)
@@ -1686,6 +1689,12 @@ defmodule Mondek.NotificationQualification do
     attempt = Repo.get!(Attempt, attempt_id)
 
     message(attempt.occurrence_id, fn c ->
+      if Repo.exists?(
+           from m in "notification_burst_links",
+             where: m.attempt_id == ^Ecto.UUID.dump!(attempt_id)
+         ),
+         do: Repo.rollback(:burst_receipt_required)
+
       if Repo.exists?(
            from m in "notification_envelope_members",
              where: m.attempt_id == ^Ecto.UUID.dump!(attempt_id)
