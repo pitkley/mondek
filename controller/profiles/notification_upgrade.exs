@@ -65,6 +65,14 @@ defmodule NotificationUpgrade do
                    ).rows
 
           assert history() == saved
+
+          assert [[0, 0, 0]] ==
+                   Repo.query!("""
+                   SELECT (SELECT count(*) FROM occurrences WHERE collection_revision IS NOT NULL OR collection_dirty IS DISTINCT FROM false),
+                          (SELECT count(*) FROM notification_windows),
+                          (SELECT count(*) FROM notification_window_members)
+                   """).rows
+
           # A migrated receipt does not establish a historical intended set.
           assert [[0]] == Repo.query!("SELECT count(*) FROM notification_events").rows
           verify_monitoring_members()
@@ -231,7 +239,7 @@ defmodule NotificationUpgrade do
           ~w(occurrences attempts correlation_credits correlation_reservations correlation_batches oban_jobs) do
       Repo.query!("""
       SELECT to_jsonb(t) - 'obligation_id' - 'message_version' - 'held_job_id' - 'hold_reasons'
-        - 'projection' - 'monitoring_dispatch_id' - 'processed_revision' - 'next_due_at' - 'first_eligible_at' - 'transport_expires_at' FROM #{table} t ORDER BY 1
+        - 'projection' - 'monitoring_dispatch_id' - 'processed_revision' - 'next_due_at' - 'first_eligible_at' - 'transport_expires_at' - 'collection_revision' - 'collection_dirty' FROM #{table} t ORDER BY 1
       """).rows
     end
   end
