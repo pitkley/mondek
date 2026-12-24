@@ -1,0 +1,204 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationCollectionChecks do
+  @moduledoc """
+  Set loader for pending individual failures. Project compilation is outside
+  the transaction. Only immutable revisions may be shared across members.
+  """
+  import Ecto.Query
+
+  alias Mondek.{
+    Assignment,
+    Incident,
+    Maintenance,
+    NotificationActivation,
+    NotificationDecisionControls,
+    NotificationPolicy,
+    NotificationProject,
+    NotificationQualification,
+    NotificationRestrictions,
+    NotificationScheduler,
+    Occurrence,
+    Repo,
+    ResultStream
+  }
+
+  def prepare(ids) do
+    active = NotificationPolicy.active_revision!()
+
+    rows =
+      Repo.all(
+        from o in Occurrence, where: o.id in ^ids, select: {o.id, o.incident_id, o.projection}
+      )
+
+    revisions = Enum.uniq([active | Enum.map(rows, fn {_, _, p} -> p["revision"] end)])
+
+    projects =
+      Map.new(revisions, fn rev ->
+        snapshot = NotificationPolicy.snapshot!(rev)
+        {rev, {snapshot, if(snapshot, do: NotificationProject.compile!(snapshot.manifest))}}
+      end)
+
+    %{active: active, projects: projects, rows: rows}
+  end
+
+  def lock!(prepared) do
+    NotificationActivation.lock!()
+    if prepared.active != NotificationPolicy.active_revision!(), do: Repo.rollback(:stale_policy)
+    Maintenance.lock!(:shared)
+    Mondek.Correlations.lock!(:shared)
+    incidents = Enum.map(prepared.rows, &elem(&1, 1))
+
+    owners =
+      Repo.all(from i in Incident, where: i.id in ^incidents, select: i.assignment_id)
+      |> Enum.uniq()
+
+    locked =
+      Repo.all(
+        from a in Assignment,
+          where: a.id in ^owners,
+          order_by: a.id,
+          lock: "FOR UPDATE SKIP LOCKED"
+      )
+
+    if length(locked) != length(owners), do: Repo.rollback(:busy)
+
+    memberships =
+      Repo.all(
+        from m in Mondek.CorrelationMembership,
+          where: m.incident_id in ^incidents and is_nil(m.ended_at),
+          select: {m.incident_id, m.case_id}
+      )
+      |> Map.new()
+
+    cases = Map.values(memberships) |> Enum.uniq()
+
+    if cases != [] do
+      Repo.all(
+        from c in Mondek.CorrelationCase,
+          where: c.id in ^cases,
+          order_by: c.id,
+          select: c.id,
+          lock: "FOR SHARE"
+      )
+    end
+
+    {Map.new(locked, &{&1.id, &1}), memberships}
+  end
+
+  def evaluate!(prepared, {owners, memberships}) do
+    ids = Enum.map(prepared.rows, &elem(&1, 0))
+    rows = Repo.all(from o in Occurrence, where: o.id in ^ids, order_by: o.id, lock: "FOR UPDATE")
+
+    if Enum.sort(prepared.rows) != Enum.map(rows, &{&1.id, &1.incident_id, &1.projection}),
+      do: Repo.rollback(:stale_member)
+
+    events = Enum.map(rows, &Ecto.UUID.dump!(&1.projection["event"]))
+
+    sources =
+      Repo.query!(
+        "SELECT event_id::text,evidence FROM notification_decision_work WHERE event_id=ANY($1) AND kind='individual'",
+        [events]
+      ).rows
+      |> Map.new(fn [id, e] -> {id, e} end)
+
+    recipients = Enum.uniq(Enum.map(rows, & &1.projection["recipient"]))
+    incident_ids = Enum.map(rows, & &1.incident_id)
+
+    incidents =
+      Repo.all(
+        from i in Incident,
+          join: s in ResultStream,
+          on: s.id == i.stream_id,
+          where: i.id in ^incident_ids,
+          select: {i, s}
+      )
+      |> Map.new(fn {i, s} -> {i.id, {i, s}} end)
+
+    NotificationRestrictions.guard!(recipients)
+    at = NotificationScheduler.now()
+    denied = NotificationRestrictions.by_scope(recipients)
+    parents = for {_, {i, _}} <- incidents, do: {i, Map.fetch!(owners, i.assignment_id)}
+    windows = Maintenance.active_for_many(parents, at)
+
+    case_holds =
+      Map.values(memberships)
+      |> Enum.uniq()
+      |> Map.new(&{&1, NotificationDecisionControls.case_holds(&1, at)})
+
+    file = Application.get_env(:mondek, :notification_destinations)
+    endpoints = if is_map(file), do: NotificationActivation.endpoint_identities(file), else: %{}
+    {current, active} = prepared.projects[prepared.active]
+    legacy = legacy_attempts(ids)
+
+    for o <- rows do
+      p = o.projection
+      {pinned, project} = Map.fetch!(prepared.projects, p["revision"])
+      {incident, stream} = Map.fetch!(incidents, o.incident_id)
+      native = {stream, Map.fetch!(owners, incident.assignment_id)}
+      evidence = Map.fetch!(sources, p["event"])
+
+      unless evidence["incident_id"] == incident.id and
+               evidence["assignment_id"] == incident.assignment_id,
+             do: Repo.rollback(:stale_member)
+
+      {facts, gates, done} =
+        NotificationDecisionControls.loaded_individual(
+          native,
+          incident,
+          {windows[incident.id], Map.get(case_holds, memberships[incident.id], [])},
+          evidence,
+          at,
+          denied
+        )
+
+      available =
+        for {name, key} <- pinned.endpoints,
+            current && current.endpoints[name] == key && endpoints[name] == key,
+            into: MapSet.new(),
+            do: name
+
+      NotificationQualification.collection_decision(%{
+        row: o,
+        kind: "individual",
+        at: at,
+        active: active,
+        project: project,
+        pinned: pinned,
+        available: available,
+        denied: denied,
+        done: done,
+        evidence: %{evidence | "facts" => facts},
+        gates: gates,
+        restored: MapSet.new(),
+        terminal:
+          incident.status == "closed" or not is_nil(stream.retired_at) or
+            not is_nil(elem(native, 1).retired_at),
+        legacy_attempt: MapSet.member?(legacy, o.id)
+      })
+    end
+  end
+
+  # Same endpoint alias and attention boundary as the legacy check during
+  # staging. Include ambiguous attempts and historical correlation batches.
+  @doc false
+  def legacy_attempts(ids) do
+    Repo.query!(
+      """
+      SELECT DISTINCT o.id::text FROM occurrences o
+      JOIN notification_obligations n ON n.owner_id=o.incident_id AND n.owner_kind='individual'
+      JOIN occurrences l ON l.obligation_id=n.id AND l.projection IS NULL
+      WHERE o.id=ANY($1) AND l.attention_revision=o.attention_revision
+        AND l.kind NOT IN ('resolved','flapping_recovery')
+        AND (n.destination_identity=o.projection->>'endpoint' OR EXISTS (
+          SELECT FROM notification_endpoint_aliases x JOIN notification_endpoint_aliases y USING(identity)
+          WHERE x.destination_identity=n.destination_identity AND y.destination_identity=o.projection->>'endpoint'))
+        AND (EXISTS(SELECT FROM attempts WHERE occurrence_id=l.id) OR EXISTS (
+          SELECT FROM correlation_reservations r JOIN correlation_attempts t USING(batch_id)
+          WHERE r.occurrence_id=l.id AND t.kind='failure'))
+      """,
+      [Enum.map(ids, &Ecto.UUID.dump!/1)]
+    ).rows
+    |> MapSet.new(&hd/1)
+  end
+end

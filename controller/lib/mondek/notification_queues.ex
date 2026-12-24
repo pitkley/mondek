@@ -88,7 +88,7 @@ defmodule Mondek.NotificationQueues do
             _ -> queues
           end
 
-        Keyword.put(opts, :queues, queues ++ drains ++ pages)
+        Keyword.put(opts, :queues, queues ++ drains ++ pages ++ [notification_collection: 2])
 
       _ ->
         opts

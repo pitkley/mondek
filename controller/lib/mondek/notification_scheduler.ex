@@ -26,6 +26,7 @@ defmodule Mondek.NotificationScheduler do
     wake(now())
     Mondek.NotificationComparison.tick()
     Mondek.NotificationRoutingHealth.tick()
+    Mondek.NotificationCollection.tick()
     # Ignore overdue jobs still executing while Oban commits its snooze.
     # The next repair tick picks them up even if the revision signal was lost.
     [[delay]] =
@@ -96,7 +97,7 @@ defmodule Mondek.NotificationScheduler do
         JOIN oban_jobs j ON j.args @> jsonb_build_object('occurrence_id',o.id::text)
         WHERE o.incident_id=$1 AND o.attention_revision=$2 AND o.status='pending'
           AND o.projection->>'purpose'='failure' AND o.message_version=1
-          AND o.transport_expires_at IS NULL AND o.held_job_id IS NULL
+          AND o.transport_expires_at IS NULL AND o.held_job_id IS NULL AND o.collection_revision IS NULL
           AND j.worker='Mondek.RoutedNotificationWorker' AND j.state='available'
           AND j.attempt=0 AND NOT (j.args ? 'receipt')
         FOR UPDATE OF j SKIP LOCKED

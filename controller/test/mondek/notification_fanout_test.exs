@@ -71,6 +71,7 @@ defmodule Mondek.NotificationFanoutTest do
     opts = NotificationQueues.oban_options(queues: [notifications: 4, notification_legacy: 2])
 
     assert Enum.sort(opts[:queues]) == [
+             notification_collection: 2,
              notification_drain_1: 2,
              notification_immediate_1: 1,
              notification_immediate_2: 1,

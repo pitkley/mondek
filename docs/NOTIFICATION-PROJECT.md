@@ -49,3 +49,32 @@ Malformed proposals and excessive evaluations return HTTP 422. Review supports u
 ## Read the proposed capacity change
 
 Check the running and mounted selections, operator availability and the proposed capacity changes. A mixed edit can require a separate denial before granting an interrupting route. Preview never commits those changes. The [routing cutover](NOTIFICATION-CUTOVER.md) covers the write protocol and its review boundary.
+
+## Preview Routine batching
+
+**Batching is available for preview and isolated comparison only.** An otherwise valid proposal containing batch rules or host mappings reports `batching.live_apply: false`. Live apply rejects it. Existing installations and queued messages keep their delivery behavior. Exact case delivery is independent.
+
+To try the preview, add a route like this to a project where `ops` owns `ops-mail` and has a grant for the target. Include the host mapping at the top level of the manifest. Retain the other required project fields.
+
+```json
+{
+  "routes": [
+    {
+      "id": "services",
+      "recipient": "ops",
+      "priority": 20,
+      "match": {"kind": "health", "urgency": "routine", "environment": "prod"},
+      "destinations": ["ops-mail"],
+      "batch": {"window_seconds": 30}
+    }
+  ],
+  "batch_hosts": [
+    {"environment": "prod", "target_kind": "service", "target_key": "web-1/nginx", "host": "web-1"},
+    {"environment": "prod", "target_kind": "service", "target_key": "web-1/ssh", "host": "web-1"}
+  ]
+}
+```
+
+Omit `batch` to skip timed grouping. An empty object selects 30 seconds. Set an integer from 1 to 300 for an explicit duration. Only unprotected health rules matching Routine urgency can opt in. Each of up to 5,000 host entries maps an exact environment, target kind and target key to a host alias. Duplicate triples are invalid. The same triple across different installations or sources shares the alias, including future publishers. Leave ambiguous targets unmapped. Host mappings grant no visibility and never enter receiver content.
+
+Read each inventory page for matching runner and source IDs, shared targets, intervals, host, per-destination bypass reasons and timeout warnings. Missing host mappings, shared conditions and custom webhook templates bypass collection. Compare each interval with the proposed window. Staggered observations, sustain and receiver capacity can produce multiple summaries even when all checks share a host. Changes to the proposal invalidate the review token. Batched reviews also bind the published intervals and receiver renderer types and timeouts.
