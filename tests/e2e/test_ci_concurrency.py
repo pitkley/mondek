@@ -72,10 +72,26 @@ sys.exit(17 if name == 'acceptance' else 0)
             self.assertIn("Browser lifecycle", [row["stage"] for row in rows])
             self.assertIn("| Fail |", (root / "summary").read_text())
 
-    def run_native(self, failures=""):
+    def run_native(self, failures="", compare=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "scripts").mkdir()
+            argv = ["ci.py", "native"]
+            if compare:
+                argv += [
+                    "--compare-processes",
+                    "3",
+                    "--seed",
+                    "42123",
+                    "--sha",
+                    "revision",
+                ]
+                (root / "scripts/ci_partitions.py").write_text(
+                    "import sys, runpy\n"
+                    "assert sys.argv[1:] == ['3','--sha','revision','--seed','42123']\n"
+                    "sys.argv[1] = 'test-controller'\n"
+                    "runpy.run_path('scripts/worker.py')\n"
+                )
             (root / "controller").mkdir()
             worker = root / "scripts/worker.py"
             worker.write_text("""
@@ -112,7 +128,7 @@ sys.exit(17 if stage in os.environ["FAIL_STAGES"].split() else 0)
                 script.chmod(0o755)
             with (
                 patch.object(ci, "ROOT", root),
-                patch.object(sys, "argv", ["ci.py", "native"]),
+                patch.object(sys, "argv", argv),
                 patch.dict(
                     os.environ,
                     {
@@ -140,6 +156,11 @@ sys.exit(17 if stage in os.environ["FAIL_STAGES"].split() else 0)
             [stage for stage, _ in rows[:2]],
             ["Prepare native tests", "Compile controller tests"],
         )
+        self.assertTrue(all(code == 0 for _, code in rows))
+
+    def test_comparison_keeps_both_complete_lanes_and_passes_fixed_seed(self):
+        rows = self.run_native(compare=True)
+        self.assertEqual(len(rows), 6)
         self.assertTrue(all(code == 0 for _, code in rows))
 
     def test_failed_compile_stops_both_lanes(self):

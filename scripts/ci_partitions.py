@@ -88,8 +88,8 @@ async def run_worker(output, env, count, index, seed, files):
 async def compare(order, seed, port, output, *, sha, files=()):
     if "DATABASE_URL" in os.environ:
         raise ValueError("Unset DATABASE_URL before running the partition pilot")
-    if order not in ORDERS:
-        raise ValueError("Expected one of each partition count")
+    if order not in (*ORDERS, "1", "2", "3"):
+        raise ValueError("Expected a single process count or all three in order")
     env = os.environ | {"PGHOST": "127.0.0.1", "PGPORT": str(port), "MIX_ENV": "test"}
     env.pop("MIX_TEST_PARTITION", None)
     prefix = "mondek_ci_" + secrets.token_hex(6)
@@ -147,7 +147,8 @@ async def compare(order, seed, port, output, *, sha, files=()):
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("order", choices=ORDERS)
+    parser.add_argument("order", choices=[*ORDERS, "1", "2", "3"])
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--sha", required=True)
     args = parser.parse_args()
     if not args.sha:
@@ -156,7 +157,7 @@ async def main():
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
     await compare(
         args.order,
-        41000 + int(args.order),
+        args.seed if args.seed is not None else 41000 + int(args.order),
         55433,
         ROOT / ".local/ci/partitions",
         sha=args.sha,
