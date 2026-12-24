@@ -48,7 +48,7 @@ def measure(work, count, seed, sha, evidence):
         "python3",
         "scripts/ci.py",
         "native",
-        "--compare-processes",
+        "--controller-processes",
         count,
         "--seed",
         str(seed),

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Manual, same-host comparison of precompiled Mix test partitions."""
+"""Run and verify isolated Mix test partitions on a shared precompiled build."""
 
 import argparse
 import asyncio
@@ -87,7 +87,7 @@ async def run_worker(output, env, count, index, seed, files):
 
 async def compare(order, seed, port, output, *, sha, files=()):
     if "DATABASE_URL" in os.environ:
-        raise ValueError("Unset DATABASE_URL before running the partition pilot")
+        raise ValueError("Unset DATABASE_URL before running controller partitions")
     if order not in (*ORDERS, "1", "2", "3"):
         raise ValueError("Expected a single process count or all three in order")
     env = os.environ | {"PGHOST": "127.0.0.1", "PGPORT": str(port), "MIX_ENV": "test"}
@@ -122,8 +122,29 @@ async def compare(order, seed, port, output, *, sha, files=()):
         results = [worker.result() for worker in workers]
         failed = [report.stem for code, _, report in results if code]
         if failed:
+            for stem in failed:
+                print(f"Last output from partition {stem}", flush=True)
+                print(
+                    "\n".join(
+                        (output / f"{stem}.log")
+                        .read_text(errors="replace")
+                        .splitlines()[-80:]
+                    ),
+                    flush=True,
+                )
             raise RuntimeError(f"Failed partitions: {failed}. See logs in {output}")
         actual = inventory([report for _, _, report in results])
+        if not files:
+            controller = ROOT / "controller"
+            expected = {
+                str(p.relative_to(controller))
+                for p in (controller / "test").rglob("*_test.exs")
+            }
+            reported = {key[0] for key in actual}
+            if reported != expected:
+                raise ValueError(
+                    f"Controller file coverage mismatch: missing {sorted(expected - reported)}, unexpected {sorted(reported - expected)}"
+                )
         if reference is None:
             reference = actual
         elif actual != reference:
