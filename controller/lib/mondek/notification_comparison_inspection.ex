@@ -117,6 +117,7 @@ defmodule Mondek.NotificationComparisonInspection do
           "protected" => action["protected"],
           "destinations" => action["intended_destinations"]
         },
+        route = Map.merge(route, Map.take(action, ["batch"])),
         id <- action["fact_ids"] || [action["fact_id"]],
         into: %{},
         do: {id, route}

@@ -46,6 +46,53 @@ defmodule Mondek.NotificationRoutingPreviewTest do
     NotificationRoutingPreview.evaluate(project, scopes, MapSet.new(~w(mail pager other)), page)
   end
 
+  test "batch preview distinguishes shared targets, slow publishers and unmapped outputs" do
+    selector = Map.drop(@selector, ~w(condition_key condition_namespace))
+    runner = Ecto.UUID.generate()
+    first = Map.merge(@scope, %{selector: selector, interval_seconds: 30})
+
+    second = %{
+      first
+      | id: "output:second",
+        selector: %{selector | "runner_id" => runner},
+        interval_seconds: 60
+    }
+
+    missing = %{first | id: "output:missing", selector: %{selector | "target_key" => "elsewhere"}}
+    scopes = [first, second, missing]
+
+    route =
+      Map.merge(@page, %{
+        "match" => %{"kind" => "health", "urgency" => "routine"},
+        "destinations" => ["mail"],
+        "batch" => %{}
+      })
+
+    grant = %{@mapping | "id" => "second", "match" => %{@pair | "runner_id" => runner}}
+    host = Map.take(selector, ~w(environment target_kind target_key)) |> Map.put("host", "web-1")
+    changes = %{"batch_hosts" => [host], "routes" => [route], "mappings" => [@mapping, grant]}
+    project = NotificationProject.compile!(Map.merge(@manifest, changes))
+
+    file = %{
+      destinations: %{"mail" => %{type: :webhook}},
+      webhook: %{destinations: %{"mail" => %{batch_renderer: "json", timeout_ms: 30000}}}
+    }
+
+    result =
+      Mondek.NotificationBatchPolicy.preview(review(changes, scopes), project, scopes, file)
+
+    assert result.batching.unmapped_targets == 1
+    assert [a, b, c] = result.rows
+    assert a.shared_target and b.shared_target
+    refute c.shared_target
+    batch = fn row -> Enum.find(row.actions, &(&1.rule_id == "page")).batch end
+    refute batch.(a)["interval_exceeds_window"]
+    assert batch.(b)["interval_exceeds_window"]
+    assert batch.(b)["host"] == "web-1"
+    assert %{bypass: nil, retry_may_not_fit: true} = batch.(a)["paths"]["mail"]
+    assert batch.(c)["paths"]["mail"].bypass == "missing_host"
+  end
+
   test "copying source, target or condition grants no visibility to a new publisher" do
     other = %{
       @scope

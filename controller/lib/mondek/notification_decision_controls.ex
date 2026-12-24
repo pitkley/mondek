@@ -45,14 +45,18 @@ defmodule Mondek.NotificationDecisionControls do
   end
 
   def qualification(context, evidence, at, restrictions) do
+    evaluate(context, normalize_boundary(evidence), at, restrictions)
+  end
+
+  defp normalize_boundary(evidence) do
     case evidence do
       %{"boundary" => %{"kind" => kind}, "outcome" => outcome}
       when kind in ~w(firing update flapping_started flapping_ended flapping_recovery) and
              outcome != "deferred" ->
-        evaluate(context, Map.put(evidence, "outcome", "created"), at, restrictions)
+        Map.put(evidence, "outcome", "created")
 
       _ ->
-        evaluate(context, evidence, at, restrictions)
+        evidence
     end
   end
 
@@ -118,34 +122,11 @@ defmodule Mondek.NotificationDecisionControls do
   end
 
   defp controls({%ResultStream{} = s, %{} = a}, e, at) do
-    id = "output:" <> s.id
     incident = individual_incident(s, e)
 
-    cond do
-      s.retired_at || a.retired_at ->
-        {%{}, true}
-
-      e["outcome"] == "native_only" ->
-        {%{id => [{"mixed_boundary", nil}]}, true}
-
-      e["outcome"] == "suppressed" ->
-        {%{id => [{"suppressed", nil}]}, true}
-
-      e["outcome"] == "deferred" ->
-        {%{id => [{"sustain", nil}]}, s.flap_delivery["deferred_event_id"] != e["event_id"]}
-
-      !incident || incident.status != "open" || incident.attention_revision != e["revision"] ->
-        {%{}, true}
-
-      true ->
-        windows = Maintenance.active_for(incident, a, at)
-
-        {%{
-           id =>
-             NotificationEligibility.controls(incident, windows, at) ++
-               case_controls(incident, at)
-         }, false}
-    end
+    individual_controls(s, a, incident, e, at, fn ->
+      {Maintenance.active_for(incident, a, at), case_controls(incident, at)}
+    end)
   end
 
   defp controls(%ConditionIncident{status: "open"} = group, e, at) do
@@ -170,6 +151,43 @@ defmodule Mondek.NotificationDecisionControls do
     do: loss_controls(incident, e, at, :comparison)
 
   defp controls(_, _, _), do: {%{}, true}
+
+  defp individual_controls(s, a, incident, e, at, load_windows) do
+    id = "output:" <> s.id
+
+    cond do
+      s.retired_at || a.retired_at ->
+        {%{}, true}
+
+      e["outcome"] == "native_only" ->
+        {%{id => [{"mixed_boundary", nil}]}, true}
+
+      e["outcome"] == "suppressed" ->
+        {%{id => [{"suppressed", nil}]}, true}
+
+      e["outcome"] == "deferred" ->
+        {%{id => [{"sustain", nil}]}, s.flap_delivery["deferred_event_id"] != e["event_id"]}
+
+      !incident || incident.status != "open" || incident.attention_revision != e["revision"] ->
+        {%{}, true}
+
+      true ->
+        {windows, case_holds} = load_windows.()
+
+        {%{
+           id =>
+             NotificationEligibility.controls(incident, windows, at) ++
+               case_holds
+         }, false}
+    end
+  end
+
+  @doc false
+  def loaded_individual({s, a}, incident, {_, _} = controls_for_owner, evidence, at, denied) do
+    evidence = normalize_boundary(evidence)
+    controls = individual_controls(s, a, incident, evidence, at, fn -> controls_for_owner end)
+    apply_controls(controls, evidence, denied)
+  end
 
   defp loss_controls(incident, e, at, mode) do
     ids = Enum.map(e["facts"], & &1["id"])
@@ -200,6 +218,11 @@ defmodule Mondek.NotificationDecisionControls do
           select: m.case_id
       )
 
+    case_holds(id, at)
+  end
+
+  @doc false
+  def case_holds(id, at) do
     if id && CaseControls.data(id, at).active,
       do: [{"case_acknowledgement", CaseControls.latest(id).until}],
       else: []

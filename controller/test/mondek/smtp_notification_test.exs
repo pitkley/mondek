@@ -285,7 +285,12 @@ defmodule Mondek.SMTPNotificationTest do
     refute queues[:notification_legacy]
     assert queues[:notification_control] == 1
     assert queues[:notification_cases] == 1
-    assert Enum.count(queues, fn {_, slots} -> slots == 2 end) == 15
+    assert queues[:notification_collection] == 2
+
+    assert Enum.count(queues, fn {queue, slots} ->
+             slots == 2 and String.starts_with?(Atom.to_string(queue), "notification_drain_")
+           end) == 15
+
     assert Queues.oban_options(queues: false) == [queues: false]
     assert :ok = Queues.reassign()
     assert Repo.reload!(running) == %{running | queue: "notification_drain_15"}

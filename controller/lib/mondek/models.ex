@@ -388,6 +388,7 @@ defmodule Mondek.Occurrence do
     field :covered_warn_fact_id, Ecto.UUID
     field :transport_expires_at, :utc_datetime_usec
     field :gate_revision, :integer, default: 0
+    field :collection_revision, :integer
     field :incident_id, Ecto.UUID
     field :kind, :string
     field :attention_revision, :integer

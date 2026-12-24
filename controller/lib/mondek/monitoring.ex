@@ -2067,6 +2067,7 @@ defmodule Mondek.Monitoring do
 
   def inspect_occurrences(occurrences, at, mode) do
     ids = Enum.map(occurrences, & &1.id)
+    collection = Mondek.NotificationCollection.inspection(occurrences)
 
     parents =
       Repo.all(
@@ -2208,6 +2209,11 @@ defmodule Mondek.Monitoring do
                not Mondek.NotificationDelivery.available?(occurrence),
              do: {:gated, ["transport_unavailable"], nil},
              else: eligibility
+
+        eligibility =
+          if eligibility == :eligible && collection[occurrence.id],
+            do: collection[occurrence.id],
+            else: eligibility
 
         {gates, gated_until} =
           case eligibility do
@@ -2393,7 +2399,8 @@ defmodule Mondek.Monitoring do
     end
   end
 
-  def public(%Occurrence{} = occurrence), do: Map.delete(public_record(occurrence), "projection")
+  def public(%Occurrence{} = occurrence),
+    do: Map.drop(public_record(occurrence), ~w(projection collection_revision))
 
   def public(%Assignment{} = assignment),
     do: public_record(assignment) |> Map.put("retired", not is_nil(assignment.retired_at))

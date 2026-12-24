@@ -910,6 +910,13 @@ defmodule Mondek.NotificationQualification do
           "exact_case_eligible" => a["exact_case_eligible"]
         }
 
+        p =
+          if c.kind == "individual" && a["batch"] && a["batch"]["host"] do
+            Map.put(p, "batch", a["batch"])
+          else
+            p
+          end
+
         {p, target}
 
       {:error, reason} ->
@@ -971,6 +978,12 @@ defmodule Mondek.NotificationQualification do
   # An attempted legacy delivery (including an ambiguous or exact-case
   # attempt) retains both retry ownership and the eventual legacy closure.
   # Never turn the same native fact into a fresh named delivery credit.
+  defp legacy_attempt?(%{legacy_attempt: attempted}, _), do: attempted
+
+  defp legacy_attempt?(%{kind: "individual", row: %Occurrence{id: id}}, _) do
+    MapSet.member?(Mondek.NotificationCollectionChecks.legacy_attempts([id]), id)
+  end
+
   defp legacy_attempt?(c, p) do
     owner = owner_id(c)
 
@@ -1120,7 +1133,8 @@ defmodule Mondek.NotificationQualification do
 
     if is_nil(prior) and c.live and (c.kind != "monitoring" or is_binary(p["released_by"])) and
          (p["revision"] == c.revision or NotificationPolicy.live?(p["revision"])) do
-      Mondek.RoutedNotificationWorker.enqueue!(row)
+      job = Mondek.RoutedNotificationWorker.enqueue!(row)
+      if p["batch"], do: Mondek.NotificationCollection.stage!(row, job)
     end
 
     if c.kind == "monitoring" and p["purpose"] == "failure",
@@ -1452,6 +1466,42 @@ defmodule Mondek.NotificationQualification do
     :blocked
   end
 
+  # A hold cannot preserve an obsolete grant. Collection and direct admission
+  # must decide disclosure identically, even when delivery is paused.
+  defp eligible_candidate(c) do
+    case candidate(c) do
+      :held ->
+        p = c.row.projection
+
+        if NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied),
+          do: :held,
+          else: :blocked
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def collection_check(id), do: message(id, &collection_decision/1)
+
+  @doc false
+  def collection_decision(c) do
+    o = c.row
+
+    result =
+      cond do
+        o.status == "expired" -> :expired
+        o.status != "pending" -> :ended
+        NotificationDelivery.expired?(o, c.at) -> :expired
+        true -> eligible_candidate(c)
+      end
+
+    %{result: result, gates: c.gates, row: o, at: c.at}
+  end
+
+  defp admission(%{row: %{collection_revision: revision}}) when not is_nil(revision), do: :busy
+
   defp admission(c) do
     o = c.row
 
@@ -1473,20 +1523,14 @@ defmodule Mondek.NotificationQualification do
         :expired
 
       true ->
-        case candidate(c) do
+        case eligible_candidate(c) do
           :blocked ->
             block(o, c.at)
 
           :held ->
             p = o.projection
 
-            authorized =
-              NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied)
-
             cond do
-              not authorized ->
-                block(o, c.at)
-
               o.transport_expires_at && permitted(c, p) && p["body"] &&
                   NotificationProjection.matches?(p["manifest"], p["body"]) ->
                 Monitoring.change(o, %{transport_expires_at: nil})
