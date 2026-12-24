@@ -48,7 +48,10 @@ def check(root: Path) -> dict[str, str]:
     tooling = tomllib.loads(read("licensing/pyproject.toml"))
     workflow = read(".github/workflows/ci.yml")
     minimum = one(read("devenv.yaml"), r'require_version: ">=([\d.]+)"')
-    ci_devenv = one(workflow, r"github:cachix/devenv/v([\d.]+)")
+    ci_devenv = one(
+        read(".github/actions/native-setup/action.yml"),
+        r"github:cachix/devenv/v([\d.]+)",
+    )
     if tuple(map(int, ci_devenv.split("."))) < tuple(map(int, minimum.split("."))):
         raise ValueError(f"CI devenv {ci_devenv} is below supported minimum {minimum}")
     same(

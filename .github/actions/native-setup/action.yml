@@ -1,0 +1,71 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+name: Prepare native CI
+description: Restore separate locked caches or populate missing entries on main
+inputs:
+  cache:
+    description: Use restore on CI, seed on main and off for release callers
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Elixir dependencies and compilation
+      id: elixir
+      if: inputs.cache == 'restore' || inputs.cache == 'seed'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        lookup-only: ${{ inputs.cache == 'seed' }}
+        path: |
+          .devenv/profiles/ci/state/mix
+          .devenv/profiles/ci/state/hex
+          controller/deps
+          controller/_build
+        key: mix-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('devenv.lock', 'devenv.nix', 'controller/mix.lock', 'controller/config/*.exs') }}
+    - name: Python downloads
+      id: python
+      if: inputs.cache == 'restore' || inputs.cache == 'seed'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        lookup-only: ${{ inputs.cache == 'seed' }}
+        path: .devenv/profiles/ci/state/uv-cache
+        key: uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('devenv.lock', 'devenv.nix', '**/uv.lock') }}
+    - id: ready
+      shell: bash
+      if: inputs.cache != 'seed' || steps.elixir.outputs.cache-hit != 'true' || steps.python.outputs.cache-hit != 'true'
+      run: echo "install=true" >> "$GITHUB_OUTPUT"
+    - if: steps.ready.outputs.install == 'true'
+      uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+      with:
+        extra_nix_config: |
+          extra-substituters = https://devenv.cachix.org
+          extra-trusted-public-keys = devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=
+    - name: Install the pinned devenv CLI from its binary cache
+      if: steps.ready.outputs.install == 'true'
+      shell: bash
+      run: |
+        nix profile install github:cachix/devenv/v2.3.1
+        devenv version
+    - name: Seed compiled dependencies and application
+      if: inputs.cache == 'seed' && steps.elixir.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        devenv --profile ci shell -- bash -ec '
+          cd controller
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get --check-locked
+          for env in test dev; do
+            echo "Compiling $env dependencies"
+            time MIX_ENV=$env mix deps.compile
+            echo "Compiling $env application"
+            time MIX_ENV=$env mix compile
+          done
+        '
+    - name: Seed locked Python downloads
+      if: inputs.cache == 'seed' && steps.python.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        devenv --profile ci shell -- bash -ec '
+          uv sync --project runner --locked
+          uv sync --project examples/consumers --locked
+        '

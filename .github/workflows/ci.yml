@@ -41,26 +41,9 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             python3 scripts/release.py check --tag "$GITHUB_REF_NAME"
           fi
-      - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+      - uses: ./.github/actions/native-setup
         with:
-          extra_nix_config: |
-            extra-substituters = https://devenv.cachix.org
-            extra-trusted-public-keys = devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=
-      - name: Install the pinned devenv CLI from its binary cache
-        run: |
-          nix profile install github:cachix/devenv/v2.3.1
-          devenv version
-      - name: Restore locked native dependency caches
-        if: inputs.prepared_release_sdk != true
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            .devenv/profiles/ci/state/mix
-            .devenv/profiles/ci/state/hex
-            .devenv/profiles/ci/state/uv-cache
-            controller/deps
-            controller/_build
-          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('devenv.lock', 'devenv.nix', 'controller/mix.lock', '**/uv.lock') }}
+          cache: ${{ inputs.prepared_release_sdk == true && 'off' || 'restore' }}
       - name: Download the prepared SDK for installed-package checks
         if: inputs.prepared_release_sdk == true
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

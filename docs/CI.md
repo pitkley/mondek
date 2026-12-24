@@ -11,7 +11,9 @@ The job summary records each stage's exact command, result and duration, disting
 
 ## Toolchain and cost
 
-Only the unit/check job installs Nix and devenv, using pinned devenv 2.3.1 and the binary cache. Its `ci` profile uses the committed language pins without editor servers; dependency caches are reused between runs. The integration job uses Python, uv and Docker directly. Entering a local devenv shell starts no services, installs no project dependencies and generates no secrets.
+The native job and independent main cache seed install Nix and devenv, using pinned devenv 2.3.1 and the binary cache. Its `ci` profile uses the committed language pins without editor servers; dependency caches are reused between runs. The integration job uses Python, uv and Docker directly. Entering a local devenv shell starts no services, installs no project dependencies and generates no secrets.
+
+The main-push [seed job](../.github/workflows/native-cache.yml) looks up both exact keys without downloading them. On misses it prepares only the missing ecosystem, timing Mix dependencies and application separately. The [shared setup](../.github/actions/native-setup/action.yml) keeps uv lock changes out of the Elixir key. Application sources may be newer than the build snapshot, so CI still fetches locked dependencies and compiles stale sources. Release callers bypass both native caches and never depend on seeding.
 
 Native CI prepares dependencies, assets and the test database once and compiles the test build before either lane starts. One lane runs code and installed-package checks, Hex audit and Python tests in sequence while the other runs controller tests. Independent stages continue after a lane failure and any failure fails the job. Controller database cases remain serial within that process. Ordinary `mondek test` keeps its sequential local behavior; the explicit `test-prepare`, `test-python` and `test-controller` commands expose the same phases for CI.
 

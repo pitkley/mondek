@@ -25,6 +25,7 @@ class DependencyPinsTest(unittest.TestCase):
             "runner/pyproject.toml",
             "licensing/pyproject.toml",
             ".github/workflows/ci.yml",
+            ".github/actions/native-setup/action.yml",
             "controller/Dockerfile",
             "controller/mix.exs",
             "controller/assets/package.json",
@@ -73,7 +74,9 @@ class DependencyPinsTest(unittest.TestCase):
     def test_prose_and_newer_ci_devenv_do_not_define_dependency_pins(self) -> None:
         for name in ["README.md", "DEVELOPMENT.md", "docs/GETTING-STARTED.md"]:
             (self.root / name).write_text("Ordinary reworded installation guidance.")
-        self.replace(".github/workflows/ci.yml", "devenv/v2.3.1", "devenv/v2.3.2")
+        self.replace(
+            ".github/actions/native-setup/action.yml", "devenv/v2.3.1", "devenv/v2.3.2"
+        )
         dependency_pins.check(self.root)
 
     def test_uv_cli_can_be_pinned_independently_from_build_backend(self) -> None:
