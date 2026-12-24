@@ -50,7 +50,7 @@ jobs:
             bash scripts/mondek test-prepare
             (cd controller && MIX_ENV=test mix compile)
           '
-          devenv --profile ci shell -- python3 scripts/ci_partitions.py "$ORDER"
+          devenv --profile ci shell -- python3 scripts/ci_partitions.py "$ORDER" --sha "$GITHUB_SHA"
       - name: Remove pilot PostgreSQL service and databases
         if: always()
         run: docker compose -p mondek-tests down --volumes --remove-orphans
