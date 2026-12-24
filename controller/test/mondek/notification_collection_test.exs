@@ -110,18 +110,15 @@ defmodule Mondek.NotificationCollectionTest do
 
     {:ok, [loaded]} =
       Repo.transaction(fn ->
-        NotificationCollectionChecks.evaluate!(
-          prepared,
-          NotificationCollectionChecks.lock!(prepared)
-        )
+        {^prepared, locks, deadline} = NotificationCollectionChecks.lock_subset!(prepared)
+        NotificationCollectionChecks.evaluate!(prepared, locks, deadline)
       end)
 
     assert Map.drop(loaded, [:at]) == Map.drop(direct, [:at])
     direct.result
   end
 
-  @tag :reboot
-  test "twelve staged services remain one sealed group across a late wake" do
+  defp reboot do
     ids = Repo.all(from a in Assignment, where: like(a.label, "Service %"), select: a.id)
     assert length(ids) == 12
 
@@ -138,6 +135,53 @@ defmodule Mondek.NotificationCollectionTest do
         "SELECT partition_key,count(*),min(deadline) FROM notification_window_members GROUP BY partition_key"
       ).rows
 
+    {key, deadline, Enum.sort(ids)}
+  end
+
+  for position <- [0, -1], joined <- [true, false] do
+    @tag :reboot
+    test "busy owner #{position} cannot stall peers (joined=#{joined})" do
+      {key, deadline, ids} = reboot()
+      if unquote(joined), do: assert({:ok, 12} = NotificationCollection.collect(key))
+      busy = Enum.at(ids, unquote(position))
+
+      Repo.transaction(fn ->
+        Repo.one!(from a in Assignment, where: a.id == ^busy, lock: "FOR UPDATE")
+
+        unless unquote(joined) do
+          assert {:ok, 11} =
+                   Task.async(fn -> NotificationCollection.collect(key) end) |> Task.await()
+        end
+
+        assert {:ok, 11} =
+                 Task.async(fn ->
+                   NotificationCollection.collect(key, fn -> DateTime.add(deadline, 60) end)
+                 end)
+                 |> Task.await()
+
+        assert [["sealed"]] = Repo.query!("SELECT state FROM notification_windows").rows
+
+        assert [[11]] =
+                 Repo.query!(
+                   "SELECT count(*) FROM notification_window_members m JOIN incidents i ON i.id=m.incident_id WHERE i.assignment_id<>$1 AND m.state='waiting'",
+                   [busy]
+                 ).rows
+      end)
+
+      assert {:ok, 1} = NotificationCollection.collect(key, fn -> DateTime.add(deadline, 61) end)
+
+      unless unquote(joined),
+        do:
+          assert(
+            [[1]] =
+              Repo.query!("SELECT count(*) FROM notification_window_members WHERE state='direct'").rows
+          )
+    end
+  end
+
+  @tag :reboot
+  test "twelve staged services remain one sealed group across a late wake" do
+    {key, deadline, _} = reboot()
     assert {:ok, 12} = NotificationCollection.collect(key)
     assert {:ok, 12} = NotificationCollection.collect(key, fn -> DateTime.add(deadline, 90) end)
 
@@ -164,10 +208,8 @@ defmodule Mondek.NotificationCollectionTest do
 
     {:ok, loaded} =
       Repo.transaction(fn ->
-        NotificationCollectionChecks.evaluate!(
-          prepared,
-          NotificationCollectionChecks.lock!(prepared)
-        )
+        {^prepared, locks, deadline} = NotificationCollectionChecks.lock_subset!(prepared)
+        NotificationCollectionChecks.evaluate!(prepared, locks, deadline)
       end)
 
     assert length(loaded) == 12
@@ -196,7 +238,13 @@ defmodule Mondek.NotificationCollectionTest do
 
     assert Enum.all?(
              replies,
-             &(&1 in [{:ok, 0}, {:ok, 1}, {:error, :busy}, {:error, :notification_lock_timeout}])
+             &(&1 in [
+                 {:ok, 0},
+                 {:ok, 1},
+                 {:error, :busy},
+                 {:error, :budget},
+                 {:error, :notification_lock_timeout}
+               ])
            )
 
     assert [[1, 1, 1]] =
