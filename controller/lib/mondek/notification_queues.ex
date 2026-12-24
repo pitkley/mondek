@@ -60,6 +60,8 @@ defmodule Mondek.NotificationQueues do
   end
 
   @workers [
+    "Mondek.NotificationBurstWorker",
+    "Mondek.NotificationCaseProbe",
     "Mondek.RoutedNotificationWorker",
     "Mondek.NotificationWorker",
     "Mondek.CorrelationDeliveryWorker"
@@ -119,6 +121,16 @@ defmodule Mondek.NotificationQueues do
     |> Enum.sort()
     |> Enum.zip(@drains)
     |> Map.new()
+  end
+
+  def queue(%{"burst_id" => id}) do
+    case Repo.query!(
+           "SELECT occurrence_id::text FROM notification_window_members WHERE window_id=$1 AND state='waiting' ORDER BY obligation_id LIMIT 1",
+           [Ecto.UUID.dump!(id)]
+         ).rows do
+      [[anchor]] -> lookup(Occurrence, anchor)
+      [] -> :notification_control
+    end
   end
 
   def queue(%{"case_id" => _}), do: :notification_cases
@@ -225,6 +237,9 @@ defmodule Mondek.NotificationQueues do
 
       jobs
       |> Enum.group_by(fn
+        %{args: %{"burst_id" => _} = args} ->
+          Atom.to_string(queue(args))
+
         %{args: %{"case_id" => _} = args} ->
           Atom.to_string(queue(args))
 
