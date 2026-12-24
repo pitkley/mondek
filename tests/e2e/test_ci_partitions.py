@@ -68,11 +68,12 @@ if mode == "fail" and index == 1:
 
     async def run_case(self, mode, order="231"):
         os.environ["CASE"] = mode
-        await pilot.compare(order, 123, 55433, self.root / mode)
+        await pilot.compare(order, 123, 55433, self.root / mode, sha="test-revision")
 
     async def test_complete_order_and_matching_suites(self):
         await self.run_case("success")
         summary = json.loads((self.root / "success/summary.json").read_text())
+        self.assertEqual(summary["sha"], "test-revision")
         self.assertEqual(list(summary["variants"]), list("231"))
         for count, result in summary["variants"].items():
             self.assertEqual(result["counts"], {"passed": 6})

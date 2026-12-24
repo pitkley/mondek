@@ -85,7 +85,7 @@ async def run_worker(output, env, count, index, seed, files):
     return code, seconds, report
 
 
-async def compare(order, seed, port, output, files=()):
+async def compare(order, seed, port, output, *, sha, files=()):
     if "DATABASE_URL" in os.environ:
         raise ValueError("Unset DATABASE_URL before running the partition pilot")
     if order not in ORDERS:
@@ -97,7 +97,7 @@ async def compare(order, seed, port, output, files=()):
     summary = {
         "order": order,
         "seed": seed,
-        "sha": os.getenv("GITHUB_SHA"),
+        "sha": sha,
         "variants": {},
     }
     reference = None
@@ -148,11 +148,18 @@ async def compare(order, seed, port, output, files=()):
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("order", choices=ORDERS)
+    parser.add_argument("--sha", required=True)
     args = parser.parse_args()
+    if not args.sha:
+        parser.error("Expected a source revision")
     task = asyncio.current_task()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
     await compare(
-        args.order, 41000 + int(args.order), 55433, ROOT / ".local/ci/partitions"
+        args.order,
+        41000 + int(args.order),
+        55433,
+        ROOT / ".local/ci/partitions",
+        sha=args.sha,
     )
 
 
