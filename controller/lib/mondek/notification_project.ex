@@ -13,7 +13,11 @@ defmodule Mondek.NotificationProject do
   @levels ~w(unspecified immediate routine)
 
   def compile!(manifest) do
-    fields!(manifest, @urgency ++ ~w(recipients operator mappings routes intentional_blocks))
+    fields!(
+      manifest,
+      @urgency ++ ~w(recipients operator mappings routes intentional_blocks batch_hosts)
+    )
+
     for key <- ~w(overrides loss_overrides), do: list!(Map.get(manifest, key, []), 0..256, key)
     urgency = Urgency.compile!(Map.take(manifest, @urgency))
     recipients = list!(manifest["recipients"], 1..16, "recipients")
@@ -64,6 +68,7 @@ defmodule Mondek.NotificationProject do
       endpoints: Map.new(endpoints),
       mappings: mappings,
       routes: routes,
+      batch_hosts: hosts!(Map.get(manifest, "batch_hosts", [])),
       overrides: overrides,
       losses: Enum.map(losses, &normalize_runner!/1),
       blocks: MapSet.new(blocks)
@@ -123,8 +128,37 @@ defmodule Mondek.NotificationProject do
     Map.put(row, "match", selector!(match))
   end
 
+  def host_key(s), do: {s["environment"], s["target_kind"], s["target_key"]}
+
+  defp hosts!(entries) do
+    entries = list!(entries, 0..5000, "batch_hosts")
+
+    hosts =
+      Map.new(entries, fn row ->
+        fields!(row, ~w(environment target_kind target_key host))
+        Enum.each(~w(environment target_kind target_key), &value!(row[&1]))
+        {host_key(row), Urgency.id!(row["host"])}
+      end)
+
+    if map_size(hosts) != length(entries), do: fail!("Duplicate batch target")
+    hosts
+  end
+
+  defp batching!(%{"batch" => options} = row) do
+    fields!(options, ["window_seconds"])
+    seconds = Map.get(options, "window_seconds", 30)
+
+    unless seconds in 1..300 and row["match"]["kind"] == "health" and
+             row["match"]["urgency"] == "routine" and row["protected"] != true,
+           do: fail!("Batching requires an unprotected Routine health route and 1–300 seconds")
+
+    Map.put(row, "batch", %{"window_seconds" => seconds})
+  end
+
+  defp batching!(row), do: row
+
   defp route!(row, owners) do
-    fields!(row, ~w(id recipient priority match destinations protected))
+    fields!(row, ~w(id recipient priority match destinations protected batch))
     owner = validate_identity!(row, owners)
 
     unless is_integer(row["priority"]) and row["priority"] in -2_147_483_648..2_147_483_647,
@@ -165,7 +199,10 @@ defmodule Mondek.NotificationProject do
     if match["urgency"] == "unspecified",
       do: fail!("Unspecified always uses the recipient fallback")
 
-    row |> Map.put("destinations", Enum.uniq(destinations)) |> Map.put("match", selector!(match))
+    row
+    |> batching!()
+    |> Map.put("destinations", Enum.uniq(destinations))
+    |> Map.put("match", selector!(match))
   end
 
   defp validate_identity!(row, owners) do

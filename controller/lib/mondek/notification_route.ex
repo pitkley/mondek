@@ -24,6 +24,20 @@ defmodule Mondek.NotificationRoute do
 
     winners = Enum.filter(candidates, fn {rule, _} -> rule["priority"] == priority end)
     action = resolve(owner, hd(choices), winners, available)
+
+    action =
+      case winners do
+        [{%{"batch" => b}, {selector, _}}] ->
+          Map.put(
+            action,
+            :batch,
+            Map.merge(b, Map.take(selector, ~w(environment target_kind target_key)))
+          )
+
+        _ ->
+          action
+      end
+
     {action, for({rule, _} <- candidates, do: rule["id"])}
   end
 
