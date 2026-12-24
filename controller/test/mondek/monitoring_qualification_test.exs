@@ -305,6 +305,7 @@ defmodule Mondek.MonitoringQualificationTest do
 
     [first | _] = rows
     assert {:ok, {_, attempt, _}} = NotificationQualification.admit_routed(first.id)
+    assert [] == Repo.query!("SELECT FROM notification_claims").rows
     assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :failed)
     assert {:ok, replay} = NotificationQualification.stage(event)
     assert Enum.map(replay, & &1.id) == Enum.map(rows, & &1.id)
@@ -332,6 +333,24 @@ defmodule Mondek.MonitoringQualificationTest do
       assert credit.limit == Application.get_env(:mondek, :notification_max_attempts, 100)
       assert credit.epoch == 1
       assert credit.spent == if(o.id == first.id, do: 1, else: 0)
+    end
+  end
+
+  if System.get_env("MONDEK_BURST_PROFILE") == "1" do
+    @tag burst_profile: true, timeout: 180_000
+    test "five thousand interruptions never enter the shared claim ledger" do
+      expand(1..4997)
+      {event, gaps} = outage()
+      assert length(gaps) == 5000
+      {:ok, rows} = NotificationQualification.stage(event)
+      assert length(rows) == 10000
+
+      for job <- routed_jobs(),
+          do: assert({:ok, %{id: _}} = NotificationQualification.admit_monitoring(job))
+
+      assert Repo.exists?(Attempt)
+      assert [] == Repo.query!("SELECT FROM notification_claims").rows
+      assert [] == Repo.query!("SELECT FROM notification_window_members").rows
     end
   end
 
