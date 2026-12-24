@@ -399,7 +399,7 @@ defmodule Mondek.MaintenanceSelectionTest do
   end
 
   test "reviewed large selections page the whole union and cancellation remains possible after growth" do
-    {input, checks} = inventory(512, "large.selection", nil, 1)
+    {input, checks} = inventory(512, "large.selection", nil, fn _ -> [output("orders")] end)
     p = proposal(Enum.map(checks, &check/1))
     assert {:ok, review} = Maintenance.preview(p, 21, at())
     assert review["total"] == 512
@@ -463,14 +463,8 @@ defmodule Mondek.MaintenanceSelectionTest do
   end
 
   test "512 distinct target selections use batched validation and complete paged membership" do
-    {input, checks} = inventory(512, "large.targets", nil, 1)
-
-    updated =
-      update_in(input["checks"], fn checks ->
-        Enum.map(checks, &Map.put(&1, "outputs", [output("target-" <> &1["key"])]))
-      end)
-
-    assert {:ok, _} = Monitoring.inventory(%{updated | "inventory_revision" => 2}, at())
+    {_input, checks} =
+      inventory(512, "large.targets", nil, fn key -> [output("target-" <> key)] end)
 
     selected =
       Enum.map(checks, fn a -> Map.put(target(a), "target_key", "target-" <> a.source_key) end)
@@ -718,7 +712,14 @@ defmodule Mondek.MaintenanceSelectionTest do
       }
     }
 
-  defp inventory(count, source \\ "maintenance.selection", environment \\ nil, outputs \\ 2) do
+  defp default_outputs(_key), do: [output("orders"), output("other")]
+
+  defp inventory(
+         count,
+         source \\ "maintenance.selection",
+         environment \\ nil,
+         outputs \\ &default_outputs/1
+       ) do
     input =
       control(%{
         "installation_id" => Ecto.UUID.generate(),
@@ -733,8 +734,10 @@ defmodule Mondek.MaintenanceSelectionTest do
         "complete" => true,
         "checks" =>
           Enum.map(1..count, fn n ->
+            key = "volumes-#{n}"
+
             %{
-              "key" => "volumes-#{n}",
+              "key" => key,
               "label" => "Volumes #{n}",
               "definition_revision" => String.duplicate("b", 64),
               "environment" => environment,
@@ -744,7 +747,7 @@ defmodule Mondek.MaintenanceSelectionTest do
               "interval_seconds" => 3,
               "timeout_seconds" => 2,
               "freshness_seconds" => 12,
-              "outputs" => Enum.take([output("orders"), output("other")], outputs)
+              "outputs" => outputs.(key)
             }
           end)
       })
