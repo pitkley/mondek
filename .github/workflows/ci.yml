@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Packaged coverage (full is an expensive qualification run)
+        description: Coverage or standalone controller timing diagnostic
         type: choice
-        options: [full, smoke, browser]
+        options: [full, smoke, browser, profile]
         default: smoke
       browser_suites:
         description: Space-separated browser suite names (browser mode only; blank runs all)
@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   checks:
-    name: Unit tests and checks
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'profile' && 'Controller timing diagnostic' || 'Unit tests and checks' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -56,7 +56,18 @@ jobs:
           python3 scripts/release.py verify-sdk --directory .local/release/sdk
           echo "MONDEK_SDK_WHEEL=$GITHUB_WORKSPACE/$(find .local/release/sdk -maxdepth 1 -name '*.whl')" >> "$GITHUB_ENV"
       - name: Run unit/database tests, code checks, SDK and dependency gates
+        if: github.event_name != 'workflow_dispatch' || inputs.mode != 'profile'
         run: devenv --profile ci shell -- python3 scripts/ci.py native
+      - name: Identify slow controller tests and modules
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'profile'
+        run: |
+          mkdir -p .local/ci
+          devenv --profile ci shell -- bash -ec '
+            bash scripts/mondek test-prepare
+            cd controller
+            PGPORT=55433 MIX_ENV=test mix test --slowest 30 --slowest-modules 20
+          ' 2>&1 | tee .local/ci/controller-profile.log
+        shell: bash
       - name: Stop only the native test database
         if: always()
         run: docker compose -p mondek-tests down --volumes --remove-orphans
@@ -69,7 +80,8 @@ jobs:
           include-hidden-files: true
           retention-days: 7
   integration:
-    name: Integration and browser tests
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'profile' && 'Packaged tests excluded from diagnostic' || 'Integration and browser tests' }}
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'profile'
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'full' && 90 || github.event_name == 'workflow_dispatch' && inputs.mode == 'browser' && 60 || 25 }}
     env:

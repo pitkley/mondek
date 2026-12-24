@@ -6,6 +6,8 @@ See [the CI entry guide](CI.md) for job failures, retained evidence and the imag
 
 The native controller suite includes `test/mondek_web/mcp_test.exs`, which runs the read-only MCP protocol against PostgreSQL and a real HTTP server with a Python stdio subprocess. Runner `test_mcp.py` exercises EOF, bounded input/output and refused redirects. These tests are part of ordinary native CI; they do not exercise hosted ChatGPT/Claude accounts. See [agent integration](AGENT-INTEGRATION.md).
 
+A separate manual `profile` dispatch runs the controller diagnostic described in [CI](CI.md) outside the qualification modes.
+
 ## Default CI
 
 The **Unit tests and checks** (`checks`) job runs locked Python and PostgreSQL tests, static/installed-SDK checks, license/credit policy and Hex advisory auditing in one `ci` devenv profile with separate Elixir and uv caches outside release runs, with the pinned language runtimes and editor servers disabled. Test compilation precedes both lanes. Static checks start alongside controller tests, followed in the same lane by audit and Python tests. It uses devenv 2.3.1 and a 35-minute limit. See [license collection](LICENSING.md).
