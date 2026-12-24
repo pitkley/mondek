@@ -128,4 +128,6 @@ From the controller directory in devenv with the test PostgreSQL service running
 
 With the same setup, `MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_snapshot.exs` seeds 100,000 notifications in a temporary database. It checks the Outstanding count and both ordered snapshot pages before and after the history index rebuild. It reports median execution time and shared blocks from five `EXPLAIN (ANALYZE, BUFFERS)` runs per query and checks index selection under default and forced generic planning after migration. Timings cover only these database queries and depend on the host.
 
+Run `MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_burst.exs 100` on an idle host without `DATABASE_URL` or `MONDEK_NOTIFICATION_CONFIG_FILE`. The [Routine batching prototype](NOTIFICATION-CAPACITY.md#routine-batching-prototype) uses a temporary database on loopback. It emits JSON per workload and fails on missed limits or inconsistent membership or credit. Arguments 50 and 25 allow smaller follow-up trials. No receiver is contacted.
+
 Exact batch tests use real PostgreSQL, native worker gates and a local HTTP receiver, checking credit spending, ambiguous recovery/late receipt, ACK witnesses and terminal scope. The grouped browser journey includes review/apply of case acknowledgement at desktop and narrow widths.
