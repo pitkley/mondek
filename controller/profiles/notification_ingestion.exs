@@ -92,8 +92,8 @@ defmodule NotificationIngestion do
     end
   end
 
-  def urgent!({runner, assignment}) do
-    nil = ingest(report(runner, assignment, 1, "CRIT"))
+  def urgent!({runner, assignment}, sequence \\ 1) do
+    nil = ingest(report(runner, assignment, sequence, "CRIT"))
   end
 
   defp report(runner, assignment, sequence, health) do

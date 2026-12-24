@@ -206,3 +206,22 @@ The independent review of `869b12b..42d23f2` repeated the sweep workload with re
 **Same-runner contention can delay summaries.** Across five outage runs, delivery reached its 60 ms lock timeout 43 times while competing with that runner’s sweep and staging. Each timeout deferred the attempt by one second. Every message was delivered. The Immediate first calls arrived in 146 and 158 ms, and an urgent health report reached its receiver in 124 ms from report start.
 
 These are individual local runs. Keep the 50 ms ingestion p95 target for unrelated reporting runners and the 250 ms healthy Immediate call target. Neither is a bound on individual waits.
+
+## Routine batching prototype
+
+Keep **100 members** as the candidate ceiling for implementation. The [local profile](ACCEPTANCE-COVERAGE.md) met the pre-schema limits on Apple silicon with PostgreSQL 18 in Compose and a 12-connection pool. These are single-run engineering measurements. Recheck with the implemented eligibility, ownership, receipt, repair and queue paths before rollout.
+
+The profile rotates 40 CRIT reports/s over the same assignments that a single worker repeatedly locks for simulated raw JSON batches. All 1,200 reports committed as current at the offered rate. Ingestion includes report construction and commit. Scheduled latency starts at the planned arrival, including generator lag. Hold time starts just before requesting owner locks and ends after commit or rollback. Times below are milliseconds.
+
+| Scenario | Reports | Ingestion p95 | Scheduled p95 | Commits / aborts | Hold p95 committed / aborted | Transaction p95 committed | First commit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold | 400 | 34.49 | 35.58 | 87 / 48 | 29.25 / 5.23 | 32.40 | 92.57 |
+| Warm | 400 | 28.62 | 29.62 | 54 / 78 | 32.20 / 5.40 | 35.53 | 262.14 |
+| First owner busy | 200 | 32.32 | 33.65 | 23 / 42 | 27.32 / 5.48 | 30.00 | 396.96 |
+| Last owner busy | 200 | 30.96 | 32.10 | 28 / 40 | 27.74 / 5.47 | 31.02 | 321.87 |
+
+Cold trials loaded two fixture revisions, each with 5,000 host mappings and 100 grants, before each transaction. Loading, decoding, indexing hosts and compiling the projects took 27.05 ms p95. Warm trials reused both compiled revisions. Loading asserts that the process is outside a transaction. Each successful freeze recorded 24 Repo query events. The gate requires ingestion p95 at most 50 ms, warm committed hold p95 at most 100 ms and a first 99-member commit within five seconds with one blocked owner.
+
+The last two scenarios held an assignment lock continuously, drove reports on the other 99 owners and excluded the contended owner after three failed acquisitions. The profile checked every committed summary, attempt set and credit delta, then dropped its database. One abort hit the 50 ms acquisition budget. The others found locked owners. A separate cumulative-delay check verified rollback of a pending debit. The warm worker often collided with ingestion and retried after 50–150 ms jitter. The faster preparation did not translate into more commits. Track retry counts and oldest queued age under real workloads.
+
+This probe uses real activation, maintenance, topology and recipient guards, ordered assignment locking, open incidents, maintenance lookup, acknowledgement controls and projected permissions. It assumes stable eligible individual failures. Host indexing, the two-revision cache, split counters and batch writes are local fixtures. It does not exercise complete direct-path eligibility parity, actual collection windows, durable fallback, case takeover, receiver calls or receipt settlement. The busy scenarios repeatedly commit the surviving set to sustain load. They measure database progress only.
