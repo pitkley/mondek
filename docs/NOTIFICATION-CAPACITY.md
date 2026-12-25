@@ -250,3 +250,24 @@ For the additional single-runner stress case, set `MONDEK_BURST_RUNNERS=single` 
 The one-slot queue fixture now makes the first call return a headerless 503 after the four ten-second jobs. It requires the very same ID and body on the successful retry. The queue and 5,000-interruption control both passed during 3b.3. With the first and last owner locked respectively, the independent-runner profile measured 26 and 79 ms ingestion p95 and 415 and 462 ms dispatch. The second sample exceeded the 50 ms gate. Keep live apply disabled pending further qualification.
 
 A repeat of both independent-runner profiles and the queue scenario passed. With the first and last owner locked, scheduled ingestion p95 was 35 and 23 ms and dispatch took 448 and 591 ms respectively. The earlier threshold miss remains unresolved.
+
+### Comparing dispatch with a baseline
+
+Use the same profile, seed, runner topology and locked owner for both measurements. The baseline still stages and seals the window and drives the same 99 scheduled reports at 40/s. It omits the closer and checks that there are no attempts. Unset `MONDEK_BURST_RUNNERS` for independent installations.
+
+```sh
+export MONDEK_BURST_PROFILE=1 MONDEK_BURST_RUNNERS=single
+MONDEK_BURST_BASELINE=1 mix test test/mondek/notification_collection_test.exs --only burst_profile --seed 51201
+mix test test/mondek/notification_collection_test.exs --only burst_profile --seed 51201
+```
+
+The first local pair after review 5 produced the following scheduled ingestion p95 values.
+
+| Locked owner | Baseline | With dispatch | Dispatch duration |
+| --- | ---: | ---: | ---: |
+| First | 39 ms | 185 ms | 657 ms |
+| Last | 145 ms | 132 ms | 555 ms |
+
+Three of four observations exceeded 50 ms. This pair includes an outlier even without dispatch. Review 5 also found a higher single-runner median with dispatch over six samples. Profile runner serialization and general scheduling variance separately before enabling batching. Keep the 50 ms threshold on both runs.
+
+Run `MONDEK_BURST_FAULTS=1 mix test test/mondek/notification_collection_test.exs --only burst_fault` on an isolated test database for a real 30-second webhook timeout and a killed opening with a concurrent closure worker. SMTP rejection, manual retry after fallback and flap entry run in the ordinary suite.
