@@ -52,6 +52,19 @@ defmodule Mondek.NotificationBurstOrigins do
       ) == 1
   end
 
+  def pending_acceptance?(%{projection: %{"batch" => _}} = row) do
+    Repo.query!(
+      """
+        SELECT FROM notification_window_members m JOIN notification_windows w ON w.id=m.window_id
+        JOIN notification_bursts b ON b.id=w.id
+        WHERE m.incident_id=$2 AND m.obligation_id=$1 AND m.frozen AND NOT w.repair_done AND b.receipt='accepted'
+      """,
+      [Ecto.UUID.dump!(row.obligation_id), Ecto.UUID.dump!(row.incident_id)]
+    ).num_rows > 0
+  end
+
+  def pending_acceptance?(_), do: false
+
   def wait(%{status: "retrying", projection: %{"batch" => _}} = row) do
     [[seconds]] =
       Repo.query!(

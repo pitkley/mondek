@@ -194,3 +194,11 @@ The first admission freezes a stable message ID and exact application bytes. Eac
 An unanswered call holds its claims for at least 60 seconds and while its original execution is still running. After the fence, pending children return to their original jobs with any remaining receiver delay. Late acceptance takes assignment locks in order, preserves intervening attempts and marks possible duplicate delivery if fallback has started. An abandoned request may still reach the receiver.
 
 A terminal obligation with any burst origin observes all opening attempts, including direct fallback. A still-busy opening keeps its closure on the ordinary job until settlement or abandonment. Only compatible Routine origins can share another window. Measured recovery, withdrawal and unproven closure collect separately. The retention sweep preserves unsettled evidence, then deletes stored bodies and windows in bounded pages after the last child and attempt link disappear.
+
+### Burst timing and late receipt repair
+
+Every repository connection requests UTC at startup. Oban jobs and attempt timestamps use UTC without an offset, while the burst fences use timestamps with time zone. Database defaults must not shift comparisons or scheduled fallback times.
+
+Transient receiver failure allows at most one more network call. If acquiring its original members fails because an owner is busy, the acquisition budget expires or a lock times out, retry acquisition with 50–150 ms jitter while both admission deadlines permit it. The worker releases the connection and transaction permit between attempts. Changed eligibility, insufficient credit and stale execution end the retry.
+
+A late acceptance after fallback atomically records acceptance and reopens the sealed window for repair. Pending repair blocks direct admission and manual renewal. Settlement uses the Routine permit and the same ordered, nonblocking assignment locks and 50 ms acquisition budget as an on-time receipt. If acquisition fails, the worker can snooze or repair can replace a lost job. Reconciliation preserves newer claim tokens, credits and versions. Retention protects frozen members until repair completes.

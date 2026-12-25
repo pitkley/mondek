@@ -433,7 +433,14 @@ defmodule Mondek.NotificationBurst do
 
       Checks.budget!(deadline)
 
-      Repo.query!("SELECT id FROM notification_windows WHERE id=$1 FOR UPDATE", [key])
+      done =
+        case Repo.query!("SELECT repair_done FROM notification_windows WHERE id=$1 FOR UPDATE", [
+               key
+             ]).rows do
+          [[done]] -> done
+          [] -> Repo.rollback(:stale_window)
+        end
+
       Checks.budget!(deadline)
 
       case Repo.query!(
@@ -441,6 +448,9 @@ defmodule Mondek.NotificationBurst do
              AND (receipt IS NOT NULL OR NOT EXISTS(SELECT FROM oban_jobs j WHERE j.id=job_id AND j.state='executing' AND j.attempted_at<=coalesce(retried_at,admitted_at))),settled_at FROM notification_bursts WHERE id=$1 FOR UPDATE",
              [key]
            ).rows do
+        [["accepted", _, t]] when not is_nil(t) and not done ->
+          reconcile_late!(key, deadline)
+
         [[_, _, t]] when not is_nil(t) ->
           :done
 
@@ -511,6 +521,47 @@ defmodule Mondek.NotificationBurst do
           :wait
       end
     end)
+  end
+
+  # Direct admission takes these same assignment locks. Preserve newer claims.
+  defp reconcile_late!(id, deadline) do
+    Checks.budget!(deadline)
+
+    [[number]] =
+      Repo.query!(
+        """
+          UPDATE notification_bursts SET
+            possible_duplicate=EXISTS(
+              SELECT FROM notification_burst_links l JOIN attempts a ON a.id=l.attempt_id
+                JOIN occurrences o ON o.id=a.occurrence_id JOIN occurrences other USING(obligation_id)
+                JOIN attempts later ON later.occurrence_id=other.id
+              WHERE l.burst_id=$1 AND NOT EXISTS
+                (SELECT FROM notification_burst_links b WHERE b.attempt_id=later.id AND b.burst_id=$1))
+          WHERE id=$1 RETURNING CASE WHEN retry_id IS NULL THEN 1 ELSE 2 END
+        """,
+        [id]
+      ).rows
+
+    Checks.budget!(deadline)
+
+    Repo.query!(
+      """
+        WITH accepted AS (
+          UPDATE attempts SET status='accepted',finished_at=statement_timestamp()
+          WHERE id IN (SELECT attempt_id FROM notification_burst_links WHERE burst_id=$1 AND call_number=$2)
+          RETURNING occurrence_id
+        )
+        UPDATE occurrences o SET status='delivered',delivered_at=statement_timestamp()
+        WHERE id IN (SELECT occurrence_id FROM accepted) AND status IN ('retrying','pending','exhausted')
+          AND NOT EXISTS(SELECT FROM occurrences v WHERE v.obligation_id=o.obligation_id AND v.message_version>o.message_version)
+          AND NOT EXISTS(SELECT FROM notification_claims c WHERE c.obligation_id=o.obligation_id)
+      """,
+      [id, number]
+    )
+
+    Checks.budget!(deadline)
+    Repo.query!("UPDATE notification_windows SET repair_done=true WHERE id=$1", [id])
+    :done
   end
 
   defp contention(s, busy, backoff_us) do
