@@ -52,7 +52,7 @@ defmodule Mondek.NotificationCollectionChecks do
     )
   end
 
-  def lock_subset!(prepared) do
+  def lock_subset!(prepared, phase \\ :collect) do
     NotificationActivation.lock!()
     if prepared.active != NotificationPolicy.active_revision!(), do: Repo.rollback(:stale_policy)
     Maintenance.lock!(:shared)
@@ -66,6 +66,12 @@ defmodule Mondek.NotificationCollectionChecks do
     owners = Map.values(assignments) |> Enum.uniq()
     deadline = System.monotonic_time(:microsecond) + 50_000
     budget!(deadline)
+
+    if phase != :collect,
+      do:
+        :telemetry.execute([:mondek, :burst, :locking], %{at: System.monotonic_time()}, %{
+          phase: phase
+        })
 
     locked =
       Repo.all(
