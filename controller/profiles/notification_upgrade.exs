@@ -21,6 +21,9 @@ defmodule NotificationUpgrade do
       {:ok, {saved, expected}, _} =
         Ecto.Migrator.with_repo(Repo, fn _ ->
           Ecto.Migrator.run(Repo, :up, to: 20_261_215_100_000, log: false)
+          # Only this profile's throwaway database. The next pool must override
+          # a non-UTC database default before any scheduling or migration SQL.
+          Repo.query!("ALTER DATABASE #{database} SET timezone TO 'Asia/Tokyo'")
           seed()
           expected = seed_owner_cases()
           saved = history()
@@ -42,6 +45,7 @@ defmodule NotificationUpgrade do
       # on the very last row to prove the first verified page survives.
       {:ok, _, _} =
         Ecto.Migrator.with_repo(Repo, fn _ ->
+          assert [["UTC"]] == Repo.query!("SHOW timezone").rows
           Ecto.Migrator.run(Repo, :up, to: 20_261_222_210_000, log: false)
 
           damage_or_restore_endpoint("mailto:incorrect@example.invalid")
@@ -541,6 +545,7 @@ defmodule NotificationCutover do
 
       {:ok, {id, saved}, _} =
         Ecto.Migrator.with_repo(Repo, fn _ ->
+          assert [["UTC"]] == Repo.query!("SHOW timezone").rows
           Ecto.Migrator.run(Repo, :up, to: 20_261_222_210_000, log: false)
           {seed(), history()}
         end)
