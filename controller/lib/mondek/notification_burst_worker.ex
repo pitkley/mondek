@@ -43,7 +43,7 @@ defmodule Mondek.NotificationBurstWorker do
               SELECT w.id,w.generation FROM notification_windows w
               LEFT JOIN oban_jobs j ON j.id=w.closer_job
               LEFT JOIN notification_bursts b ON b.id=w.id
-              WHERE w.state='sealed' AND b.settled_at IS NULL AND
+              WHERE w.state='sealed' AND NOT w.repair_done AND b.settled_at IS NULL AND
                 (w.queued_generation IS DISTINCT FROM w.generation OR j.id IS NULL OR
                  j.state NOT IN ('available','scheduled','executing','retryable'))
               ORDER BY w.id LIMIT 25 FOR UPDATE OF w SKIP LOCKED
@@ -53,9 +53,9 @@ defmodule Mondek.NotificationBurstWorker do
   end
 
   @impl true
-  def perform(job), do: NotificationQueues.dispatch(job, fn -> run(job, 3) end)
+  def perform(job), do: NotificationQueues.dispatch(job, fn -> run(job, 3, 0) end)
 
-  defp run(job, left) do
+  defp run(job, left, backoff_us) do
     id = Ecto.UUID.dump!(job.args["burst_id"])
 
     case Repo.query!("SELECT receipt,settled_at FROM notification_bursts WHERE id=$1", [id]).rows do
@@ -66,7 +66,7 @@ defmodule Mondek.NotificationBurstWorker do
         settle(id)
 
       [] ->
-        case NotificationBurst.admit(job) do
+        case NotificationBurst.admit(job, backoff_us) do
           {:ok, {:send, encoded}} ->
             status =
               case NotificationDelivery.deliver_named(encoded) do
@@ -78,8 +78,9 @@ defmodule Mondek.NotificationBurstWorker do
             settle(id)
 
           {:ok, :contended} when left > 0 ->
-            Process.sleep(49 + :rand.uniform(101))
-            run(job, left - 1)
+            delay = 49 + :rand.uniform(101)
+            Process.sleep(delay)
+            run(job, left - 1, delay * 1000)
 
           {:ok, why} when why in [:changed, :stale] ->
             :ok
