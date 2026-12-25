@@ -191,7 +191,7 @@ defmodule Mondek.NotificationCollectionTest do
 
       [key, _, ^expected, deadline] = run_staging()
       assert deadline == DateTime.add(expected, 30)
-      assert {:ok, 1} = NotificationCollection.collect(key)
+      assert {:ok, 1} = collect(key)
       assert [["direct"]] = Repo.query!("SELECT state FROM notification_window_members").rows
     end
   end
@@ -224,7 +224,7 @@ defmodule Mondek.NotificationCollectionTest do
       assert [] = Repo.query!("SELECT id FROM notification_windows").rows
     end)
 
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
     assert [["waiting"]] = Repo.query!("SELECT state FROM notification_window_members").rows
   end
 
@@ -520,6 +520,84 @@ defmodule Mondek.NotificationCollectionTest do
     end
   end
 
+  # Only retry a rolled-back setup transaction. Budget assertions and
+  # performance profiles exercise the original call directly.
+  defp collect(key, clock \\ &NotificationScheduler.now/0) do
+    retry_setup(fn -> NotificationCollection.collect(key, clock) end)
+  end
+
+  defp retry_setup(fun, n \\ 3) do
+    case fun.() do
+      {:error, :budget} when n > 0 -> retry_setup(fun, n - 1)
+      result -> result
+    end
+  end
+
+  @tag reboot: true, loopback: true
+  test "retention protects frozen receipts and cascades settled attempt links" do
+    {job, _} = sealed()
+    assert {:ok, {:send, _}} = Mondek.NotificationBurst.admit(job)
+    key = Ecto.UUID.dump!(job.args["burst_id"])
+    Repo.query!("UPDATE incidents SET status='closed',closed_at=statement_timestamp()")
+    Repo.query!("UPDATE occurrences SET status='superseded'")
+    Repo.query!("UPDATE oban_jobs SET state='completed',completed_at=statement_timestamp()")
+    future = DateTime.add(NotificationScheduler.now(), 365, :day)
+    assert {:ok, _} = Mondek.RetentionSweeper.sweep(future, 50)
+    assert Repo.aggregate(Incident, :count) == 12
+    assert Repo.aggregate(Attempt, :count) == 12
+    Mondek.NotificationBurstWorker.record(key, job.id, "accepted")
+    assert {:ok, :done} = Mondek.NotificationBurst.settle(key)
+    assert [[true]] = Repo.query!("SELECT repair_done FROM notification_windows").rows
+    assert {:ok, _} = Mondek.RetentionSweeper.sweep(future, 50)
+    refute Repo.exists?(Incident)
+    assert [] == Repo.query!("SELECT FROM notification_burst_links").rows
+  end
+
+  @tag reboot: true, loopback: true
+  test "separate brief acquisition misses cannot charge receiver queue delay" do
+    {job, [a, b | _]} = sealed()
+    # The previous generation exhausted nearly all its allowance.
+    Repo.query!(
+      "UPDATE notification_windows SET contention_generation=generation-1, contention_us=4999999"
+    )
+
+    for owner <- [a, b] do
+      Repo.transaction(fn ->
+        Repo.one!(from a in Assignment, where: a.id == ^owner, lock: "FOR UPDATE")
+
+        assert {:ok, :contended} =
+                 Task.async(fn -> Mondek.NotificationBurst.admit(job) end) |> Task.await()
+      end)
+
+      if owner == a, do: Process.sleep(5100)
+    end
+
+    assert :ok = Mondek.NotificationBurstWorker.perform(job)
+    assert_receive {:received, _, bytes}
+    assert %{"count" => 12} = Jason.decode!(bytes)
+  end
+
+  @tag :reboot
+  test "five seconds of cumulative acquisition retries degrades a sealed generation" do
+    {job, [owner | _]} = sealed()
+
+    Repo.query!(
+      "UPDATE notification_windows SET contention_generation=generation,contention_us=4999999"
+    )
+
+    Repo.transaction(fn ->
+      Repo.one!(from a in Assignment, where: a.id == ^owner, lock: "FOR UPDATE")
+
+      assert {:ok, :changed} =
+               Task.async(fn -> Mondek.NotificationBurst.admit(job) end) |> Task.await()
+    end)
+
+    assert [[12]] =
+             Repo.query!("SELECT count(*) FROM notification_window_members WHERE release_pending").rows
+
+    refute Repo.exists?(Attempt)
+  end
+
   defp closer do
     [[id]] = Repo.query!("SELECT closer_job FROM notification_windows WHERE state='sealed'").rows
     Repo.get!(Oban.Job, id)
@@ -527,8 +605,8 @@ defmodule Mondek.NotificationCollectionTest do
 
   defp sealed do
     {key, deadline, ids} = reboot()
-    assert {:ok, 12} = NotificationCollection.collect(key)
-    assert {:ok, _} = NotificationCollection.collect(key, fn -> deadline end)
+    assert {:ok, 12} = collect(key)
+    assert {:ok, _} = collect(key, fn -> deadline end)
     {closer(), ids}
   end
 
@@ -590,9 +668,23 @@ defmodule Mondek.NotificationCollectionTest do
     Repo.transaction(fn ->
       Repo.one!(from a in Assignment, where: a.id == ^owner, lock: "FOR UPDATE")
 
-      for expected <- [:contended, :contended, :changed] do
+      for {expected, count} <- Enum.with_index([:contended, :contended, :changed], 1) do
         assert {:ok, ^expected} =
-                 Task.async(fn -> Mondek.NotificationBurst.admit(job) end) |> Task.await()
+                 retry_setup(fn ->
+                   result =
+                     Task.async(fn -> Mondek.NotificationBurst.admit(job) end) |> Task.await()
+
+                   [[confirmed]] =
+                     Repo.query!("SELECT max(busy_count) FROM notification_window_members").rows
+
+                   # A global acquisition timeout identifies no particular owner.
+                   if result == {:ok, :contended} and confirmed == count - 1,
+                     do: {:error, :budget},
+                     else: result
+                 end)
+
+        assert [[^count]] =
+                 Repo.query!("SELECT max(busy_count) FROM notification_window_members").rows
       end
 
       assert {:ok, :stale} = Mondek.NotificationBurst.admit(job)
@@ -611,7 +703,7 @@ defmodule Mondek.NotificationCollectionTest do
     end)
 
     [[key]] = Repo.query!("SELECT partition_key FROM notification_windows").rows
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
 
     assert [[1]] =
              Repo.query!("SELECT count(*) FROM notification_window_members WHERE state='direct'").rows
@@ -637,7 +729,7 @@ defmodule Mondek.NotificationCollectionTest do
 
   @tag :reboot
   test "a stale case shortlist skips a frozen peer before checking credits" do
-    {key, deadline, _} = reboot()
+    {key, _, _} = reboot()
 
     [[a, one], [b, two], [c, three]] =
       Repo.query!(
@@ -649,8 +741,12 @@ defmodule Mondek.NotificationCollectionTest do
       [Enum.map([a, b], &Ecto.UUID.dump!/1)]
     )
 
-    assert {:ok, 10} = NotificationCollection.collect(key)
-    assert {:ok, _} = NotificationCollection.collect(key, fn -> deadline end)
+    assert {:ok, 10} = collect(key)
+
+    [[deadline]] =
+      Repo.query!("SELECT closes_at FROM notification_windows WHERE state='open'").rows
+
+    assert {:ok, _} = collect(key, fn -> deadline end)
     enable_case([one, two, three])
     assert {:ok, {:send, _}} = Mondek.NotificationBurst.admit(closer())
     assert {:ok, :busy} = NotificationQualification.admit(c)
@@ -665,6 +761,111 @@ defmodule Mondek.NotificationCollectionTest do
 
     assert [[10]] =
              Repo.query!("SELECT count(*) FROM notification_claims WHERE kind='burst'").rows
+  end
+
+  @tag reboot: true, loopback: true
+  test "an older singleton cannot hide two compatible case peers" do
+    [first, second, third] =
+      Repo.all(from a in Assignment, where: like(a.label, "Service %"), select: a.id, limit: 3)
+
+    assert disposition(capture_report(service_report(first, 1, 3), NotificationScheduler.now())) ==
+             "current"
+
+    run_staging()
+
+    Repo.query!(
+      "INSERT INTO notification_policy_snapshots(revision,manifest,endpoints,actor,live) SELECT 3,manifest,endpoints,'test',true FROM notification_policy_snapshots WHERE revision=2"
+    )
+
+    Repo.query!("UPDATE notification_policy_pointer SET revision=3")
+
+    for id <- [second, third] do
+      assert disposition(capture_report(service_report(id, 1, 3), NotificationScheduler.now())) ==
+               "current"
+    end
+
+    run_staging()
+    enable_case(Repo.all(Incident) |> Enum.map(& &1.id))
+    Mondek.NotificationCaseProbe.tick()
+    probe = Repo.one!(from j in Oban.Job, where: j.worker == "Mondek.NotificationCaseProbe")
+    assert :ok = Mondek.NotificationCaseProbe.perform(probe)
+    assert_receive {:received, _, body}
+    assert %{"count" => 2, "kind" => "exact_case"} = Jason.decode!(body)
+  end
+
+  @tag reboot: true, loopback: true
+  test "abandoned admission hands each child to direct delivery only once" do
+    {job, _} = sealed()
+    assert {:ok, {:send, _}} = Mondek.NotificationBurst.admit(job)
+    assert {:snooze, 1} = Mondek.NotificationBurstWorker.perform(job)
+
+    Repo.query!(
+      "UPDATE notification_bursts SET admitted_at=statement_timestamp()-interval '61 seconds'"
+    )
+
+    assert :ok = Mondek.NotificationBurstWorker.perform(job)
+
+    for [id] <- Repo.query!("SELECT job_id FROM notification_window_members").rows do
+      child = Repo.get!(Oban.Job, id)
+      assert :ok = Mondek.RoutedNotificationWorker.perform(child)
+      assert :ok = Mondek.RoutedNotificationWorker.perform(child)
+      assert_receive {:received, _, _}
+    end
+
+    refute_receive {:received, _, _}
+    assert [[12]] = Repo.query!("SELECT count(*) FROM correlation_credits WHERE spent=2").rows
+    assert [] = Repo.query!("SELECT FROM notification_claims").rows
+  end
+
+  @tag reboot: true, loopback: true
+  test "byte splitting preserves the ordered set across two admissions" do
+    {job, _} = sealed()
+    assert {:ok, {:send, encoded}} = Mondek.NotificationBurst.admit(job, 0, 4000)
+    assert {:ok, _} = Mondek.NotificationDelivery.deliver_named(encoded)
+    Mondek.NotificationBurstWorker.record(Ecto.UUID.dump!(encoded.id), job.id, "accepted")
+    assert :ok = Mondek.NotificationBurstWorker.perform(job)
+
+    [[next]] =
+      Repo.query!("SELECT closer_job FROM notification_windows WHERE NOT repair_done").rows
+
+    assert :ok = Mondek.NotificationBurstWorker.perform(Repo.get!(Oban.Job, next))
+
+    members =
+      for count <- [8, 4] do
+        assert_receive {:received, _, body}
+        assert byte_size(body) <= 4000
+        assert %{"count" => ^count, "members" => items} = Jason.decode!(body)
+        Enum.map(items, & &1["fact_id"])
+      end
+
+    assert List.flatten(members) ==
+             Enum.map(
+               Repo.query!(
+                 "SELECT o.projection->>'fact' FROM notification_window_members m JOIN occurrences o ON o.id=m.occurrence_id ORDER BY m.first_at,m.obligation_id"
+               ).rows,
+               &hd/1
+             )
+
+    assert Repo.aggregate(Attempt, :count) == 12
+  end
+
+  @tag reboot: true, loopback: true
+  test "racing a case probe with freeze conserves all twelve credits" do
+    {job, _} = sealed()
+    enable_case(Repo.all(Incident) |> Enum.take(3) |> Enum.map(& &1.id))
+    Mondek.NotificationCaseProbe.tick()
+    probe = Repo.one!(from j in Oban.Job, where: j.worker == "Mondek.NotificationCaseProbe")
+
+    Task.await_many([
+      Task.async(fn -> Mondek.NotificationCaseProbe.perform(probe) end),
+      Task.async(fn -> Mondek.NotificationBurstWorker.perform(job) end)
+    ])
+
+    NotificationCollection.tick()
+    assert :ok = Mondek.NotificationBurstWorker.perform(closer())
+    assert [[12]] = Repo.query!("SELECT count(*) FROM correlation_credits WHERE spent=1").rows
+    assert Repo.aggregate(Attempt, :count) == 12
+    assert [] = Repo.query!("SELECT FROM notification_claims").rows
   end
 
   defp enable_case(ids) do
@@ -733,7 +934,7 @@ defmodule Mondek.NotificationCollectionTest do
     @tag :reboot
     test "busy owner #{position} cannot stall peers (joined=#{joined})" do
       {key, deadline, ids} = reboot()
-      if unquote(joined), do: assert({:ok, 12} = NotificationCollection.collect(key))
+      if unquote(joined), do: assert({:ok, 12} = collect(key))
       busy = Enum.at(ids, unquote(position))
 
       Repo.transaction(fn ->
@@ -741,12 +942,12 @@ defmodule Mondek.NotificationCollectionTest do
 
         unless unquote(joined) do
           assert {:ok, 11} =
-                   Task.async(fn -> NotificationCollection.collect(key) end) |> Task.await()
+                   Task.async(fn -> collect(key) end) |> Task.await()
         end
 
         assert {:ok, 11} =
                  Task.async(fn ->
-                   NotificationCollection.collect(key, fn -> DateTime.add(deadline, 60) end)
+                   collect(key, fn -> DateTime.add(deadline, 60) end)
                  end)
                  |> Task.await()
 
@@ -759,7 +960,7 @@ defmodule Mondek.NotificationCollectionTest do
                  ).rows
       end)
 
-      assert {:ok, 1} = NotificationCollection.collect(key, fn -> DateTime.add(deadline, 61) end)
+      assert {:ok, 1} = collect(key, fn -> DateTime.add(deadline, 61) end)
 
       unless unquote(joined),
         do:
@@ -773,8 +974,8 @@ defmodule Mondek.NotificationCollectionTest do
   @tag :reboot
   test "twelve staged services remain one sealed group across a late wake" do
     {key, deadline, _} = reboot()
-    assert {:ok, 12} = NotificationCollection.collect(key)
-    assert {:ok, 12} = NotificationCollection.collect(key, fn -> DateTime.add(deadline, 90) end)
+    assert {:ok, 12} = collect(key)
+    assert {:ok, 12} = collect(key, fn -> DateTime.add(deadline, 90) end)
 
     assert [["sealed", 12]] =
              Repo.query!(
@@ -811,7 +1012,7 @@ defmodule Mondek.NotificationCollectionTest do
       assert Map.drop(checked, [:at]) == Map.drop(direct, [:at])
     end
 
-    assert {:ok, 12} = NotificationCollection.collect(key, fn -> DateTime.add(deadline, 200) end)
+    assert {:ok, 12} = collect(key, fn -> DateTime.add(deadline, 200) end)
 
     assert [[11, 1]] =
              Repo.query!(
@@ -840,7 +1041,7 @@ defmodule Mondek.NotificationCollectionTest do
 
   test "a genuine end cancels the unsent failure and owes no recovery" do
     [key, id, _, deadline] = stage()
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
 
     assert disposition(capture_report(measurement("OK", 2), NotificationScheduler.now())) ==
              "current"
@@ -850,7 +1051,7 @@ defmodule Mondek.NotificationCollectionTest do
         do: :ok = NotificationStagingWorker.perform(job)
 
     assert :ended = parity(id)
-    assert {:ok, 1} = NotificationCollection.collect(key, fn -> DateTime.add(deadline, 1) end)
+    assert {:ok, 1} = collect(key, fn -> DateTime.add(deadline, 1) end)
     assert [["ended"]] = Repo.query!("SELECT state FROM notification_window_members").rows
 
     assert [] =
@@ -866,7 +1067,7 @@ defmodule Mondek.NotificationCollectionTest do
       Ecto.UUID.dump!(id)
     ])
 
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
     assert [["direct"]] = Repo.query!("SELECT state FROM notification_window_members").rows
     refute Repo.exists?(Attempt)
   end
@@ -876,7 +1077,7 @@ defmodule Mondek.NotificationCollectionTest do
     assert DateTime.diff(deadline, first) == 30
     assert {:ok, _} = parity(id)
     assert {:ok, :busy} = NotificationQualification.admit_routed(id)
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
 
     assert [["waiting", "scheduled"]] =
              Repo.query!(
@@ -887,16 +1088,16 @@ defmodule Mondek.NotificationCollectionTest do
     [item] = Monitoring.inspect_occurrences([current], NotificationScheduler.now())
     assert item["gates"] == ["routine_batch_open"]
     refute Map.has_key?(item, "collection_revision")
-    assert {:ok, _} = NotificationCollection.collect(key, fn -> deadline end)
+    assert {:ok, _} = collect(key, fn -> deadline end)
     assert [["sealed"]] = Repo.query!("SELECT state FROM notification_windows").rows
-    assert {:ok, _} = NotificationCollection.collect(key, fn -> DateTime.add(deadline, 200) end)
+    assert {:ok, _} = collect(key, fn -> DateTime.add(deadline, 200) end)
     assert [["waiting"]] = Repo.query!("SELECT state FROM notification_window_members").rows
     refute Repo.exists?(Attempt)
   end
 
   test "denial is rediscovered without a notification and cannot spend credit" do
     [key, id, _, _] = stage()
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
 
     assert {:ok, "pending"} =
              Mondek.NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "operator")
@@ -932,12 +1133,12 @@ defmodule Mondek.NotificationCollectionTest do
 
   test "maintenance transfers the parked job and clears membership" do
     [key, id, _, _] = stage()
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
     {:ok, _} = reviewed_maintenance_fixture(Repo.one!(Incident).assignment_id, 3600, "upgrade")
     NotificationCollection.tick()
     :ok = NotificationCollection.perform(%Oban.Job{args: %{"expand" => true}})
     assert :held = parity(id)
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
 
     assert [["held", ["maintenance"]]] =
              Repo.query!(
@@ -947,13 +1148,13 @@ defmodule Mondek.NotificationCollectionTest do
 
   test "an update inherits its predecessor's window even after it empties" do
     [key, id, first, deadline] = stage("WARN")
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
     [_, replacement, ^first, ^deadline] = stage("CRIT", 2)
     refute replacement == id
     assert :ended = parity(id)
     assert {:ok, _} = parity(replacement)
-    assert {:ok, _} = NotificationCollection.collect(key, fn -> DateTime.add(deadline, -1) end)
-    assert {:ok, _} = NotificationCollection.collect(key, fn -> DateTime.add(deadline, 31) end)
+    assert {:ok, _} = collect(key, fn -> DateTime.add(deadline, -1) end)
+    assert {:ok, _} = collect(key, fn -> DateTime.add(deadline, 31) end)
 
     assert [["ended"], ["waiting"]] =
              Repo.query!(
@@ -967,7 +1168,7 @@ defmodule Mondek.NotificationCollectionTest do
   @tag :rule_change
   test "changing rules ten seconds before close cannot start a second allowance" do
     [old, _, _, _] = stage("WARN")
-    assert {:ok, 1} = NotificationCollection.collect(old)
+    assert {:ok, 1} = collect(old)
     # Advance only the durable interval. No sleeps or rewrites of incident evidence.
     deadline = DateTime.add(NotificationScheduler.now(), 10)
     first = DateTime.add(deadline, -300)
@@ -980,9 +1181,9 @@ defmodule Mondek.NotificationCollectionTest do
     Repo.query!("UPDATE notification_windows SET closes_at=$1", [deadline])
     [new, _, ^first, ^deadline] = stage("CRIT", 2)
     refute new == old
-    assert {:ok, 1} = NotificationCollection.collect(old)
+    assert {:ok, 1} = collect(old)
     assert [["empty"]] = Repo.query!("SELECT state FROM notification_windows").rows
-    assert {:ok, 1} = NotificationCollection.collect(new, fn -> deadline end)
+    assert {:ok, 1} = collect(new, fn -> deadline end)
 
     assert [["ended"], ["direct"]] =
              Repo.query!(
@@ -998,14 +1199,14 @@ defmodule Mondek.NotificationCollectionTest do
     )
 
     assert :expired = parity(id)
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
     assert [["ended"]] = Repo.query!("SELECT state FROM notification_window_members").rows
     refute Repo.exists?(Attempt)
   end
 
   test "an overdue never joined candidate goes directly at equality" do
     [key, _, _, deadline] = stage()
-    assert {:ok, 1} = NotificationCollection.collect(key, fn -> deadline end)
+    assert {:ok, 1} = collect(key, fn -> deadline end)
 
     assert [["direct", "available"]] =
              Repo.query!(
@@ -1017,11 +1218,11 @@ defmodule Mondek.NotificationCollectionTest do
 
   test "acknowledgement dirties waiting work and hands its job to timed holds" do
     [key, id, _, _] = stage()
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
     now = NotificationScheduler.now()
     {:ok, _} = reviewed_acknowledgement_fixture(Repo.one!(Incident).id, 3600, "hold", now)
     assert :held = parity(id)
-    assert {:ok, 1} = NotificationCollection.collect(key)
+    assert {:ok, 1} = collect(key)
 
     assert [["held", true]] =
              Repo.query!(

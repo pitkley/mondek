@@ -16,7 +16,11 @@ defmodule Mondek.NotificationBurst do
 
   defp dump(id), do: Ecto.UUID.dump!(id)
 
-  def admit(%Oban.Job{id: job, args: %{"burst_id" => id, "generation" => gen}} = execution) do
+  def admit(
+        %Oban.Job{id: job, args: %{"burst_id" => id, "generation" => gen}} = execution,
+        backoff_us \\ 0,
+        byte_limit \\ 262_144
+      ) do
     key = dump(id)
 
     rows =
@@ -42,7 +46,7 @@ defmodule Mondek.NotificationBurst do
       if nil in ordered do
         {:error, :stale_member}
       else
-        message = prepare_message(id, ordered)
+        message = prepare_message(id, ordered, min(byte_limit, 262_144))
 
         snapshot = %{
           key: key,
@@ -55,14 +59,21 @@ defmodule Mondek.NotificationBurst do
           message: message
         }
 
-        case transact(fn -> freeze(snapshot) end) do
+        # Count only this execution's retry backoff and failed acquisition.
+        # Neither receiver queue time nor message preparation is contention.
+        case transact(fn ->
+               started = System.monotonic_time(:microsecond)
+               Process.put({__MODULE__, :acquisition}, started)
+               freeze(snapshot)
+             end) do
           {:error, {:owners, busy}} ->
-            contention(snapshot, busy)
+            contention(snapshot, busy, backoff_us)
 
           {:error, why} when why in [:budget, :notification_lock_timeout] ->
-            contention(snapshot, [])
+            contention(snapshot, [], backoff_us)
 
           result ->
+            Process.delete({__MODULE__, :acquisition})
             result
         end
       end
@@ -80,7 +91,7 @@ defmodule Mondek.NotificationBurst do
 
   # Raw projection bytes are also the exact application bytes on the JSON
   # transport. Template and mail formatting belong to renderer qualification.
-  defp prepare_message(id, [first | _] = rows) do
+  defp prepare_message(id, [first | _] = rows, limit) do
     if first.payload["webhook_delivery"] && is_nil(first.payload["webhook_delivery"]["template"]) do
       bodies = Enum.map(rows, & &1.projection["body"])
 
@@ -95,7 +106,7 @@ defmodule Mondek.NotificationBurst do
         })
       end
 
-      case fit(bodies, encode) do
+      case fit(bodies, encode, limit) do
         :direct ->
           :direct
 
@@ -110,11 +121,14 @@ defmodule Mondek.NotificationBurst do
     end
   end
 
-  defp fit([_], _), do: :direct
+  defp fit([_], _, _), do: :direct
 
-  defp fit(items, encode) do
+  defp fit(items, encode, limit) do
     bytes = encode.(items)
-    if byte_size(bytes) <= 262_144, do: {items, bytes}, else: fit(Enum.drop(items, -1), encode)
+
+    if byte_size(bytes) <= limit,
+      do: {items, bytes},
+      else: fit(Enum.drop(items, -1), encode, limit)
   end
 
   defp lock_window!(s) do
@@ -341,6 +355,9 @@ defmodule Mondek.NotificationBurst do
 
       Checks.budget!(deadline)
 
+      Repo.query!("SELECT id FROM notification_windows WHERE id=$1 FOR UPDATE", [key])
+      Checks.budget!(deadline)
+
       case Repo.query!(
              "SELECT receipt,admitted_at+interval '60 seconds'<=statement_timestamp(),settled_at FROM notification_bursts WHERE id=$1 FOR UPDATE",
              [key]
@@ -399,6 +416,7 @@ defmodule Mondek.NotificationBurst do
             [key]
           )
 
+          Repo.query!("UPDATE notification_windows SET repair_done=true WHERE id=$1", [key])
           :done
 
         _ ->
@@ -407,17 +425,22 @@ defmodule Mondek.NotificationBurst do
     end)
   end
 
-  defp contention(s, busy) do
+  defp contention(s, busy, backoff_us) do
+    elapsed =
+      backoff_us + System.monotonic_time(:microsecond) -
+        Process.delete({__MODULE__, :acquisition})
+
     transact(fn ->
       lock_window!(s)
 
       [[degrade]] =
         Repo.query!(
           """
-            UPDATE notification_windows SET contention_at=coalesce(contention_at,statement_timestamp())
-            WHERE id=$1 RETURNING contention_at<=statement_timestamp()-interval '5 seconds'
+            UPDATE notification_windows SET contention_generation=generation,
+              contention_us=CASE WHEN contention_generation=generation THEN contention_us ELSE 0 END + $2
+            WHERE id=$1 RETURNING contention_us>=5000000
           """,
-          [s.key]
+          [s.key, elapsed]
         ).rows
 
       result =
@@ -442,7 +465,7 @@ defmodule Mondek.NotificationBurst do
         [[key]] =
           Repo.query!(
             """
-              UPDATE notification_windows SET degraded=true,generation=generation+1,contention_at=NULL,
+              UPDATE notification_windows SET degraded=true,generation=generation+1,contention_us=0,
                 state=CASE WHEN EXISTS(SELECT FROM notification_window_members WHERE window_id=$1 AND state='waiting') THEN 'sealed' ELSE 'empty' END
               WHERE id=$1 RETURNING partition_key
             """,

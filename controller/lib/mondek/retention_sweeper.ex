@@ -254,6 +254,8 @@ defmodule Mondek.RetentionSweeper do
           OR (old.payload#>>'{flapping,episode_id}'=s.flap_delivery->>'episode_id'
             AND EXISTS (SELECT 1 FROM attempts t WHERE t.occurrence_id=old.id)))))
       AND (s.flapping->>'active'='true' OR s.flap_delivery->>'deferred'='ended'))
+    AND NOT EXISTS (SELECT FROM notification_window_members m JOIN notification_bursts b ON b.id=m.window_id
+      WHERE m.incident_id=i.id AND m.frozen AND b.settled_at IS NULL)
     AND NOT EXISTS (SELECT 1 FROM correlation_memberships m WHERE m.incident_id=i.id)
     AND NOT EXISTS (SELECT 1 FROM correlation_relationships r WHERE r.subject_incident_id=i.id OR r.target_incident_id=i.id)
     AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.incident_id=i.id AND o.status NOT IN ('delivered','superseded','suppressed', 'expired'))

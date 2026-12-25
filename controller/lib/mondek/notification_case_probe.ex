@@ -12,16 +12,28 @@ defmodule Mondek.NotificationCaseProbe do
   def tick do
     for [id] <-
           Repo.query!("""
-            SELECT DISTINCT ON (cm.case_id,m.recipient,m.endpoint) m.occurrence_id::text
+            SELECT DISTINCT ON (cm.case_id,m.recipient,m.endpoint,anchor.projection->>'revision',anchor.destination,m.definition->>'transport') m.occurrence_id::text
             FROM notification_window_members m
+            JOIN occurrences anchor ON anchor.id=m.occurrence_id
             JOIN correlation_memberships cm ON cm.incident_id=m.incident_id AND cm.ended_at IS NULL
             JOIN correlation_cases c ON c.id=cm.case_id AND c.batching_enabled
             WHERE m.due_at IS NOT NULL AND NOT m.release_pending
+              AND anchor.status='pending' AND anchor.projection->>'exact_case_eligible'='true'
+              AND anchor.transport_expires_at IS NULL AND anchor.held_job_id IS NULL
               AND EXISTS(SELECT FROM correlation_memberships peer JOIN occurrences o
                 ON (o.incident_id=peer.incident_id OR o.condition_incident_id=peer.condition_incident_id)
                 WHERE peer.case_id=c.id AND peer.ended_at IS NULL AND peer.id<>cm.id AND o.status='pending'
-                  AND o.projection->>'endpoint'=m.endpoint AND o.projection->>'recipient'=m.recipient)
-            ORDER BY cm.case_id,m.recipient,m.endpoint,m.first_at,m.occurrence_id LIMIT 50
+                  AND o.projection->>'endpoint'=m.endpoint AND o.projection->>'recipient'=m.recipient
+                  AND o.destination=anchor.destination AND o.message_version=1
+                  AND o.transport_expires_at IS NULL AND o.held_job_id IS NULL
+                  AND o.projection->>'revision'=anchor.projection->>'revision'
+                  AND o.projection->>'exact_case_eligible'='true'
+                  AND o.projection->>'purpose'='failure' AND o.projection->>'delivery_class'='routine'
+                  AND o.projection->>'protected'='false' AND o.projection->>'episode' IS NULL
+                  AND o.payload-'occurrence_id'=anchor.payload-'occurrence_id'
+                  AND NOT EXISTS(SELECT FROM notification_window_members x WHERE x.occurrence_id=o.id
+                    AND (x.release_pending OR x.frozen OR (x.due_at IS NULL AND NOT x.case_taken))))
+            ORDER BY cm.case_id,m.recipient,m.endpoint,anchor.projection->>'revision',anchor.destination,m.definition->>'transport',m.first_at,m.occurrence_id LIMIT 50
           """).rows do
       args = %{"occurrence_id" => id}
       Oban.insert!(new(args, queue: NotificationQueues.queue(args), priority: 3))

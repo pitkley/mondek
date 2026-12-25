@@ -96,6 +96,11 @@ defmodule Mondek.NotificationEnvelope do
           o.id != ^row.id and o.status == "pending" and is_nil(o.transport_expires_at) and
             o.message_version == 1 and o.destination == ^row.destination and
             fragment(
+              "? - 'occurrence_id' = ?::jsonb",
+              o.payload,
+              ^Map.delete(row.payload, "occurrence_id")
+            ) and
+            fragment(
               "? @> ?::jsonb",
               o.projection,
               ^Map.take(

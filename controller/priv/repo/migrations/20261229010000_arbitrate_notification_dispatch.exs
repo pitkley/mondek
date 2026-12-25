@@ -81,7 +81,7 @@ defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
 
     execute """
     ALTER TABLE notification_windows ADD COLUMN closer_job bigint, ADD COLUMN queued_generation bigint,
-      ADD COLUMN contention_at timestamptz, ADD COLUMN degraded boolean NOT NULL DEFAULT false
+      ADD COLUMN contention_us bigint NOT NULL DEFAULT 0, ADD COLUMN contention_generation bigint, ADD COLUMN repair_done boolean NOT NULL DEFAULT false, ADD COLUMN degraded boolean NOT NULL DEFAULT false
     """
 
     execute """
@@ -90,7 +90,7 @@ defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
       ADD COLUMN frozen boolean NOT NULL DEFAULT false, ADD COLUMN case_taken boolean NOT NULL DEFAULT false
     """
 
-    execute "CREATE INDEX sealed_notification_repair ON notification_windows(id) WHERE state='sealed'"
+    execute "CREATE INDEX sealed_notification_repair ON notification_windows(id) WHERE state='sealed' AND NOT repair_done"
 
     execute """
     CREATE TABLE notification_bursts (
@@ -105,7 +105,7 @@ defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
     execute """
     CREATE TABLE notification_burst_links (
       burst_id uuid NOT NULL REFERENCES notification_bursts ON DELETE CASCADE,
-      position integer NOT NULL, attempt_id uuid NOT NULL UNIQUE REFERENCES attempts,
+      position integer NOT NULL, attempt_id uuid NOT NULL UNIQUE REFERENCES attempts ON DELETE CASCADE,
       PRIMARY KEY(burst_id,position)
     )
     """
@@ -117,7 +117,7 @@ defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
 
     execute "ALTER TABLE notification_window_members DROP COLUMN busy_count,DROP COLUMN busy_generation,DROP COLUMN release_pending,DROP COLUMN frozen,DROP COLUMN case_taken"
 
-    execute "ALTER TABLE notification_windows DROP COLUMN closer_job,DROP COLUMN queued_generation,DROP COLUMN contention_at,DROP COLUMN degraded"
+    execute "ALTER TABLE notification_windows DROP COLUMN closer_job,DROP COLUMN queued_generation,DROP COLUMN contention_us,DROP COLUMN contention_generation,DROP COLUMN repair_done,DROP COLUMN degraded"
 
     execute "DROP TRIGGER claim_reservation ON correlation_reservations"
     execute "DROP TRIGGER claim_attempt ON attempts"
