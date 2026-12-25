@@ -523,11 +523,17 @@ defmodule Mondek.NotificationCollectionTest do
       assert [[12]] = Repo.query!("SELECT count(*) FROM attempts WHERE status='accepted'").rows
     end
 
-    for position <- [0, -1] do
-      @tag reboot: true, loopback: true, services: 100, burst_profile: true, timeout: 120_000
-      test "profile 100 members with busy owner #{position}" do
-        {key, _, ids} = reboot(100)
-        assert {:ok, 100} = NotificationCollection.collect(key)
+    for size <-
+          String.split(System.get_env("MONDEK_BURST_SIZES", "100"), ",")
+          |> Enum.map(&String.to_integer/1),
+        position <- [0, -1] do
+      @tag reboot: true, loopback: true, services: size, burst_profile: true, timeout: 120_000
+      test "profile #{size} members with busy owner #{position}" do
+        size = unquote(size)
+        assert size in [25, 50, 100]
+        {key, deadline, ids} = reboot(size)
+        assert {:ok, ^size} = NotificationCollection.collect(key)
+        if size < 100, do: NotificationCollection.collect(key, fn -> deadline end)
         {owner, free} = List.pop_at(ids, unquote(position))
         job = closer()
 
@@ -538,11 +544,12 @@ defmodule Mondek.NotificationCollectionTest do
 
             reports =
               Task.async(fn ->
-                free
+                Stream.cycle(free)
+                |> Stream.take(99)
                 |> Enum.with_index()
                 |> Task.async_stream(
                   fn {id, n} ->
-                    report = service_report(id, 2, 100)
+                    report = service_report(id, 2 + div(n, size - 1), size)
                     due = start + n * 25
                     Process.sleep(max(0, due - System.monotonic_time(:millisecond)))
 
@@ -566,6 +573,8 @@ defmodule Mondek.NotificationCollectionTest do
                 0
               else
                 Task.async(fn ->
+                  Mondek.BurstProfile.start()
+
                   for _ <- 1..20, reduce: job do
                     :done ->
                       :done
@@ -581,19 +590,21 @@ defmodule Mondek.NotificationCollectionTest do
                           closer()
                       end
                   end
+
+                  Mondek.BurstProfile.finish()
                 end)
                 |> Task.await(5000)
 
                 assert_receive {:received, _, body}, 100
                 elapsed = System.monotonic_time(:millisecond) - start
-                assert %{"count" => 99} = Jason.decode!(body)
+                assert Jason.decode!(body)["count"] == size - 1
                 elapsed
               end
 
             p95 = Task.await(reports, 5000) |> Enum.sort() |> Enum.at(94)
 
             IO.puts(
-              "Busy owner #{unquote(position)}, 99 reports at 40/s, p95 #{p95} ms, delivery #{if elapsed == 0, do: "disabled", else: "#{elapsed} ms"}"
+              "Size #{size}, busy owner #{unquote(position)}, 99 reports at 40/s, p95 #{p95} ms, delivery #{if elapsed == 0, do: "disabled", else: "#{elapsed} ms"}"
             )
 
             assert p95 <= 50 and elapsed <= 5000
@@ -1556,7 +1567,7 @@ defmodule Mondek.NotificationCollectionTest do
 
   defp service_report(id, seq, count) do
     runner =
-      if count == 100 and System.get_env("MONDEK_BURST_RUNNERS") != "single",
+      if count in [100, 50, 25] and System.get_env("MONDEK_BURST_RUNNERS") != "single",
         do: id,
         else: control()["installation_id"]
 

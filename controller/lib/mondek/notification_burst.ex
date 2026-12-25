@@ -141,7 +141,7 @@ defmodule Mondek.NotificationBurst do
   end
 
   defp freeze(s) do
-    {selected, locks, deadline} = Checks.lock_subset!(s.prepared)
+    {selected, locks, deadline} = Checks.lock_subset!(s.prepared, :freeze)
 
     busy =
       MapSet.difference(
@@ -337,7 +337,7 @@ defmodule Mondek.NotificationBurst do
     prepared = Checks.prepare(Enum.map(ids, &Ecto.UUID.load!/1))
 
     transact(fn ->
-      {selected, locks, deadline} = Checks.lock_subset!(prepared)
+      {selected, locks, deadline} = Checks.lock_subset!(prepared, :retry)
       if length(selected.rows) != length(ids) or ids == [], do: Repo.rollback(:busy)
       Checks.budget!(deadline)
       Repo.query!("SELECT id FROM notification_windows WHERE id=$1 FOR UPDATE", [key])
@@ -425,6 +425,10 @@ defmodule Mondek.NotificationBurst do
         |> Enum.map(&hd/1)
 
       Checks.budget!(deadline)
+
+      :telemetry.execute([:mondek, :burst, :locking], %{at: System.monotonic_time()}, %{
+        phase: :settle
+      })
 
       if Repo.query!(
            "SELECT id FROM assignments WHERE id=ANY($1) ORDER BY id FOR UPDATE SKIP LOCKED",
