@@ -40,7 +40,7 @@ defmodule Mondek.NotificationBurst do
       {:ok, :stale}
     else
       ids = Enum.map(rows, &hd/1)
-      prepared = Checks.prepare(ids)
+      prepared = Checks.prepare(ids) |> Checks.prepare_failures()
       records = Repo.all(from o in Occurrence, where: o.id in ^ids) |> Map.new(&{&1.id, &1})
       ordered = Enum.map(ids, &records[&1])
 
@@ -289,41 +289,55 @@ defmodule Mondek.NotificationBurst do
 
     debit!(s.key, ids, at, 1)
 
-    Repo.query!(
-      "UPDATE notification_window_members SET frozen=true,due_at=NULL WHERE occurrence_id=ANY($1)",
-      [ids]
-    )
-
-    Repo.query!("UPDATE occurrences SET status='delivering' WHERE id=ANY($1)", [ids])
+    # The BEFORE status trigger wakes collection and increments its revision.
+    # Clear the dirty bit only after that trigger has run.
     Repo.query!("UPDATE occurrences SET collection_dirty=false WHERE id=ANY($1)", [ids])
   end
 
   defp debit!(key, ids, at, number) do
     n = length(ids)
-
-    ^n =
-      Repo.query!(
-        "UPDATE correlation_credits SET spent=spent+1 WHERE occurrence_id=ANY($1) AND epoch=1 AND spent=$2 AND \"limit\">=spent+2",
-        [ids, number - 1]
-      ).num_rows
-
     attempts = Enum.map(ids, fn _ -> Ecto.UUID.bingenerate() end)
+    # The AFTER INSERT trigger creates the claim. Its promotion must happen
+    # in the next statement, after all child attempts are visible.
+    [[^n, ^n]] =
+      Repo.query!(
+        """
+          WITH credits AS (
+            UPDATE correlation_credits SET spent=spent+1
+            WHERE occurrence_id=ANY($1) AND epoch=1 AND spent=$2 AND "limit">=spent+2
+            RETURNING occurrence_id
+          ), children AS (
+            INSERT INTO attempts(id,occurrence_id,status,started_at)
+            SELECT a,o,'started',$3 FROM unnest($4::uuid[],$1::uuid[]) AS u(a,o)
+            JOIN credits c ON c.occurrence_id=o RETURNING id
+          ), links AS (
+            INSERT INTO notification_burst_links(burst_id,position,attempt_id,call_number)
+            SELECT $5,pos-1,a,$6 FROM unnest($4::uuid[]) WITH ORDINALITY AS u(a,pos)
+            JOIN children ON children.id=a RETURNING attempt_id
+          )
+          SELECT (SELECT count(*) FROM children),count(*) FROM links
+        """,
+        [ids, number - 1, at, attempts, key, number]
+      ).rows
 
-    Repo.query!(
-      "INSERT INTO attempts(id,occurrence_id,status,started_at) SELECT a,o,'started',$3 FROM unnest($1::uuid[],$2::uuid[]) AS u(a,o)",
-      [attempts, ids, at]
-    )
+    expected = if number == 1, do: n, else: 0
 
-    Repo.query!(
-      "INSERT INTO notification_burst_links(burst_id,position,attempt_id,call_number) SELECT $1,pos-1,a,$3 FROM unnest($2::uuid[]) WITH ORDINALITY AS u(a,pos)",
-      [key, attempts, number]
-    )
-
-    ^n =
-      Repo.query!("UPDATE notification_claims SET kind='burst',claimant=$1 WHERE token=ANY($2)", [
-        key,
-        attempts
-      ]).num_rows
+    [[^n, ^expected, ^expected]] =
+      Repo.query!(
+        """
+          WITH claimed AS (
+            UPDATE notification_claims SET kind='burst',claimant=$1 WHERE token=ANY($2)
+            RETURNING occurrence_id
+          ), frozen AS (
+            UPDATE notification_window_members SET frozen=true,due_at=NULL
+            WHERE $3 AND occurrence_id IN (SELECT occurrence_id FROM claimed) RETURNING occurrence_id
+          ), delivering AS (
+            UPDATE occurrences SET status='delivering' WHERE id IN (SELECT occurrence_id FROM frozen) RETURNING id
+          )
+          SELECT (SELECT count(*) FROM claimed),(SELECT count(*) FROM frozen),count(*) FROM delivering
+        """,
+        [key, attempts, number == 1]
+      ).rows
   end
 
   def retry(key, job, encoded, stop) do
@@ -334,7 +348,7 @@ defmodule Mondek.NotificationBurst do
       ).rows
       |> List.flatten()
 
-    prepared = Checks.prepare(Enum.map(ids, &Ecto.UUID.load!/1))
+    prepared = Checks.prepare(Enum.map(ids, &Ecto.UUID.load!/1)) |> Checks.prepare_failures()
 
     transact(fn ->
       {selected, locks, deadline} = Checks.lock_subset!(prepared, :retry)
@@ -360,10 +374,12 @@ defmodule Mondek.NotificationBurst do
       unless Mondek.NotificationPolicy.live?(), do: Repo.rollback(:inactive_route)
       checks = Checks.evaluate!(selected, locks, deadline, true)
 
+      revisions = checks |> Enum.map(& &1.row.projection["revision"]) |> Enum.uniq()
+
       unless length(checks) == length(ids) and
+               Enum.all?(revisions, &Mondek.NotificationPolicy.live?/1) and
                Enum.all?(checks, fn c ->
                  c.row.status == "delivering" and c.result == {:ok, c.row.projection} and
-                   Mondek.NotificationPolicy.live?(c.row.projection["revision"]) and
                    NotificationProjection.matches?(
                      c.row.projection["manifest"],
                      c.row.projection["body"]

@@ -551,6 +551,11 @@ defmodule Mondek.Maintenance do
       )
       |> Map.new(&{&1.id, &1})
 
+    active_for_many(parents, at, streams)
+  end
+
+  @doc false
+  def active_for_many(parents, at, streams) do
     rows =
       Enum.map(parents, fn {i, a} ->
         s = streams[i.stream_id]
