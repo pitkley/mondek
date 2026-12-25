@@ -64,6 +64,7 @@ defmodule Mondek.RetentionSweeper do
         step(fn -> Mondek.CorrelationProviderDecisions.prune!(cutoff, limit) end),
       correlation_cases: step(fn -> Mondek.Correlations.prune!(cutoff, limit) end),
       incidents: history_step(fn -> prune_incidents!(cutoff, limit) end),
+      notification_windows: step(fn -> prune_bursts!(cutoff, limit) end),
       condition_incidents: history_step(fn -> prune_conditions!(cutoff, limit) end),
       controls: history_step(fn -> prune_controls!(cutoff, limit) end),
       monitoring_incidents: history_step(fn -> MonitoringLoss.prune!(cutoff, limit) end),
@@ -240,6 +241,28 @@ defmodule Mondek.RetentionSweeper do
       )
 
     count
+  end
+
+  defp prune_bursts!(cutoff, limit) do
+    ids =
+      Repo.query!(
+        """
+          SELECT w.id FROM notification_windows w LEFT JOIN notification_bursts b ON b.id=w.id
+          WHERE w.state IN ('sealed','empty') AND w.closes_at<$1
+            AND (b.id IS NULL OR b.settled_at<$1)
+            AND NOT EXISTS(SELECT FROM notification_window_members m WHERE m.window_id=w.id)
+            AND NOT EXISTS(SELECT FROM notification_burst_links l WHERE l.burst_id=w.id)
+          ORDER BY w.closes_at,w.id LIMIT $2 FOR UPDATE OF w SKIP LOCKED
+        """,
+        [cutoff, limit]
+      ).rows
+      |> List.flatten()
+
+    Repo.query!("DELETE FROM notification_bursts WHERE id=ANY($1) AND settled_at IS NOT NULL", [
+      ids
+    ])
+
+    Repo.query!("DELETE FROM notification_windows WHERE id=ANY($1)", [ids]).num_rows
   end
 
   defp prune_incidents!(history_cutoff, limit) do
