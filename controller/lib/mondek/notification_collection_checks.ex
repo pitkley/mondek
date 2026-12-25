@@ -17,7 +17,6 @@ defmodule Mondek.NotificationCollectionChecks do
     NotificationProject,
     NotificationQualification,
     NotificationRestrictions,
-    NotificationScheduler,
     Occurrence,
     Repo,
     ResultStream
@@ -40,6 +39,60 @@ defmodule Mondek.NotificationCollectionChecks do
       end)
 
     %{active: active, projects: projects, rows: rows}
+  end
+
+  # Project the common unheld case before taking any owner locks. Re-read
+  # evidence and reconstruct eligibility and denials under lock, even on a hit.
+  def prepare_failures(prepared) do
+    events =
+      for {_, _, %{"purpose" => "failure"} = p} <- prepared.rows, do: Ecto.UUID.dump!(p["event"])
+
+    sources = evidence_for(events)
+    file = Application.get_env(:mondek, :notification_destinations)
+    endpoints = if is_map(file), do: NotificationActivation.endpoint_identities(file), else: %{}
+    {current, active} = prepared.projects[prepared.active]
+
+    failures =
+      for {id, _, %{"purpose" => "failure"} = p} <- prepared.rows,
+          evidence = sources[p["event"]],
+          into: %{} do
+        {pinned, project} = prepared.projects[p["revision"]]
+
+        facts =
+          for fact <- evidence["facts"] do
+            update_in(fact["supporters"], fn supporters ->
+              Enum.map(supporters, &Map.merge(&1, %{"eligible" => true, "denied" => []}))
+            end)
+          end
+
+        {id,
+         NotificationQualification.prepare_failure(
+           %{projection: p},
+           %{evidence | "facts" => facts},
+           project,
+           active,
+           available(pinned, current, endpoints)
+         )}
+      end
+
+    Map.put(prepared, :failures, failures)
+  end
+
+  defp evidence_for([]), do: %{}
+
+  defp evidence_for(events) do
+    Repo.query!(
+      "SELECT event_id::text,evidence FROM notification_decision_work WHERE event_id=ANY($1) AND kind='individual'",
+      [events]
+    ).rows
+    |> Map.new(fn [id, e] -> {id, e} end)
+  end
+
+  defp available(pinned, current, endpoints) do
+    for {name, key} <- pinned.endpoints,
+        current && current.endpoints[name] == key && endpoints[name] == key,
+        into: MapSet.new(),
+        do: name
   end
 
   def budget!(deadline) do
@@ -77,6 +130,7 @@ defmodule Mondek.NotificationCollectionChecks do
       Repo.all(
         from a in Assignment,
           where: a.id in ^owners,
+          select: struct(a, [:id, :retired_at, :source_id, :source_key]),
           order_by: a.id,
           lock: "FOR UPDATE SKIP LOCKED"
       )
@@ -111,9 +165,10 @@ defmodule Mondek.NotificationCollectionChecks do
           select: c.id,
           lock: "FOR SHARE"
       )
+
+      budget!(deadline)
     end
 
-    budget!(deadline)
     {%{prepared | rows: selected}, {available, memberships}, deadline}
   end
 
@@ -121,18 +176,13 @@ defmodule Mondek.NotificationCollectionChecks do
     ids = Enum.map(prepared.rows, &elem(&1, 0))
     rows = Repo.all(from o in Occurrence, where: o.id in ^ids, order_by: o.id, lock: "FOR UPDATE")
 
-    if Enum.sort(prepared.rows) != Enum.map(rows, &{&1.id, &1.incident_id, &1.projection}),
+    if Enum.sort(prepared.rows) !== Enum.map(rows, &{&1.id, &1.incident_id, &1.projection}),
       do: Repo.rollback(:stale_member)
 
     budget!(deadline)
     events = Enum.map(rows, &Ecto.UUID.dump!(&1.projection["event"]))
 
-    sources =
-      Repo.query!(
-        "SELECT event_id::text,evidence FROM notification_decision_work WHERE event_id=ANY($1) AND kind='individual'",
-        [events]
-      ).rows
-      |> Map.new(fn [id, e] -> {id, e} end)
+    sources = evidence_for(events)
 
     recipients = Enum.uniq(Enum.map(rows, & &1.projection["recipient"]))
     incident_ids = Enum.map(rows, & &1.incident_id)
@@ -145,21 +195,39 @@ defmodule Mondek.NotificationCollectionChecks do
           join: s in ResultStream,
           on: s.id == i.stream_id,
           where: i.id in ^incident_ids,
-          select: {i, s}
+          select:
+            {struct(i, [
+               :id,
+               :assignment_id,
+               :stream_id,
+               :environment,
+               :status,
+               :attention_revision,
+               :acknowledged_until,
+               :acknowledgement_mode
+             ]), struct(s, [:id, :retired_at, :flap_delivery, :target])}
       )
       |> Map.new(fn {i, s} -> {i.id, {i, s}} end)
 
     budget!(deadline)
     NotificationRestrictions.guard!(recipients)
 
-    budget!(deadline)
-    Repo.query!("SET LOCAL statement_timeout = DEFAULT")
-    Repo.query!("SET LOCAL lock_timeout = '60ms'")
+    if System.monotonic_time(:microsecond) >= deadline, do: Repo.rollback(:budget)
 
-    at = NotificationScheduler.now()
+    [[at, _, _]] =
+      Repo.query!(
+        "SELECT clock_timestamp(), set_config('statement_timeout',NULL,true),set_config('lock_timeout','60ms',true)"
+      ).rows
+
     denied = NotificationRestrictions.by_scope(recipients)
     parents = for {_, {i, _}} <- incidents, do: {i, Map.fetch!(owners, i.assignment_id)}
-    windows = Maintenance.active_for_many(parents, at)
+
+    windows =
+      Maintenance.active_for_many(
+        parents,
+        at,
+        Map.new(incidents, fn {_, {_, s}} -> {s.id, s} end)
+      )
 
     case_holds =
       Map.values(memberships)
@@ -192,14 +260,11 @@ defmodule Mondek.NotificationCollectionChecks do
           denied
         )
 
-      available =
-        for {name, key} <- pinned.endpoints,
-            current && current.endpoints[name] == key && endpoints[name] == key,
-            into: MapSet.new(),
-            do: name
+      available = available(pinned, current, endpoints)
 
       NotificationQualification.collection_decision(%{
         row: o,
+        prepared_failure: get_in(prepared, [:failures, o.id]),
         burst_retry: retry?,
         kind: "individual",
         at: at,

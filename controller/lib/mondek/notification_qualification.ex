@@ -1395,61 +1395,90 @@ defmodule Mondek.NotificationQualification do
         :ended
 
       true ->
-        action =
-          Enum.find(
-            actions(c),
-            &(&1["recipient"] == p["recipient"] and &1["fact_id"] == p["fact"])
-          )
-
-        cond do
-          is_nil(action) ->
-            :blocked
-
-          action["status"] == "held" ->
-            :held
-
-          c.kind == "condition" and action["preference"]["urgency"] != p["body"]["urgency"] ->
-            :held
-
-          p["destination"] not in action["destinations"] ->
-            :blocked
-
-          # A control can hold one contributor without changing the event.
-          # The live action above proves unheld support at this urgency and
-          # endpoint. Reuse attempted bytes only with full disclosure rights.
-          c.kind == "condition" and c.id == p["event"] and
-            NotificationObligation.attempted?(o.id) and
-              NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied) ->
+        case Map.get(c, :prepared_failure) do
+          {evidence, available} when evidence === c.evidence and available === c.available ->
             {:ok, p}
 
-          true ->
-            evidence =
-              put_in(
-                c.evidence,
-                ["boundary"],
-                Map.merge(c.evidence["boundary"], %{
-                  "kind" => p["boundary"],
-                  "flap_event" => p["manifest"]["flap_event"]
-                })
-              )
+          _ ->
+            project_failure(c)
+        end
+    end
+  end
 
-            p = %{
-              p
-              | "protected" => action["protected"],
-                "exact_case_eligible" => action["exact_case_eligible"]
-            }
+  # Speculate only on a pure projection for this one call. The caller locks
+  # and verifies the revision pointer, stored projection and all live inputs.
+  @doc false
+  def prepare_failure(row, evidence, project, active, available) do
+    c = %{
+      row: row,
+      kind: "individual",
+      evidence: evidence,
+      project: project,
+      active: active,
+      available: available
+    }
 
-            case NotificationProjection.project(evidence, action) do
-              {:ok, body, manifest} ->
-                updated = %{p | "body" => body, "manifest" => manifest}
+    if project_failure(c) === {:ok, row.projection}, do: {evidence, available}
+  end
 
-                if updated != o.projection and c.kind == "condition",
-                  do: {:ok, %{updated | "event" => c.id, "revision" => c.revision}},
-                  else: {:ok, updated}
+  defp project_failure(c) do
+    o = c.row
+    p = o.projection
 
-              _ ->
-                :blocked
-            end
+    action =
+      Enum.find(
+        actions(c),
+        &(&1["recipient"] == p["recipient"] and &1["fact_id"] == p["fact"])
+      )
+
+    cond do
+      is_nil(action) ->
+        :blocked
+
+      action["status"] == "held" ->
+        :held
+
+      c.kind == "condition" and action["preference"]["urgency"] != p["body"]["urgency"] ->
+        :held
+
+      p["destination"] not in action["destinations"] ->
+        :blocked
+
+      # A control can hold one contributor without changing the event.
+      # The live action above proves unheld support at this urgency and
+      # endpoint. Reuse attempted bytes only with full disclosure rights.
+      c.kind == "condition" and c.id == p["event"] and
+        NotificationObligation.attempted?(o.id) and
+          NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied) ->
+        {:ok, p}
+
+      true ->
+        evidence =
+          put_in(
+            c.evidence,
+            ["boundary"],
+            Map.merge(c.evidence["boundary"], %{
+              "kind" => p["boundary"],
+              "flap_event" => p["manifest"]["flap_event"]
+            })
+          )
+
+        p = %{
+          p
+          | "protected" => action["protected"],
+            "exact_case_eligible" => action["exact_case_eligible"]
+        }
+
+        case NotificationProjection.project(evidence, action) do
+          {:ok, body, manifest} ->
+            updated = %{p | "body" => body, "manifest" => manifest}
+
+            if updated != o.projection and c.kind == "condition",
+              do: {:ok, %{updated | "event" => c.id, "revision" => c.revision}},
+              else: {:ok, updated}
+
+          _ ->
+            :blocked
         end
     end
   end

@@ -240,9 +240,18 @@ defmodule Mondek.NotificationCollectionTest do
     end
   end
 
-  defp parity(id) do
+  defp predict(id) do
+    prepared =
+      NotificationCollectionChecks.prepare([id])
+      |> NotificationCollectionChecks.prepare_failures()
+
+    assert {_, _} = prepared.failures[id]
+    prepared
+  end
+
+  defp parity(id, prepared \\ nil) do
     {:ok, direct} = NotificationQualification.collection_check(id)
-    prepared = NotificationCollectionChecks.prepare([id])
+    prepared = prepared || NotificationCollectionChecks.prepare([id])
 
     {:ok, [loaded]} =
       retry_setup(fn ->
@@ -526,7 +535,7 @@ defmodule Mondek.NotificationCollectionTest do
     for size <-
           String.split(System.get_env("MONDEK_BURST_SIZES", "100"), ",")
           |> Enum.map(&String.to_integer/1),
-        position <- [0, -1] do
+        position <- [0, -1, :none] do
       @tag reboot: true, loopback: true, services: size, burst_profile: true, timeout: 120_000
       test "profile #{size} members with busy owner #{position}" do
         size = unquote(size)
@@ -534,12 +543,22 @@ defmodule Mondek.NotificationCollectionTest do
         {key, deadline, ids} = reboot(size)
         assert {:ok, ^size} = NotificationCollection.collect(key)
         if size < 100, do: NotificationCollection.collect(key, fn -> deadline end)
-        {owner, free} = List.pop_at(ids, unquote(position))
+
+        {owner, free} =
+          case unquote(position) do
+            :none -> {nil, ids}
+            pos -> List.pop_at(ids, pos)
+          end
+
+        Mondek.BurstProfile.watch_reports()
+        parent = self()
         job = closer()
 
         Repo.transaction(
           fn ->
-            Repo.one!(from a in Assignment, where: a.id == ^owner, lock: "FOR UPDATE")
+            if owner,
+              do: Repo.one!(from a in Assignment, where: a.id == ^owner, lock: "FOR UPDATE")
+
             start = System.monotonic_time(:millisecond)
 
             reports =
@@ -549,65 +568,83 @@ defmodule Mondek.NotificationCollectionTest do
                 |> Enum.with_index()
                 |> Task.async_stream(
                   fn {id, n} ->
-                    report = service_report(id, 2 + div(n, size - 1), size)
+                    report = service_report(id, 2 + div(n, length(free)), size)
                     due = start + n * 25
                     Process.sleep(max(0, due - System.monotonic_time(:millisecond)))
 
-                    assert disposition(
-                             capture_report(
-                               report,
-                               DateTime.utc_now()
-                             )
-                           ) == "current"
-
-                    System.monotonic_time(:millisecond) - due
+                    Mondek.BurstProfile.report(due, fn ->
+                      assert disposition(
+                               capture_report(
+                                 report,
+                                 DateTime.utc_now()
+                               )
+                             ) == "current"
+                    end)
                   end,
                   max_concurrency: 8
                 )
                 |> Enum.map(fn {:ok, t} -> t end)
               end)
 
-            elapsed =
+            {elapsed, samples} =
               if System.get_env("MONDEK_BURST_BASELINE") == "1" do
                 refute Repo.exists?(Attempt)
-                0
+                {0, []}
               else
-                Task.async(fn ->
-                  Mondek.BurstProfile.start()
+                samples =
+                  Task.async(fn ->
+                    Mondek.BurstProfile.start(parent)
 
-                  for _ <- 1..20, reduce: job do
-                    :done ->
-                      :done
+                    for _ <- 1..20, reduce: job do
+                      :done ->
+                        :done
 
-                    current ->
-                      case Mondek.NotificationBurstWorker.perform(current) do
-                        :ok ->
-                          if Repo.query!("SELECT FROM notification_bursts").num_rows > 0,
-                            do: :done,
-                            else: closer()
+                      current ->
+                        case Mondek.NotificationBurstWorker.perform(current) do
+                          :ok ->
+                            if Repo.query!("SELECT FROM notification_bursts").num_rows > 0,
+                              do: :done,
+                              else: closer()
 
-                        {:snooze, _} ->
-                          closer()
-                      end
-                  end
+                          {:snooze, _} ->
+                            closer()
+                        end
+                    end
 
-                  Mondek.BurstProfile.finish()
-                end)
-                |> Task.await(5000)
+                    Mondek.BurstProfile.finish()
+                  end)
+                  |> Task.await(5000)
 
                 assert_receive {:received, _, body}, 100
                 elapsed = System.monotonic_time(:millisecond) - start
-                assert Jason.decode!(body)["count"] == size - 1
-                elapsed
+                assert Jason.decode!(body)["count"] == length(free)
+                {elapsed, samples}
               end
 
-            p95 = Task.await(reports, 5000) |> Enum.sort() |> Enum.at(94)
+            trace = Task.await(reports, 5000)
+            assert length(trace) == 99
+            p95 = Enum.sort(Enum.map(trace, & &1.latency_ms)) |> Enum.at(94)
+
+            IO.puts(
+              "Burst reports " <>
+                Jason.encode!(%{
+                  size: size,
+                  owner: unquote(position),
+                  members: length(free),
+                  timings: samples,
+                  reports: trace
+                })
+            )
 
             IO.puts(
               "Size #{size}, busy owner #{unquote(position)}, 99 reports at 40/s, p95 #{p95} ms, delivery #{if elapsed == 0, do: "disabled", else: "#{elapsed} ms"}"
             )
 
             assert p95 <= 50 and elapsed <= 5000
+
+            for sample <- samples, sample.outcome in ["commit", "COMMIT"] do
+              assert sample.lock_us <= 100_000
+            end
           end,
           timeout: 15000
         )
@@ -1310,7 +1347,19 @@ defmodule Mondek.NotificationCollectionTest do
   @tag :reboot
   test "an accepted receipt survives lock contention and worker restart" do
     {job, [owner | _]} = sealed()
+
+    before =
+      Repo.query!(
+        "SELECT o.id,o.collection_revision FROM occurrences o JOIN notification_window_members m ON m.occurrence_id=o.id ORDER BY o.id"
+      ).rows
+
     assert {:ok, {:send, _}} = admit_setup(job)
+    assert length(before) == 12
+
+    assert Enum.map(before, fn [id, rev] -> [id, rev + 1, false] end) ==
+             Repo.query!(
+               "SELECT id,collection_revision,collection_dirty FROM occurrences WHERE status='delivering' ORDER BY id"
+             ).rows
 
     assert [[12]] =
              Repo.query!("SELECT count(*) FROM notification_claims WHERE kind='burst'").rows
@@ -1770,10 +1819,12 @@ defmodule Mondek.NotificationCollectionTest do
     [key, id, _, _] = stage()
     assert {:ok, 1} = collect(key)
 
+    prepared = predict(id)
+
     assert {:ok, "pending"} =
              Mondek.NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "operator")
 
-    assert :blocked = parity(id)
+    assert :blocked = parity(id, prepared)
     NotificationCollection.tick()
     NotificationCollection.tick()
 
@@ -1805,10 +1856,11 @@ defmodule Mondek.NotificationCollectionTest do
   test "maintenance transfers the parked job and clears membership" do
     [key, id, _, _] = stage()
     assert {:ok, 1} = collect(key)
+    prepared = predict(id)
     {:ok, _} = reviewed_maintenance_fixture(Repo.one!(Incident).assignment_id, 3600, "upgrade")
     NotificationCollection.tick()
     :ok = NotificationCollection.perform(%Oban.Job{args: %{"expand" => true}})
-    assert :held = parity(id)
+    assert :held = parity(id, prepared)
     assert {:ok, 1} = collect(key)
 
     assert [["held", ["maintenance"]]] =
