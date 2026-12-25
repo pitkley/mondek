@@ -112,6 +112,45 @@ defmodule Mondek.SMTPNotificationTest do
     Application.put_env(:mondek, :smtp, mailboxes[definitions[active].to])
   end
 
+  test "Routine SMTP retains every authorized service in a single decoded message" do
+    relay = receiver()
+    destinations("ops", [{"ops", config(relay.smtp_port)}])
+
+    for n <- [21, 100] do
+      row =
+        Map.merge(Delivery.named_target("ops"), %{id: Ecto.UUID.generate(), inserted_at: at()})
+
+      members =
+        for i <- 1..n do
+          source = %{
+            "kind" => "health",
+            "runner_id" => "runner-#{i}!",
+            "source_id" => "source",
+            "check_key" => String.duplicate("é", 151),
+            "output_key" => "free"
+          }
+
+          %{"kind" => "firing", "health" => "WARN", "contributors" => [source]}
+        end
+
+      bytes =
+        Jason.encode!(%{
+          version: 1,
+          id: row.id,
+          kind: "routine_burst",
+          direction: "failure",
+          count: n,
+          members: members
+        })
+
+      assert {:ok, :smtp} = Delivery.deliver_group(row, bytes)
+      record = List.last(request(relay, "/records"))
+      assert record["occurrence_id"] == row.id
+      assert record["body"] =~ String.duplicate("é", 151)
+      for i <- 1..n, do: assert(record["body"] =~ "runner-#{i}!")
+    end
+  end
+
   test "named SMTP sends only the admitted document with stable identity" do
     relay = receiver()
     destinations("ops", [{"ops", config(relay.smtp_port)}])

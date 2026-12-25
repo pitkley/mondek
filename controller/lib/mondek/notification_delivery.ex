@@ -244,15 +244,54 @@ defmodule Mondek.NotificationDelivery do
          {:ok, %{"kind" => kind, "members" => members, "count" => count} = doc} <-
            Jason.decode(bytes),
          true <-
-           kind in ~w(exact_case interruptions) and is_list(members) and
-             ((count in 2..100 and length(members) == count) or
-                (kind == "interruptions" and is_integer(count) and count > 0 and
-                   length(members) == min(count, 20) and doc["path"] == "/notifications")) do
+           valid_burst?(doc, row.id) or
+             (kind in ~w(exact_case interruptions) and is_list(members) and
+                ((count in 2..100 and length(members) == count) or
+                   (kind == "interruptions" and is_integer(count) and count > 0 and
+                      length(members) == min(count, 20) and doc["path"] == "/notifications"))) do
       encode_projection(row, bytes)
     else
       _ -> {:error, :unsafe_projection}
     end
   end
+
+  defp valid_burst?(
+         %{
+           "version" => 1,
+           "id" => id,
+           "kind" => "routine_burst",
+           "members" => members,
+           "count" => n,
+           "direction" => direction
+         },
+         id
+       )
+       when n in 2..100 and length(members) == n and
+              direction in ~w(failure measured_recovery withdrawal closure) do
+    Enum.all?(members, fn
+      %{
+        "contributors" => [
+          %{
+            "kind" => "health",
+            "check_key" => k,
+            "output_key" => o,
+            "runner_id" => r,
+            "source_id" => s
+          }
+        ],
+        "kind" => kind
+      } = item
+      when is_binary(k) and is_binary(o) and is_binary(r) and is_binary(s) ->
+        if direction == "failure",
+          do: kind in ~w(firing update) and item["health"] in ~w(WARN CRIT),
+          else: kind == direction
+
+      _ ->
+        false
+    end)
+  end
+
+  defp valid_burst?(_, _), do: false
 
   def deliver_projection(row, bytes) do
     with {:ok, encoded} <- render_projection(row, bytes), do: deliver_named(encoded)
@@ -285,11 +324,26 @@ defmodule Mondek.NotificationDelivery do
 
     rendered =
       case address["template"] do
-        nil -> bytes
-        template -> Mondek.NotificationTemplate.render!(template, document(row, address, bytes))
+        nil ->
+          bytes
+
+        template ->
+          doc = document(row, address, bytes)
+
+          if doc["notification"]["event"] == "routine_burst" and
+               String.length(doc["notification"]["summary"]) > 4000 do
+            :overflow
+          else
+            Mondek.NotificationTemplate.render!(template, doc)
+          end
       end
 
-    if byte_size(rendered) <= @max_projection,
+    limit =
+      if address["template"] && Jason.decode!(bytes)["kind"] == "routine_burst",
+        do: 24000,
+        else: @max_projection
+
+    if is_binary(rendered) and byte_size(rendered) <= limit,
       do: {:ok, put_in(row.payload["webhook_delivery"]["body"], rendered)},
       else: {:error, :projection_too_large}
   rescue

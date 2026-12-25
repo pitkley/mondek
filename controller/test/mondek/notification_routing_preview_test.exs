@@ -89,7 +89,10 @@ defmodule Mondek.NotificationRoutingPreviewTest do
     refute batch.(a)["interval_exceeds_window"]
     assert batch.(b)["interval_exceeds_window"]
     assert batch.(b)["host"] == "web-1"
-    assert %{bypass: nil, retry_may_not_fit: true} = batch.(a)["paths"]["mail"]
+
+    assert %{bypass: nil, byte_limit: 262_144, retry_may_not_fit: true} =
+             batch.(a)["paths"]["mail"]
+
     assert batch.(c)["paths"]["mail"].bypass == "missing_host"
   end
 

@@ -9,6 +9,8 @@ defmodule Mondek.RoutedNotificationDocument do
 
   def build(body, id, at, origin) do
     {title, summary, scope} = describe(body)
+    burst = body["kind"] == "routine_burst"
+    {health, reason} = if burst, do: outcome(body), else: {body["health"], closure(body["kind"])}
 
     %{
       "version" => 1,
@@ -16,19 +18,19 @@ defmodule Mondek.RoutedNotificationDocument do
         "id" => id,
         "event" => body["kind"],
         "title" => clean(title, 240),
-        "summary" => String.slice(summary, 0, 4000),
+        "summary" => if(burst, do: summary, else: String.slice(summary, 0, 4000)),
         "created_at" => Mondek.Monitoring.iso(at)
       },
       "incident" => %{
         "id" => get_in(body, ["incident", "id"]),
         "type" => body["incident_type"],
         "url" => String.trim_trailing(origin, "/") <> "/notifications",
-        "closure_reason" => closure(body["kind"])
+        "closure_reason" => reason
       },
       "evidence" => %{
         "health" => body["health"],
         "measured_health" => nil,
-        "display_health" => body["health"],
+        "display_health" => health,
         "source_at" => nil,
         "environment" => nil,
         "target" => nil,
@@ -37,6 +39,40 @@ defmodule Mondek.RoutedNotificationDocument do
       },
       "notice" => "Open Mondek for current status."
     }
+  end
+
+  defp outcome(%{"direction" => "measured_recovery"}), do: {"OK", "Recovered"}
+  defp outcome(%{"direction" => "withdrawal"}), do: {"Unknown", "Monitoring withdrawn"}
+  defp outcome(%{"direction" => "closure"}), do: {"Unknown", "Closed without confirmed recovery"}
+
+  defp outcome(body) do
+    case Enum.uniq(Enum.map(body["members"], & &1["health"])) do
+      [one] -> {one, "Open"}
+      _ -> {"Mixed WARN and CRIT", "Open"}
+    end
+  end
+
+  defp describe(%{"kind" => "routine_burst", "direction" => direction, "members" => items} = body) do
+    title = if direction == "failure", do: "Service failures", else: elem(outcome(body), 1)
+
+    summary =
+      Enum.map_join(items, "\n", fn item ->
+        [source | _] = item["contributors"]
+
+        Enum.join(
+          [
+            item["health"] || title,
+            source["check_key"],
+            source["output_key"],
+            source["source_id"],
+            source["runner_id"]
+          ],
+          " · "
+        )
+        |> String.replace(~r/[[:cntrl:]]/u, " ")
+      end)
+
+    {title, summary, "#{length(items)} services · #{title}"}
   end
 
   defp describe(%{"kind" => "routing_issues", "count" => count}) do
