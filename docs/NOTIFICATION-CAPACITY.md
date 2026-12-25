@@ -209,7 +209,7 @@ These are individual local runs. Keep the 50 ms ingestion p95 target for unrelat
 
 ## Routine batching prototype
 
-Keep **100 members** as the candidate ceiling for implementation. The [local profile](ACCEPTANCE-COVERAGE.md) met the pre-schema limits on Apple silicon with PostgreSQL 18 in Compose and a 12-connection pool. These are single-run engineering measurements. Recheck with the implemented eligibility, ownership, receipt, repair and queue paths before rollout.
+The prototype selected 100 members. The [real admission profile](#admission-after-review-6) has yet to qualify any size for rollout. The [local profile](ACCEPTANCE-COVERAGE.md) met the pre-schema limits on Apple silicon with PostgreSQL 18 in Compose and a 12-connection pool. These are single-run engineering measurements. Recheck with the implemented eligibility, ownership, receipt, repair and queue paths before rollout.
 
 The profile rotates 40 CRIT reports/s over the same assignments that a single worker repeatedly locks for simulated raw JSON batches. All 1,200 reports committed as current at the offered rate. Ingestion includes report construction and commit. Scheduled latency starts at the planned arrival, including generator lag. Hold time starts just before requesting owner locks and ends after commit or rollback. Times below are milliseconds.
 
@@ -234,7 +234,7 @@ Run in the controller test environment with isolated PostgreSQL and manual backg
 MONDEK_BURST_PROFILE=1 mix test test/mondek/notification_collection_test.exs test/mondek/monitoring_qualification_test.exs --only burst_profile --only queue_profile
 ```
 
-With a full 100-member window, lock one assignment throughout dispatch. The test drives 99 reports on the other assignments at 40 reports/s and measures p95 from scheduled report time. It checks the count received by the loopback destination and times completion including local receipt handling. The independent installations match the prototype contention topology. These are individual local runs with one real freeze per scenario.
+These historical measurements used a full 100-member window with one assignment locked throughout dispatch. The test drives 99 reports on the other assignments at 40 reports/s and measures p95 from scheduled report time. It checks the count received by the loopback destination and times completion including local receipt handling. The independent installations match the prototype contention topology. These are individual local runs with one real freeze per scenario.
 
 | Locked assignment | Scheduled ingestion p95 | 99-member dispatch |
 | --- | ---: | ---: |
@@ -271,3 +271,32 @@ The first local pair after review 5 produced the following scheduled ingestion p
 Three of four observations exceeded 50 ms. This pair includes an outlier even without dispatch. Review 5 also found a higher single-runner median with dispatch over six samples. Profile runner serialization and general scheduling variance separately before enabling batching. Keep the 50 ms threshold on both runs.
 
 Run `MONDEK_BURST_FAULTS=1 mix test test/mondek/notification_collection_test.exs --only burst_fault` on an isolated test database for a real 30-second webhook timeout and a killed opening with a concurrent closure worker. SMTP rejection, manual retry after fallback and flap entry run in the ordinary suite.
+
+### Admission after review 6
+
+The paired profile measures 99 scheduled reports at 40/s with no blocked owner and with the first or last owner blocked. Smaller windows cycle the free assignments with increasing sequences. A blocked owner leaves one fewer member in the delivered message. The baseline uses the same offered load and sealed window without dispatch. Each dispatch run checks actual receiver membership by count and includes settlement in elapsed time.
+
+Each `Burst reports` JSON record includes scheduled latency, start lag, runner and assignment locking query durations and remaining SQL time per report. The phase trace measures from immediately before requesting assignment locks through commit or rollback, including the final database round trip. It separates freeze, retry when exercised and settlement. SQL time includes Ecto queue and decode time. The residual includes scheduling and application work. Query duration alone cannot identify how long PostgreSQL waited on a lock. No payloads, query text or parameters are recorded.
+
+The original 99-member single-runner freezes used 44 statements in 87.7 and 79.4 ms. Combining writes and reusing loaded targets reduced that to 35 statements in 63.3 and 83.9 ms. Moving tentative projection work outside the locks retained the 35 statements. The following runs include the latter change. Cold means the first scenario in a fresh test VM. Warm means subsequent scenarios, with no flush of PostgreSQL or OS caches. Projects are compiled once per distinct revision per operation. There is no cross-call authorization cache.
+
+Each pair is baseline / dispatch in milliseconds of scheduled ingestion p95. Warm ranges summarize the individual runs, with no averaging of threshold misses. The final column is the range of successful freeze times in milliseconds across cold and warm runs.
+
+| Cap | Layout | Cold | Warm | Freeze |
+| ---: | --- | ---: | ---: | ---: |
+| 100 | Single | 24 / 75 | 15–16 / 16–26 | 54.1–64.0 |
+| 100 | Independent | 24 / 29 | 15–17 / 17–22 | 53.8–64.2 |
+| 50 | Single | 24 / 25 | 15 / 15–20 | 43.6–59.4 |
+| 50 | Independent | 24 / 60 | 15–16 / 17–18 | 43.4–45.1 |
+| 25 | Single | 25 / 25 | 15–16 / 14–27 | 30.4–39.2 |
+| 25 | Independent | 24 / 25 | 15–16 / 15–17 | 30.1–38.9 |
+
+The initial comparison favored 25 members. Each size had one cold pair per layout. There were five warm pairs per layout at 100 and 25, two at 50. Across 30 dispatch runs all 30 successful freezes and 30 settlements (10.9–24.1 ms) were below 100 ms. Separately, 68 aborted freeze acquisitions took 1.5–7.9 ms and 70 aborted settlement acquisitions took 0.7–1.3 ms. These successful loopback calls did not exercise a receiver retry.
+
+At 100 members, the single-runner cold miss included one 132 ms report with 78 ms of other SQL. Subsequent runner locking queries reached 54 ms. Later a 60 ms assignment query was followed by a 47 ms runner query. This is consistent with serialization amplifying a stall. At 50 members on independent runners, one report spent 57 ms on its assignment and 75 ms on other SQL. The next three spent 45–96 ms on other SQL with runner queries below 2 ms. The origin of those stalls remains unresolved. Smaller batches reduce exposure but cannot guarantee the absence of unrelated stalls.
+
+A final test temporarily changed packing and first admission to 25, sealing automatically at capacity. The same six paired scenarios recorded single-runner p95 of 24 / 25 cold and 15–16 / 16–83 warm, and independent p95 of 25 / 24 cold and 15 / 15–16 warm. Successful freezes took 29.7–42.7 ms. The single-runner miss had no deliberately busy owner. Delivery including settlement finished at 78 ms. Reports 34–40, scheduled from 825 through 975 ms, took 54–136 ms. The first two spent 77–79 ms in other SQL and subsequent runner queries took up to 52 ms. This stall occurred well after the worker completed. Reverting the trial cap keeps all three candidates available for investigation.
+
+**No tested cap cleared every run.** Across both experiments, three of 36 dispatch runs exceeded 50 ms and none of 36 baseline runs did. Keep the 100-member prototype ceiling and live apply disabled pending design review. Repeat paired runs on a quiet host with a shared monotonic timeline for worker phases, report queries and pool waits. Correlate outliers with PostgreSQL wait events and host scheduling before choosing a cap or changing a gate.
+
+To reproduce the initial size comparison use Mondek `928714f` with the paired commands above, seed 51201 and `MONDEK_BURST_SIZES=100,50,25`, then repeat with `100` and `25` individually in fresh processes. The profile seals smaller windows at their deadline. It requires ingestion p95 at most 50 ms, delivery within five seconds and each successful lock interval at most 100 ms. The 25-member automatic seal experiment additionally used 25 for packing, splitting and first admission, preserving frozen retries.
