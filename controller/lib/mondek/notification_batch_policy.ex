@@ -33,6 +33,10 @@ defmodule Mondek.NotificationBatchPolicy do
 
   def renderer(_, _), do: {"missing", nil}
 
+  def byte_limit("teams"), do: 24_000
+  def byte_limit(renderer) when renderer in ~w(json email), do: 262_144
+  def byte_limit(_), do: nil
+
   def preview(review, project, scopes, file) do
     if Enum.any?(project.routes, &Map.has_key?(&1, "batch")) or map_size(project.batch_hosts) > 0 do
       publishers =
@@ -97,6 +101,7 @@ defmodule Mondek.NotificationBatchPolicy do
          %{
            bypass: reason,
            renderer: kind,
+           byte_limit: byte_limit(kind),
            retry_may_not_fit: is_integer(timeout) and timeout >= 29000
          }}
       end
