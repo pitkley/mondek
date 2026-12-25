@@ -94,7 +94,9 @@ database_pool_size =
     _ -> raise "MONDEK_DATABASE_POOL_SIZE must be a positive integer"
   end
 
+# Oban and Ecto store UTC timestamps without offsets alongside timestamptz fences.
 config :mondek, Mondek.Repo,
+  parameters: [timezone: "UTC"],
   hostname: env.("PGHOST", "127.0.0.1"),
   port: String.to_integer(env.("PGPORT", if(production_database?, do: "5432", else: "55432"))),
   username: env.("PGUSER", "mondek"),
