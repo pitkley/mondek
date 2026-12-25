@@ -466,6 +466,7 @@ defmodule Mondek.NotificationQualification do
         do: Repo.rollback(:not_exhausted)
 
       if o.collection_revision != nil or in_flight?(o, c.at) or
+           Mondek.NotificationBurstOrigins.pending_acceptance?(o) or
            Repo.exists?(
              from r in Mondek.CorrelationReservation,
                where: r.occurrence_id == ^id and r.status == "reserved"
@@ -1526,6 +1527,9 @@ defmodule Mondek.NotificationQualification do
 
       o.status == "delivered" or accepted?(o) ->
         :delivered
+
+      Mondek.NotificationBurstOrigins.pending_acceptance?(o) ->
+        :busy
 
       (seconds = Mondek.NotificationBurstOrigins.wait(o)) > 0 ->
         {:wait, seconds}

@@ -42,8 +42,7 @@ defmodule Mondek.NotificationBurstWorker do
             Repo.query!("""
               SELECT w.id,w.generation FROM notification_windows w
               LEFT JOIN oban_jobs j ON j.id=w.closer_job
-              LEFT JOIN notification_bursts b ON b.id=w.id
-              WHERE w.state='sealed' AND NOT w.repair_done AND b.settled_at IS NULL AND
+              WHERE w.state='sealed' AND NOT w.repair_done AND
                 (w.queued_generation IS DISTINCT FROM w.generation OR j.id IS NULL OR
                  j.state NOT IN ('available','scheduled','executing','retryable'))
               ORDER BY w.id LIMIT 25 FOR UPDATE OF w SKIP LOCKED
@@ -62,43 +61,67 @@ defmodule Mondek.NotificationBurstWorker do
   defp run(job, left, backoff_us, stop) do
     id = Ecto.UUID.dump!(job.args["burst_id"])
 
-    case Repo.query!("SELECT receipt,settled_at FROM notification_bursts WHERE id=$1", [id]).rows do
-      [[_, settled]] when not is_nil(settled) ->
+    case Repo.query!(
+           "SELECT repair_done FROM notification_bursts JOIN notification_windows USING(id) WHERE id=$1",
+           [id]
+         ).rows do
+      [[true]] ->
         :ok
 
-      [[_, nil]] ->
+      [[false]] ->
         settle(id)
 
       [] ->
-        case NotificationBurst.admit(job, backoff_us, 262_144, stop) do
-          {:ok, {:send, encoded}} ->
-            result = send_once(encoded)
-            record_result(id, job.id, result, 1)
+        attempt(job, id, left, backoff_us, stop)
+    end
+  end
 
-            if result == :transient and System.monotonic_time(:millisecond) + 1000 < stop do
-              Process.sleep(1000)
+  defp attempt(job, id, left, backoff_us, stop) do
+    case NotificationBurst.admit(job, backoff_us, 262_144, stop) do
+      {:ok, {:send, encoded}} ->
+        result = send_once(encoded)
+        record_result(id, job.id, result, 1)
 
-              if NotificationBurst.retry(id, job, encoded, stop) == {:ok, :send} do
-                record_result(id, job.id, send_once(encoded), 2)
-              end
-            end
+        if result == :transient, do: retry_after(id, job, encoded, stop, 1000)
 
-            settle(id)
+        settle(id)
 
-          {:ok, :contended} when left > 0 ->
-            delay = 49 + :rand.uniform(101)
-            Process.sleep(delay)
-            run(job, left - 1, delay * 1000, stop)
+      {:ok, :contended} when left > 0 ->
+        delay = 49 + :rand.uniform(101)
+        Process.sleep(delay)
+        run(job, left - 1, delay * 1000, stop)
 
-          {:ok, why} when why in [:changed, :stale] ->
-            :ok
+      {:ok, why} when why in [:changed, :stale] ->
+        :ok
 
-          {:error, :stale_window} ->
-            :ok
+      {:error, :stale_window} ->
+        :ok
 
-          _ ->
-            {:snooze, 1}
-        end
+      _ ->
+        {:snooze, 1}
+    end
+  end
+
+  # No permit or connection held during backoff. The final UPDATE rechecks
+  # both the absolute admission fence and ownership after preparation.
+  defp retry_after(id, job, encoded, stop, delay) do
+    if System.monotonic_time(:millisecond) + delay < stop and
+         Repo.query!(
+           "SELECT FROM notification_bursts WHERE id=$1 AND receipt='failed' AND retry_at IS NOT NULL AND settled_at IS NULL AND admitted_at+interval '30 seconds'>clock_timestamp()+$2::integer*interval '1 millisecond'",
+           [id, delay]
+         ).num_rows == 1 do
+      Process.sleep(delay)
+
+      case NotificationBurst.retry(id, job, encoded, stop) do
+        {:ok, :send} ->
+          record_result(id, job.id, send_once(encoded), 2)
+
+        {:error, why} when why in [:busy, :budget, :notification_lock_timeout] ->
+          retry_after(id, job, encoded, stop, 49 + :rand.uniform(101))
+
+        _ ->
+          :ok
+      end
     end
   end
 
@@ -155,51 +178,27 @@ defmodule Mondek.NotificationBurstWorker do
   def record(id, job, "accepted"), do: record_result(id, job, :accepted, 1)
   def record(id, job, "failed"), do: record_result(id, job, {:failed, 30}, 1)
 
-  # Direct admission takes these same assignment locks. Do not release any
-  # newer token or rewrite the successor's state when recording old evidence.
+  # Publish the receipt and reopen repair atomically before trying any
+  # assignment. A crash or busy owner only postpones reconciliation.
   defp late_acceptance(id, job, number) do
-    Repo.transaction(fn ->
-      Repo.query!(
-        """
-        SELECT id FROM assignments WHERE id IN
-          (SELECT i.assignment_id FROM incidents i JOIN notification_window_members m
-           ON i.id=m.incident_id WHERE m.window_id=$1 AND m.frozen)
-        ORDER BY id FOR UPDATE
-        """,
-        [id]
-      )
+    {:ok, pending} =
+      Repo.transaction(fn ->
+        Repo.query!("SELECT id FROM notification_windows WHERE id=$1 FOR UPDATE", [id])
 
-      updated =
         Repo.query!(
           """
-            UPDATE notification_bursts SET receipt='accepted',
-              possible_duplicate=EXISTS(
-                SELECT FROM notification_burst_links l JOIN attempts a ON a.id=l.attempt_id
-                  JOIN occurrences o ON o.id=a.occurrence_id JOIN occurrences other USING(obligation_id)
-                  JOIN attempts later ON later.occurrence_id=other.id
-                WHERE l.burst_id=$1 AND NOT EXISTS
-                  (SELECT FROM notification_burst_links b WHERE b.attempt_id=later.id AND b.burst_id=$1))
+          WITH accepted AS (
+            UPDATE notification_bursts SET receipt='accepted'
             WHERE id=$1 AND job_id=$2 AND settled_at IS NOT NULL AND receipt IS NULL AND (retry_id IS NULL)=$3
+            RETURNING id
+          )
+          UPDATE notification_windows SET repair_done=false WHERE id IN (SELECT id FROM accepted)
           """,
           [id, job, number == 1]
-        )
+        ).num_rows == 1
+      end)
 
-      if updated.num_rows == 1 do
-        Repo.query!(
-          """
-            WITH accepted AS (
-              UPDATE attempts SET status='accepted',finished_at=statement_timestamp()
-              WHERE id IN (SELECT attempt_id FROM notification_burst_links WHERE burst_id=$1 AND call_number=$2)
-              RETURNING occurrence_id
-            )
-            UPDATE occurrences o SET status='delivered',delivered_at=statement_timestamp()
-            WHERE id IN (SELECT occurrence_id FROM accepted) AND status='retrying'
-              AND NOT EXISTS(SELECT FROM notification_claims c WHERE c.obligation_id=o.obligation_id)
-          """,
-          [id, number]
-        )
-      end
-    end)
+    if pending, do: settle(id)
   end
 
   defp settle(id) do
