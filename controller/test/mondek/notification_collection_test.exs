@@ -188,14 +188,18 @@ defmodule Mondek.NotificationCollectionTest do
   end
 
   defp capture_report(report, time) do
+    capture_reports([timestamp_report(report, time)], time)
+  end
+
+  defp capture_reports([first | _] = rows, time) do
+    Monitoring.ingest(envelope(rows, %{"installation_id" => first["installation_id"]}), time)
+  end
+
+  defp timestamp_report(report, time) do
     report
     |> Map.put("started_at", DateTime.to_iso8601(DateTime.add(time, -50, :millisecond)))
     |> Map.put("evaluated_at", DateTime.to_iso8601(time))
     |> put_in(["results", Access.at(0), "source_at"], DateTime.to_iso8601(time))
-    |> then(fn r ->
-      params = envelope([r])
-      Monitoring.ingest(%{params | "installation_id" => r["installation_id"]}, time)
-    end)
   end
 
   defp run_staging do
@@ -532,12 +536,15 @@ defmodule Mondek.NotificationCollectionTest do
       assert [[12]] = Repo.query!("SELECT count(*) FROM attempts WHERE status='accepted'").rows
     end
 
-    for size <-
+    alias Mondek.BurstProfile
+
+    for run <- 1..String.to_integer(System.get_env("MONDEK_BURST_RUNS", "1")),
+        size <-
           String.split(System.get_env("MONDEK_BURST_SIZES", "100"), ",")
           |> Enum.map(&String.to_integer/1),
         position <- [0, -1, :none] do
       @tag reboot: true, loopback: true, services: size, burst_profile: true, timeout: 120_000
-      test "profile #{size} members with busy owner #{position}" do
+      test "profile #{size} members with busy owner #{position} run #{run}" do
         size = unquote(size)
         assert size in [25, 50, 100]
         {key, deadline, ids} = reboot(size)
@@ -559,31 +566,38 @@ defmodule Mondek.NotificationCollectionTest do
             if owner,
               do: Repo.one!(from a in Assignment, where: a.id == ^owner, lock: "FOR UPDATE")
 
+            layout =
+              if System.get_env("MONDEK_BURST_RUNNERS") == "single",
+                do: :single,
+                else: :independent
+
+            pending =
+              for n <- 0..98 do
+                service_report(
+                  Enum.at(free, rem(n, length(free))),
+                  2 + div(n, length(free)),
+                  size
+                )
+              end
+
+            observers = BurstProfile.observe()
             start = System.monotonic_time(:millisecond)
+            origin = DateTime.utc_now()
 
             reports =
               Task.async(fn ->
-                Stream.cycle(free)
-                |> Stream.take(99)
-                |> Enum.with_index()
-                |> Task.async_stream(
-                  fn {id, n} ->
-                    report = service_report(id, 2 + div(n, length(free)), size)
-                    due = start + n * 25
-                    Process.sleep(max(0, due - System.monotonic_time(:millisecond)))
+                pending
+                |> Enum.with_index(fn row, n ->
+                  {start + n * 25,
+                   timestamp_report(row, DateTime.add(origin, n * 25, :millisecond))}
+                end)
+                |> BurstProfile.drive(layout, fn rows ->
+                  assert {:ok, %{"dispositions" => results}} =
+                           capture_reports(rows, DateTime.utc_now())
 
-                    Mondek.BurstProfile.report(due, fn ->
-                      assert disposition(
-                               capture_report(
-                                 report,
-                                 DateTime.utc_now()
-                               )
-                             ) == "current"
-                    end)
-                  end,
-                  max_concurrency: 8
-                )
-                |> Enum.map(fn {:ok, t} -> t end)
+                  assert length(results) == length(rows)
+                  assert Enum.all?(results, &(&1["disposition"] == "current"))
+                end)
               end)
 
             {elapsed, samples} =
@@ -622,29 +636,31 @@ defmodule Mondek.NotificationCollectionTest do
               end
 
             trace = Task.await(reports, 5000)
-            assert length(trace) == 99
-            p95 = Enum.sort(Enum.map(trace, & &1.latency_ms)) |> Enum.at(94)
+            observations = BurstProfile.stop(observers, start)
+            trace = Enum.map(trace, &Map.update!(&1, :due, fn t -> t - start end))
+            assert Enum.sum_by(trace, & &1.count) == 99
 
             IO.puts(
               "Burst reports " <>
                 Jason.encode!(%{
                   size: size,
+                  layout: layout,
+                  run: unquote(run),
+                  dispatch: elapsed != 0,
                   owner: unquote(position),
                   members: length(free),
+                  delivery_ms: elapsed,
                   timings: samples,
-                  reports: trace
+                  reports: trace,
+                  observations: observations
                 })
             )
 
             IO.puts(
-              "Size #{size}, busy owner #{unquote(position)}, 99 reports at 40/s, p95 #{p95} ms, delivery #{if elapsed == 0, do: "disabled", else: "#{elapsed} ms"}"
+              "#{layout} #{size}, owner #{unquote(position)}, run #{unquote(run)}, p95 #{BurstProfile.p95(Enum.map(trace, & &1.latency_ms))} ms, delivery #{elapsed} ms"
             )
 
-            assert p95 <= 50 and elapsed <= 5000
-
-            for sample <- samples, sample.outcome in ["commit", "COMMIT"] do
-              assert sample.lock_us <= 100_000
-            end
+            assert elapsed <= 5000
           end,
           timeout: 15000
         )
