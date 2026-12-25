@@ -30,8 +30,15 @@ defmodule Mondek.NotificationCollection do
         p["destination"]
       )
 
-    if row.incident_id && row.message_version == 1 && row.kind in ["firing", "update"] &&
-         p["purpose"] == "failure" && p["body"]["urgency"] == "routine" && !p["protected"] &&
+    opening =
+      row.kind in ["firing", "update"] and p["purpose"] == "failure" and
+        p["body"]["urgency"] == "routine"
+
+    closing =
+      row.kind == "resolved" and p["purpose"] == "closure" and p["delivery_class"] == "routine" and
+        is_map(p["body"]) and not Mondek.NotificationBurstOrigins.busy?(p)
+
+    if row.incident_id && row.message_version == 1 && (opening or closing) && !p["protected"] &&
          !p["episode"] && !p["released_by"] && !p["manifest"]["flap_event"] && b["host"] &&
          renderer in ~w(json teams email) &&
          Application.get_env(:mondek, :notification_max_attempts, 100) >= 2 do
@@ -39,7 +46,9 @@ defmodule Mondek.NotificationCollection do
         Map.take(p, ~w(revision recipient endpoint destination purpose))
         |> Map.merge(b)
         |> Map.merge(%{
+          "direction" => if(opening, do: "failure", else: p["boundary"]),
           "renderer" => renderer,
+          "byte_limit" => NotificationBatchPolicy.byte_limit(renderer),
           "transport" => digest(Map.delete(row.payload, "occurrence_id"))
         })
 
@@ -72,6 +81,9 @@ defmodule Mondek.NotificationCollection do
 
     {first, deadline, released} =
       case history do
+        _ when row.kind == "resolved" ->
+          {row.inserted_at, DateTime.add(row.inserted_at, definition["window_seconds"]), false}
+
         [] ->
           ready = first_ready(row)
           {ready, DateTime.add(ready, definition["window_seconds"]), false}

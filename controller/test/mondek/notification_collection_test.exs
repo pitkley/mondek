@@ -21,7 +21,14 @@ defmodule Mondek.NotificationCollectionTest do
     Repo.query!("TRUNCATE notification_windows, notification_collection_changes CASCADE")
 
     if context[:loopback] do
-      pid = start_supervised!({Bandit, plug: {__MODULE__, self()}, port: 0, ip: {127, 0, 0, 1}})
+      sink =
+        cond do
+          context[:retry_after] -> {:delay, self(), context[:retry_after]}
+          context[:transient] -> {self(), start_supervised!({Agent, fn -> 0 end})}
+          true -> self()
+        end
+
+      pid = start_supervised!({Bandit, plug: {__MODULE__, sink}, port: 0, ip: {127, 0, 0, 1}})
       {:ok, {_, port}} = ThousandIsland.listener_info(pid)
       NotificationFanout.configure(dir, "http://127.0.0.1:#{port}")
     else
@@ -367,8 +374,28 @@ defmodule Mondek.NotificationCollectionTest do
   def call(conn, owner) do
     {:ok, bytes, conn} = Plug.Conn.read_body(conn)
     [id] = Plug.Conn.get_req_header(conn, "x-mondek-occurrence")
+
+    conn =
+      case owner do
+        {:delay, _, seconds} -> Plug.Conn.put_resp_header(conn, "retry-after", seconds)
+        _ -> conn
+      end
+
+    {owner, status} =
+      case owner do
+        {:delay, pid, _} ->
+          {pid, 503}
+
+        {pid, counter} ->
+          {pid,
+           Agent.get_and_update(counter, fn n -> {if(n == 0, do: 503, else: 204), n + 1} end)}
+
+        pid ->
+          {pid, 204}
+      end
+
     send(owner, {:received, id, bytes})
-    Plug.Conn.send_resp(conn, 204, "")
+    Plug.Conn.send_resp(conn, status, "")
   end
 
   @tag reboot: true, loopback: true
@@ -428,7 +455,7 @@ defmodule Mondek.NotificationCollectionTest do
       end
     end
 
-    @tag reboot: true, loopback: true, queue_profile: true, timeout: 90000
+    @tag reboot: true, loopback: true, transient: true, queue_profile: true, timeout: 90000
     test "a one-slot receiver can queue a sealed window behind four ten-second jobs" do
       for _ <- 1..4, do: Oban.insert!(SlowJob.new(%{}, priority: 0))
       {job, _} = sealed()
@@ -443,6 +470,7 @@ defmodule Mondek.NotificationCollectionTest do
       assert id == job.args["burst_id"]
       assert System.monotonic_time(:millisecond) - start >= 40000
       assert %{"count" => 12} = Jason.decode!(body)
+      assert_receive {:received, ^id, ^body}, 3000
       refute_receive {:received, _, _}, 500
       assert [[12]] = Repo.query!("SELECT count(*) FROM attempts WHERE status='accepted'").rows
     end
@@ -548,9 +576,17 @@ defmodule Mondek.NotificationCollectionTest do
     Mondek.NotificationBurstWorker.record(key, job.id, "accepted")
     assert {:ok, :done} = Mondek.NotificationBurst.settle(key)
     assert [[true]] = Repo.query!("SELECT repair_done FROM notification_windows").rows
+    assert {:ok, _} = Mondek.RetentionSweeper.sweep(future, 5)
+    assert [[7]] = Repo.query!("SELECT count(*) FROM notification_burst_links").rows
+    assert [[1]] = Repo.query!("SELECT count(*) FROM notification_bursts").rows
     assert {:ok, _} = Mondek.RetentionSweeper.sweep(future, 50)
     refute Repo.exists?(Incident)
     assert [] == Repo.query!("SELECT FROM notification_burst_links").rows
+    assert [] == Repo.query!("SELECT FROM notification_bursts").rows
+    assert [] == Repo.query!("SELECT FROM notification_windows").rows
+
+    assert {:ok, %{deleted: %{notification_windows: 0}}} =
+             Mondek.RetentionSweeper.sweep(future, 50)
   end
 
   @tag reboot: true, loopback: true
@@ -596,6 +632,238 @@ defmodule Mondek.NotificationCollectionTest do
              Repo.query!("SELECT count(*) FROM notification_window_members WHERE release_pending").rows
 
     refute Repo.exists?(Attempt)
+  end
+
+  @tag reboot: true, loopback: true, transient: true
+  test "a headerless 503 retries exactly once with the same bytes and message identity" do
+    {job, _} = sealed()
+    assert :ok = Mondek.NotificationBurstWorker.perform(job)
+    assert_receive {:received, id, body}
+    assert_receive {:received, ^id, ^body}
+    refute_receive {:received, _, _}
+    assert [[12]] = Repo.query!("SELECT count(*) FROM correlation_credits WHERE spent=2").rows
+    assert Repo.aggregate(Attempt, :count) == 24
+    assert [] == Repo.query!("SELECT FROM notification_claims").rows
+  end
+
+  @tag reboot: true, loopback: true, terminal: true
+  test "measured recoveries are collected separately after the opening" do
+    {job, ids} = sealed()
+    assert :ok = Mondek.NotificationBurstWorker.perform(job)
+    assert_receive {:received, _, _}
+    for id <- ids, do: recover_service(id)
+    run_staging()
+
+    [[key, deadline, 12]] =
+      Repo.query!(
+        "SELECT partition_key,min(deadline),count(*) FROM notification_window_members WHERE definition->>'purpose'='closure' GROUP BY partition_key"
+      ).rows
+
+    assert {:ok, 12} = collect(key)
+    assert {:ok, _} = collect(key, fn -> DateTime.from_naive!(deadline, "Etc/UTC") end)
+
+    [[id]] =
+      Repo.query!(
+        "SELECT closer_job FROM notification_windows WHERE definition->>'purpose'='closure'"
+      ).rows
+
+    assert :ok = Mondek.NotificationBurstWorker.perform(Repo.get!(Oban.Job, id))
+    assert_receive {:received, _, body}
+    assert %{"direction" => "measured_recovery", "count" => 12} = Jason.decode!(body)
+  end
+
+  defp recover_service(id) do
+    report = put_in(service_report(id, 2, 12), ["results", Access.at(0), "health"], "OK")
+    assert disposition(capture_report(report, NotificationScheduler.now())) == "current"
+  end
+
+  @tag reboot: true, loopback: true, terminal: true
+  test "an ambiguous opening fences even a direct closure until settlement" do
+    {job, [owner | _]} = sealed()
+    assert {:ok, {:send, encoded}} = Mondek.NotificationBurst.admit(job)
+    recover_service(owner)
+    run_staging()
+    closure = Repo.one!(from o in Occurrence, where: o.kind == "resolved")
+    assert {:ok, :busy} = NotificationQualification.admit(closure.id)
+    Mondek.NotificationBurstWorker.record(Ecto.UUID.dump!(encoded.id), job.id, "accepted")
+    assert :ok = Mondek.NotificationBurstWorker.perform(job)
+    assert {:ok, {%Occurrence{}, %Attempt{}, _}} = NotificationQualification.admit(closure.id)
+  end
+
+  @tag reboot: true, loopback: true, terminal: true
+  test "late acceptance cancels unstarted fallback and preserves an admitted direct attempt" do
+    {job, _} = sealed()
+    assert {:ok, {:send, encoded}} = Mondek.NotificationBurst.admit(job)
+
+    Repo.query!(
+      "UPDATE notification_bursts SET admitted_at=statement_timestamp()-interval '61 seconds'"
+    )
+
+    assert :ok = Mondek.NotificationBurstWorker.perform(job)
+    [first, second | _] = Repo.all(from o in Occurrence, where: o.status == "retrying")
+
+    assert {:ok, {%Occurrence{}, %Attempt{} = direct, _}} =
+             NotificationQualification.admit(first.id)
+
+    for _ <- 1..2,
+        do: Mondek.NotificationBurstWorker.record(Ecto.UUID.dump!(encoded.id), job.id, "accepted")
+
+    assert [[true, "accepted", 13]] =
+             Repo.query!(
+               "SELECT possible_duplicate,receipt,(SELECT count(*) FROM attempts) FROM notification_bursts"
+             ).rows
+
+    assert {:ok, :delivered} = NotificationQualification.admit(second.id)
+    assert [[1]] = Repo.query!("SELECT count(*) FROM notification_claims").rows
+    assert {:ok, :ok} = NotificationQualification.finish(direct.id, :failed)
+    assert Repo.reload!(first).status == "delivered"
+    assert [[12]] = Repo.query!("SELECT count(*) FROM attempts WHERE status='accepted'").rows
+  end
+
+  test "burst fast retries require an allowlisted status without receiver delay" do
+    for status <- [502, 503, 504],
+        do: assert(:transient == Mondek.WebhookNotification.burst_result(status, []))
+
+    for status <- [400, 401, 413, 429, 500],
+        do: assert({:failed, 30} == Mondek.WebhookNotification.burst_result(status, []))
+
+    for status <- [429, 502, 503, 504],
+        {header, wait} <- [{"bad", 30}, {"1", 30}, {"30", 30}, {"120", 120}, {"999", 900}] do
+      assert {:failed, ^wait} =
+               Mondek.WebhookNotification.burst_result(status, [{"Retry-After", header}])
+    end
+  end
+
+  @tag reboot: true, loopback: true, retry_after: "999", fallback: true
+  test "a delayed 503 survives restart and schedules each child after the abandonment fence" do
+    {job, _} = sealed()
+    assert {:snooze, 1} = Mondek.NotificationBurstWorker.perform(job)
+    assert_receive {:received, _, _}
+
+    Repo.query!(
+      "UPDATE notification_bursts SET admitted_at=statement_timestamp()-interval '61 seconds'"
+    )
+
+    assert :ok = Mondek.NotificationBurstWorker.perform(Repo.get!(Oban.Job, job.id))
+
+    assert [[12]] =
+             Repo.query!(
+               "SELECT count(*) FROM notification_window_members m JOIN oban_jobs j ON j.id=m.job_id JOIN notification_bursts b ON b.id=m.window_id WHERE j.state='scheduled' AND j.scheduled_at=b.fallback_at"
+             ).rows
+
+    id = Repo.one!(from o in Occurrence, where: o.status == "retrying", limit: 1, select: o.id)
+    assert {:ok, {:wait, seconds}} = NotificationQualification.admit(id)
+    assert seconds in 895..901
+    refute_receive {:received, _, _}
+    assert Repo.aggregate(Attempt, :count) == 12
+  end
+
+  @tag reboot: true, loopback: true, transient: true, fallback: true
+  test "the weakest member reserves its last credit for direct delivery" do
+    {job, _} = sealed()
+
+    Repo.query!(
+      ~s|UPDATE correlation_credits SET "limit"=2 WHERE occurrence_id IN (SELECT occurrence_id FROM notification_window_members LIMIT 1)|
+    )
+
+    assert {:snooze, 1} = Mondek.NotificationBurstWorker.perform(job)
+    assert_receive {:received, _, _}
+    refute_receive {:received, _, _}
+    assert Repo.aggregate(Attempt, :count) == 12
+    assert [[12]] = Repo.query!("SELECT count(*) FROM correlation_credits WHERE spent=1").rows
+  end
+
+  @tag reboot: true, loopback: true, terminal: true
+  test "terminal policy requires agreement in either order and preserves withdrawal" do
+    {job, _} = sealed()
+    assert :ok = Mondek.NotificationBurstWorker.perform(job)
+
+    [a, b | _] =
+      Repo.all(from o in Occurrence, where: o.status == "delivered" and not is_nil(o.projection))
+
+    p = Map.merge(a.projection, %{"purpose" => "closure", "incident" => a.incident_id})
+    inherit = fn versions -> Mondek.NotificationBurstOrigins.inherit(p, versions) end
+    assert inherit.([a, b])["batch"]
+    assert inherit.([a, b])["boundary"] == "closure"
+
+    for reason <- ~w(configuration_changed source_removed publisher_replaced) do
+      Repo.update_all(from(i in Incident, where: i.id == ^a.incident_id),
+        set: [closure_reason: reason]
+      )
+
+      assert inherit.([a, b])["boundary"] == "withdrawal"
+    end
+
+    for other <- [
+          put_in(b.projection["protected"], true),
+          put_in(b.projection["batch"]["host"], "different"),
+          put_in(b.projection["revision"], 100),
+          %{b | obligation_id: Ecto.UUID.generate()}
+        ],
+        versions <- [[a, other], [other, a]] do
+      refute inherit.(versions)["batch"]
+      assert inherit.(versions)["burst_origins"]
+    end
+  end
+
+  @tag reboot: true, loopback: true, fallback: true
+  test "a stopped worker and an expired retry deadline spend no additional credit" do
+    {job, _} = sealed()
+    stop = System.monotonic_time(:millisecond)
+    assert {:error, :timeout} = Mondek.NotificationBurst.admit(job, 0, 262_144, stop)
+    refute Repo.exists?(Attempt)
+    assert {:ok, {:send, encoded}} = Mondek.NotificationBurst.admit(job)
+
+    Repo.query!(
+      "UPDATE notification_bursts SET receipt='failed',retry_at=statement_timestamp(),admitted_at=statement_timestamp()-interval '30 seconds'"
+    )
+
+    refute {:ok, :send} ==
+             Mondek.NotificationBurst.retry(
+               Ecto.UUID.dump!(encoded.id),
+               job,
+               encoded,
+               stop + 50000
+             )
+
+    assert Repo.aggregate(Attempt, :count) == 12
+  end
+
+  for change <- [:deny, :end_one] do
+    @tag reboot: true, loopback: true, fallback: true
+    test "immutable retry cannot shrink or spend after #{change}" do
+      {job, [owner | _]} = sealed()
+      assert {:ok, {:send, encoded}} = Mondek.NotificationBurst.admit(job)
+
+      Repo.query!(
+        "UPDATE notification_bursts SET receipt='failed',retry_at=statement_timestamp()"
+      )
+
+      case unquote(change) do
+        :deny ->
+          assert {:ok, "pending"} =
+                   Mondek.NotificationRestrictions.deny(
+                     Ecto.UUID.generate(),
+                     "ops",
+                     "*",
+                     "operator"
+                   )
+
+        :end_one ->
+          recover_service(owner)
+      end
+
+      assert {:error, :changed} =
+               Mondek.NotificationBurst.retry(
+                 Ecto.UUID.dump!(encoded.id),
+                 job,
+                 encoded,
+                 System.monotonic_time(:millisecond) + 50000
+               )
+
+      assert Repo.aggregate(Attempt, :count) == 12
+      refute_receive {:received, _, _}
+    end
   end
 
   defp closer do

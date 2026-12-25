@@ -50,6 +50,9 @@ defmodule Mondek.WebhookHTTP do
           transport.close(socket)
         end
 
+      {:error, reason} when reason in [:timeout, :econnrefused, :enetunreach, :ehostunreach] ->
+        {:error, :transient_connection}
+
       _ ->
         {:error, :webhook_transport_failed}
     end
@@ -104,6 +107,9 @@ defmodule Mondek.WebhookHTTP do
         case transport.recv(socket, 0, timeout) do
           {:ok, chunk} ->
             read_headers(transport, socket, bytes <> chunk, timeout, consumed, interim)
+
+          {:error, :timeout} ->
+            {:error, :completed_timeout}
 
           _ ->
             {:error, :webhook_transport_failed}

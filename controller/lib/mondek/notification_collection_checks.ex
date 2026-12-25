@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationCollectionChecks do
   @moduledoc """
-  Set loader for pending individual failures. Project compilation is outside
+  Set loader for individual openings, closures and their frozen retries. Project compilation is outside
   the transaction. Only immutable revisions may be shared across members.
   """
   import Ecto.Query
@@ -111,7 +111,7 @@ defmodule Mondek.NotificationCollectionChecks do
     {%{prepared | rows: selected}, {available, memberships}, deadline}
   end
 
-  def evaluate!(prepared, {owners, memberships}, deadline) do
+  def evaluate!(prepared, {owners, memberships}, deadline, retry? \\ false) do
     ids = Enum.map(prepared.rows, &elem(&1, 0))
     rows = Repo.all(from o in Occurrence, where: o.id in ^ids, order_by: o.id, lock: "FOR UPDATE")
 
@@ -194,6 +194,7 @@ defmodule Mondek.NotificationCollectionChecks do
 
       NotificationQualification.collection_decision(%{
         row: o,
+        burst_retry: retry?,
         kind: "individual",
         at: at,
         active: active,
