@@ -30,16 +30,91 @@ defmodule Mondek.BurstProfile do
     end
   end
 
-  def report(due, fun) do
+  def p95(values), do: Enum.at(Enum.sort(values), div(95 * length(values) - 1, 100))
+
+  def drive(pending, :independent, send_rows) do
+    pending
+    |> Task.async_stream(
+      fn {due, row} ->
+        Process.sleep(max(0, due - now()))
+        report(due, [row], send_rows, :independent)
+      end,
+      max_concurrency: 8
+    )
+    |> Enum.map(fn {:ok, result} -> result end)
+  end
+
+  def drive([], :single, _), do: []
+
+  def drive([{due, _} | _] = pending, :single, send_rows) do
+    # Model the runner spool in sequence order. These fixed-size reports
+    # always fit the byte limit even when a full 32 are ready.
+    Process.sleep(max(0, due - now()))
+    at = now()
+    ready = pending |> Enum.take(32) |> Enum.take_while(fn {t, _} -> t <= at end)
+    rows = Enum.map(ready, &elem(&1, 1))
+    true = byte_size(Jason.encode!(rows)) <= 240_000
+    result = report(due, rows, send_rows, :single)
+    rest = Enum.drop(pending, length(rows))
+    if rest != [], do: Process.sleep(100)
+    [result | drive(rest, :single, send_rows)]
+  end
+
+  defp report(due, rows, send_rows, layout) do
+    started = now()
+
     Process.put(:report_times, %{
       runner_us: 0,
       assignment_us: 0,
       other_sql_us: 0,
-      start_lag_ms: System.monotonic_time(:millisecond) - due
+      count: length(rows),
+      start_lag_ms: started - due,
+      due: due
     })
 
-    fun.()
-    Map.put(Process.delete(:report_times), :latency_ms, System.monotonic_time(:millisecond) - due)
+    send_rows.(rows)
+    base = if layout == :single, do: started, else: due
+    Map.put(Process.delete(:report_times), :latency_ms, now() - base)
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
+  def observe do
+    for kind <- [:heartbeat, :database], do: Task.async(fn -> sample(kind, now(), []) end)
+  end
+
+  def stop(tasks, start) do
+    for task <- tasks, do: send(task.pid, :stop)
+
+    for events <- Task.await_many(tasks),
+        {at, kind, value} <- events,
+        do: [at - start, kind, value]
+  end
+
+  defp sample(kind, last, events) do
+    receive do
+      :stop -> Enum.reverse(events)
+    after
+      10 ->
+        at = now()
+        events = if at - last >= 30, do: [{at, kind, at - last} | events], else: events
+
+        events =
+          if kind == :database do
+            waits =
+              Mondek.Repo.query!("""
+              SELECT pid,wait_event,pg_blocking_pids(pid)
+              FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()
+              AND state='active' AND (wait_event_type='Lock' OR wait_event LIKE 'WAL%')
+              """).rows
+
+            if waits == [], do: events, else: [{now(), :waits, waits} | events]
+          else
+            events
+          end
+
+        sample(kind, at, events)
+    end
   end
 
   def start(owner) do

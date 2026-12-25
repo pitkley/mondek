@@ -243,7 +243,7 @@ These historical measurements used a full 100-member window with one assignment 
 
 The one-slot queue test puts four ten-second jobs ahead of twelve collected services and verifies exactly one raw summary with twelve accepted attempts. A separate 5,000-interruption fixture creates 10,000 routed messages, starts monitoring dispatch and verifies zero collection members and zero shared claims.
 
-For the additional single-runner stress case, set `MONDEK_BURST_RUNNERS=single` and select only `--only burst_profile` in the collection test file. Reports for the same installation serialize on its runner row. One paired run measured 74 and 27 ms scheduled p95 with first and last owner blocked, respectively. Both summaries arrived within one second. Earlier runs also exceeded the 50 ms ingestion target. The independent 3b.2 review repeated each topology six times. Five independent-runner runs measured 24–39 ms and one reached 75 ms. Five single-runner runs measured 25–44 ms and one reached 92 ms. Both workloads remain open against the 50 ms target until 3b.3 remeasurement. Profile baseline ingestion and transaction time separately before attributing the delay to a specific operation. Repeat on the finished retry and settlement path before rollout.
+The original single-runner stress case allowed eight concurrent requests from one installation. [Review 7](#serial-uploads-and-pooled-ingestion) replaced this synthetic workload. Reports for the same installation serialize on its runner row. One paired run measured 74 and 27 ms scheduled p95 with first and last owner blocked, respectively. Both summaries arrived within one second. Earlier runs also exceeded the 50 ms ingestion target. The independent 3b.2 review repeated each topology six times. Five independent-runner runs measured 24–39 ms and one reached 75 ms. Five single-runner runs measured 25–44 ms and one reached 92 ms. Both workloads remain open against the 50 ms target until 3b.3 remeasurement. Profile baseline ingestion and transaction time separately before attributing the delay to a specific operation. Repeat on the finished retry and settlement path before rollout.
 
 ### Routine retry qualification
 
@@ -253,7 +253,7 @@ A repeat of both independent-runner profiles and the queue scenario passed. With
 
 ### Comparing dispatch with a baseline
 
-Use the same profile, seed, runner topology and locked owner for both measurements. The baseline still stages and seals the window and drives the same 99 scheduled reports at 40/s. It omits the closer and checks that there are no attempts. Unset `MONDEK_BURST_RUNNERS` for independent installations.
+For a smoke test use the same profile, seed, runner topology and locked owner for both measurements. Use the [pooled comparison](#serial-uploads-and-pooled-ingestion) for the latency gate. The baseline still stages and seals the window and drives the same 99 scheduled reports at 40/s. It omits the closer and checks that there are no attempts. Unset `MONDEK_BURST_RUNNERS` for independent installations.
 
 ```sh
 export MONDEK_BURST_PROFILE=1 MONDEK_BURST_RUNNERS=single
@@ -297,6 +297,46 @@ At 100 members, the single-runner cold miss included one 132 ms report with 78 m
 
 A final test temporarily changed packing and first admission to 25, sealing automatically at capacity. The same six paired scenarios recorded single-runner p95 of 24 / 25 cold and 15–16 / 16–83 warm, and independent p95 of 25 / 24 cold and 15 / 15–16 warm. Successful freezes took 29.7–42.7 ms. The single-runner miss had no deliberately busy owner. Delivery including settlement finished at 78 ms. Reports 34–40, scheduled from 825 through 975 ms, took 54–136 ms. The first two spent 77–79 ms in other SQL and subsequent runner queries took up to 52 ms. This stall occurred well after the worker completed. Reverting the trial cap keeps all three candidates available for investigation.
 
-**No tested cap cleared every run.** Across both experiments, three of 36 dispatch runs exceeded 50 ms and none of 36 baseline runs did. Keep the 100-member prototype ceiling and live apply disabled pending design review. Repeat paired runs on a quiet host with a shared monotonic timeline for worker phases, report queries and pool waits. Correlate outliers with PostgreSQL wait events and host scheduling before choosing a cap or changing a gate.
+**No tested cap cleared every run under the original rule.** Across both experiments, three of 36 dispatch runs exceeded 50 ms and none of 36 baseline runs did. This triggered the design review below. Repeat paired runs on a quiet host with a shared monotonic timeline for worker phases, report queries and pool waits. Correlate outliers with PostgreSQL wait events and host scheduling before choosing a cap or changing a gate.
 
 To reproduce the initial size comparison use Mondek `928714f` with the paired commands above, seed 51201 and `MONDEK_BURST_SIZES=100,50,25`, then repeat with `100` and `25` individually in fresh processes. The profile seals smaller windows at their deadline. It requires ingestion p95 at most 50 ms, delivery within five seconds and each successful lock interval at most 100 ms. The 25-member automatic seal experiment additionally used 25 for packing, splitting and first admission, preserving frozen retries.
+
+### Serial uploads and pooled ingestion
+
+Review 7 confirmed the old runner-row queue with `pg_blocking_pids`. One request waiting for an assignment blocked subsequent requests from the same runner. The Python runner has a single upload loop, so the profile now sends ready reports in order, at most 32 per upload, then waits 100 ms after success. All fixture batches fit the 240,000-byte spool limit. The independent layout still drives separate installations with one report per request. Both use 99 reports arriving every 25 ms and call `Monitoring.ingest` directly without HTTP. The reviewer separately observed a VM pause and a WAL write stall at smaller caps. Neither establishes the cause of the earlier local misses.
+
+Run on an idle host in the controller test environment against an isolated database. Keep the four logs together in a fresh directory. A successful ExUnit run verifies the workload. Only the comparison command evaluates the latency thresholds.
+
+```sh
+export MIX_ENV=test MONDEK_BURST_PROFILE=1 MONDEK_BURST_RUNS=3 MONDEK_BURST_SIZES=100
+logs=$(mktemp -d)
+for layout in single independent; do
+  for baseline in 0 1; do
+    MONDEK_BURST_RUNNERS=$layout MONDEK_BURST_BASELINE=$baseline \
+      mix test test/mondek/notification_collection_test.exs --only burst_profile --seed 51201 \
+      > "$logs/$layout-$baseline.log" 2>&1 || break 2
+  done
+done
+mix run --no-start profiles/notification_burst_gate.exs "$logs"/*.log
+```
+
+Each repetition covers first, last and no blocked owner. Require at least three repetitions per layout with and without dispatch. Keep every observation, including the first after startup. Compute nearest-rank p95 from the underlying observations in each cell. Do not average percentiles.
+
+- For independent installations require scheduled report p95 at most 50 ms in both cells. Review any individual scenario above 50 ms even if the pool passes.
+- For one runner compare upload transaction latency, excluding time waiting to form batches. Require dispatch p95 within 25 ms of baseline. Treat a combined runner and assignment locking query time above 100 ms in any dispatch upload as a review signal. This is a conservative upper bound on lock waits, including other database work.
+- Check worker lock interval p95 against 100 ms separately per layout, phase and outcome. With nine commits, nearest-rank p95 is the maximum. Keep the five-second delivery deadline per scenario.
+
+The observer samples PostgreSQL lock and WAL waits with backend and blocker IDs, plus a separate BEAM heartbeat, at approximately 10 ms intervals. Gaps of 30 ms or more are recorded. The report lists overlapping evidence for slow independent scenarios. A heartbeat gap alone cannot establish that the entire VM paused. Brief waits may be missed. The sampler adds load and runs in baseline and dispatch alike.
+
+#### First corrected comparison at 100 members
+
+All 36 scenarios completed with 99 current reports each. Units are milliseconds. Each cell contains nine scenarios. The independent p95 includes scheduling delay. The single-runner p95 measures the whole upload transaction.
+
+| Layout | Baseline p95 | Dispatch p95 | Dispatch lock queries, maximum per request | Freeze commit p95 | Settlement commit p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Independent, 891 requests per cell | 15 | 20 | 69.0 | 83.5 | 29.5 |
+| Serial, 163 baseline and 162 dispatch uploads | 53 | 62 | 54.9 | 127.3 | 55.7 |
+
+Independent scenario p95 never exceeded 26 ms. Serial upload p95 rose 9 ms. Rollback p95 for freeze and settlement was 4.6 and 2.2 ms across 34 and 13 independent attempts, and 3.6 and 1.6 ms across 27 and 24 serial attempts.
+
+**The worker gate remains open.** Serial run 2 with no deliberately blocked owner took 127.312 ms from the owner query through freeze commit. Its 35 queries accounted for 99.771 ms. The sampler saw one transaction ID wait and no WAL or heartbeat stall. This does not identify which part of the freeze was slow. The other eight serial freezes took 61.8–70.8 ms. Retain the miss. Before cutover, collect per-statement timing by ordinal with worker phase boundaries on the same timeline as wait samples and repeat a predeclared larger cohort. At least 21 freezes per layout (seven repetitions) let nearest-rank p95 distinguish a single outlier from repeated misses. Keep the 100-member cap and the 100 ms limit.
