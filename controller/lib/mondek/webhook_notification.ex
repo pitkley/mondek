@@ -328,7 +328,9 @@ defmodule Mondek.WebhookNotification do
 
   def available?(occurrence), do: not is_nil(destination(occurrence))
 
-  def deliver(occurrence) do
+  def deliver(occurrence), do: deliver(occurrence, :ordinary)
+
+  def deliver(occurrence, mode) do
     envelope = occurrence.payload["webhook_delivery"]
 
     cond do
@@ -336,7 +338,7 @@ defmodule Mondek.WebhookNotification do
         {:error, :webhook_template_failed}
 
       destination = destination(occurrence) ->
-        request(destination, occurrence.id, envelope["body"])
+        request(destination, occurrence.id, envelope["body"], mode)
 
       true ->
         {:error, :webhook_configuration_unavailable}
@@ -357,7 +359,19 @@ defmodule Mondek.WebhookNotification do
     end
   end
 
-  defp request(destination, id, body) do
+  def burst_result(code, headers) do
+    header =
+      Enum.any?(headers, fn {name, _} -> String.downcase(to_string(name)) == "retry-after" end)
+
+    cond do
+      code in 200..299 -> :accepted
+      code in [502, 503, 504] and not header -> :transient
+      code in [429, 503] or header -> {:failed, retry_after(headers)}
+      true -> {:failed, 30}
+    end
+  end
+
+  defp request(destination, id, body, mode) do
     task =
       Task.async(fn ->
         Process.flag(:max_heap_size, %{
@@ -369,6 +383,13 @@ defmodule Mondek.WebhookNotification do
 
         try do
           case Mondek.WebhookHTTP.post(destination, id, body) do
+            {:ok, code, headers} when mode == :burst ->
+              burst_result(code, headers)
+
+            {:error, reason}
+            when mode == :burst and reason in [:transient_connection, :completed_timeout] ->
+              :transient
+
             {:ok, code, response_headers} when code in [429, 503] ->
               {:error, {:webhook_retry_after, code, retry_after(response_headers)}}
 
@@ -385,6 +406,7 @@ defmodule Mondek.WebhookNotification do
 
     case Task.yield(task, destination.timeout_ms) || Task.shutdown(task, :brutal_kill) do
       {:ok, result} -> result
+      nil when mode == :burst -> :transient
       _ -> {:error, :webhook_timeout_or_ambiguous}
     end
   end

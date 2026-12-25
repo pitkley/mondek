@@ -1,7 +1,7 @@
 # Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationBurst do
-  @moduledoc "First admission of a sealed Routine failure set. No transport inside transactions."
+  @moduledoc "Atomic admission and settlement of sealed Routine notifications. No transport inside transactions."
   import Ecto.Query
 
   alias Mondek.{
@@ -19,7 +19,8 @@ defmodule Mondek.NotificationBurst do
   def admit(
         %Oban.Job{id: job, args: %{"burst_id" => id, "generation" => gen}} = execution,
         backoff_us \\ 0,
-        byte_limit \\ 262_144
+        byte_limit \\ 262_144,
+        stop \\ :infinity
       ) do
     key = dump(id)
 
@@ -53,6 +54,7 @@ defmodule Mondek.NotificationBurst do
           gen: gen,
           job: job,
           execution: execution,
+          stop: stop,
           rows: rows,
           records: records,
           prepared: prepared,
@@ -89,46 +91,40 @@ defmodule Mondek.NotificationBurst do
         else: reraise(e, __STACKTRACE__)
   end
 
-  # Raw projection bytes are also the exact application bytes on the JSON
-  # transport. Template and mail formatting belong to renderer qualification.
   defp prepare_message(id, [first | _] = rows, limit) do
-    if first.payload["webhook_delivery"] && is_nil(first.payload["webhook_delivery"]["template"]) do
-      bodies = Enum.map(rows, & &1.projection["body"])
+    direction =
+      if first.projection["purpose"] == "closure",
+        do: first.projection["boundary"],
+        else: "failure"
 
-      encode = fn members ->
-        NotificationProjection.body(%{
-          "version" => 1,
-          "id" => id,
-          "kind" => "routine_burst",
-          "direction" => "failure",
-          "members" => members,
-          "count" => length(members)
-        })
-      end
-
-      case fit(bodies, encode, limit) do
-        :direct ->
-          :direct
-
-        {items, bytes} ->
-          encoded = put_in(first.payload["webhook_delivery"]["body"], bytes)
-
-          {length(items), bytes,
-           %{encoded | id: id, payload: Map.put(encoded.payload, "occurrence_id", id)}}
-      end
-    else
-      :unsupported
-    end
+    target = %{first | id: id, payload: Map.put(first.payload, "occurrence_id", id)}
+    fit(target, Enum.map(rows, & &1.projection["body"]), direction, limit)
   end
 
-  defp fit([_], _, _), do: :direct
+  defp fit(_, [_], _, _), do: :direct
 
-  defp fit(items, encode, limit) do
-    bytes = encode.(items)
+  defp fit(target, items, direction, limit) do
+    canonical =
+      NotificationProjection.body(%{
+        "version" => 1,
+        "id" => target.id,
+        "kind" => "routine_burst",
+        "direction" => direction,
+        "members" => items,
+        "count" => length(items)
+      })
 
-    if byte_size(bytes) <= limit,
-      do: {items, bytes},
-      else: fit(Enum.drop(items, -1), encode, limit)
+    with true <- byte_size(canonical) <= limit,
+         {:ok, encoded} <- Mondek.NotificationDelivery.render_group(target, canonical),
+         bytes =
+           get_in(encoded.payload, ["email", "message"]) ||
+             get_in(encoded.payload, ["webhook_delivery", "body"]),
+         true <- byte_size(bytes) <= limit do
+      {length(items), bytes, encoded}
+    else
+      {:error, why} when why != :projection_too_large -> :unsupported
+      _ -> fit(target, Enum.drop(items, -1), direction, limit)
+    end
   end
 
   defp lock_window!(s) do
@@ -235,7 +231,8 @@ defmodule Mondek.NotificationBurst do
         {count, bytes, encoded} = s.message
         {included, overflow} = Enum.split(raw, count)
         if overflow != [], do: split!(s.key, overflow)
-        persist!(s, included, bytes, checks[hd(ids)].at)
+        if System.monotonic_time(:millisecond) >= s.stop, do: Repo.rollback(:timeout)
+        persist!(s, included, bytes, Mondek.NotificationScheduler.now())
         {:send, encoded}
     end
   end
@@ -290,12 +287,24 @@ defmodule Mondek.NotificationBurst do
       [s.key, s.gen, s.job, bytes, :crypto.hash(:sha256, bytes), at]
     )
 
+    debit!(s.key, ids, at, 1)
+
+    Repo.query!(
+      "UPDATE notification_window_members SET frozen=true,due_at=NULL WHERE occurrence_id=ANY($1)",
+      [ids]
+    )
+
+    Repo.query!("UPDATE occurrences SET status='delivering' WHERE id=ANY($1)", [ids])
+    Repo.query!("UPDATE occurrences SET collection_dirty=false WHERE id=ANY($1)", [ids])
+  end
+
+  defp debit!(key, ids, at, number) do
     n = length(ids)
 
     ^n =
       Repo.query!(
-        "UPDATE correlation_credits SET spent=spent+1 WHERE occurrence_id=ANY($1) AND epoch=1 AND spent=0 AND \"limit\">=2",
-        [ids]
+        "UPDATE correlation_credits SET spent=spent+1 WHERE occurrence_id=ANY($1) AND epoch=1 AND spent=$2 AND \"limit\">=spent+2",
+        [ids, number - 1]
       ).num_rows
 
     attempts = Enum.map(ids, fn _ -> Ecto.UUID.bingenerate() end)
@@ -306,23 +315,92 @@ defmodule Mondek.NotificationBurst do
     )
 
     Repo.query!(
-      "INSERT INTO notification_burst_links SELECT $1,pos-1,a FROM unnest($2::uuid[]) WITH ORDINALITY AS u(a,pos)",
-      [s.key, attempts]
+      "INSERT INTO notification_burst_links(burst_id,position,attempt_id,call_number) SELECT $1,pos-1,a,$3 FROM unnest($2::uuid[]) WITH ORDINALITY AS u(a,pos)",
+      [key, attempts, number]
     )
 
     ^n =
       Repo.query!("UPDATE notification_claims SET kind='burst',claimant=$1 WHERE token=ANY($2)", [
-        s.key,
+        key,
         attempts
       ]).num_rows
+  end
 
-    Repo.query!(
-      "UPDATE notification_window_members SET frozen=true,due_at=NULL WHERE occurrence_id=ANY($1)",
-      [ids]
-    )
+  def retry(key, job, encoded, stop) do
+    ids =
+      Repo.query!(
+        "SELECT a.occurrence_id FROM notification_burst_links l JOIN attempts a ON a.id=l.attempt_id WHERE burst_id=$1 AND call_number=1 ORDER BY position",
+        [key]
+      ).rows
+      |> List.flatten()
 
-    Repo.query!("UPDATE occurrences SET status='delivering' WHERE id=ANY($1)", [ids])
-    Repo.query!("UPDATE occurrences SET collection_dirty=false WHERE id=ANY($1)", [ids])
+    prepared = Checks.prepare(Enum.map(ids, &Ecto.UUID.load!/1))
+
+    transact(fn ->
+      {selected, locks, deadline} = Checks.lock_subset!(prepared)
+      if length(selected.rows) != length(ids) or ids == [], do: Repo.rollback(:busy)
+      Checks.budget!(deadline)
+      Repo.query!("SELECT id FROM notification_windows WHERE id=$1 FOR UPDATE", [key])
+      Checks.budget!(deadline)
+
+      tokens =
+        Repo.query!(
+          """
+          SELECT c.token FROM notification_claims c JOIN correlation_credits cr USING(occurrence_id)
+            WHERE c.kind='burst' AND c.claimant=$1 AND c.occurrence_id=ANY($2)
+              AND cr.spent=1 AND cr.epoch=1 AND cr."limit">=3
+            ORDER BY c.obligation_id FOR UPDATE
+          """,
+          [key, ids]
+        ).rows
+        |> List.flatten()
+
+      if length(tokens) != length(ids), do: Repo.rollback(:credit)
+      Checks.budget!(deadline)
+      unless Mondek.NotificationPolicy.live?(), do: Repo.rollback(:inactive_route)
+      checks = Checks.evaluate!(selected, locks, deadline, true)
+
+      unless length(checks) == length(ids) and
+               Enum.all?(checks, fn c ->
+                 c.row.status == "delivering" and c.result == {:ok, c.row.projection} and
+                   Mondek.NotificationPolicy.live?(c.row.projection["revision"]) and
+                   NotificationProjection.matches?(
+                     c.row.projection["manifest"],
+                     c.row.projection["body"]
+                   )
+               end),
+             do: Repo.rollback(:changed)
+
+      bytes =
+        get_in(encoded.payload, ["email", "message"]) ||
+          get_in(encoded.payload, ["webhook_delivery", "body"])
+
+      if System.monotonic_time(:millisecond) >= stop, do: Repo.rollback(:timeout)
+
+      case Repo.query!(
+             """
+               UPDATE notification_bursts SET retry_id=gen_random_uuid(),retried_at=statement_timestamp(),receipt=NULL
+               WHERE id=$1 AND job_id=$2 AND body=$3 AND retry_at<=statement_timestamp()
+               AND admitted_at+interval '30 seconds'>statement_timestamp() AND retry_id IS NULL
+               AND settled_at IS NULL AND receipt='failed'
+               AND EXISTS(SELECT FROM oban_jobs WHERE id=$2 AND state=$4 AND attempted_at IS NOT DISTINCT FROM $5 AND args=$6 AND queue=$7 FOR SHARE)
+               RETURNING retried_at
+             """,
+             [key, job.id, bytes, job.state, job.attempted_at, job.args, job.queue]
+           ).rows do
+        [[at]] ->
+          Repo.query!(
+            "UPDATE attempts SET status='failed_or_ambiguous',finished_at=$2 WHERE id=ANY($1) AND status='started'",
+            [tokens, at]
+          )
+
+          debit!(key, ids, at, 2)
+          :send
+
+        _ ->
+          Repo.rollback(:fenced)
+      end
+    end)
   end
 
   # Record the receiver outcome first. Finalization can be retried under
@@ -359,7 +437,8 @@ defmodule Mondek.NotificationBurst do
       Checks.budget!(deadline)
 
       case Repo.query!(
-             "SELECT receipt,admitted_at+interval '60 seconds'<=statement_timestamp(),settled_at FROM notification_bursts WHERE id=$1 FOR UPDATE",
+             "SELECT receipt,coalesce(retried_at,admitted_at)+interval '60 seconds'<=statement_timestamp()
+             AND (receipt IS NOT NULL OR NOT EXISTS(SELECT FROM oban_jobs j WHERE j.id=job_id AND j.state='executing' AND j.attempted_at<=coalesce(retried_at,admitted_at))),settled_at FROM notification_bursts WHERE id=$1 FOR UPDATE",
              [key]
            ).rows do
         [[_, _, t]] when not is_nil(t) ->
@@ -407,8 +486,17 @@ defmodule Mondek.NotificationBurst do
           )
 
           Repo.query!(
-            "UPDATE oban_jobs SET state=$2,scheduled_at=statement_timestamp() WHERE id IN (SELECT job_id FROM notification_window_members WHERE window_id=$1 AND frozen) AND state='scheduled'",
-            [key, if(success, do: "completed", else: "available")]
+            """
+            UPDATE oban_jobs j SET
+              state=CASE WHEN $2 THEN 'completed'::oban_job_state
+                         WHEN b.fallback_at>statement_timestamp() THEN 'scheduled'::oban_job_state
+                         ELSE 'available'::oban_job_state END,
+              scheduled_at=greatest(statement_timestamp(),b.fallback_at)
+            FROM notification_bursts b WHERE b.id=$1 AND j.id IN
+              (SELECT job_id FROM notification_window_members WHERE window_id=$1 AND frozen)
+              AND j.state='scheduled'
+            """,
+            [key, success]
           )
 
           Repo.query!(

@@ -1275,6 +1275,8 @@ defmodule Mondek.NotificationQualification do
             "exact_case_eligible" => false
           })
 
+        terminal = Mondek.NotificationBurstOrigins.inherit(terminal, versions)
+
         target = %{
           payload: Map.take(o.payload, ~w(webhook_delivery email)),
           destination: o.destination
@@ -1493,10 +1495,18 @@ defmodule Mondek.NotificationQualification do
 
     result =
       cond do
-        o.status == "expired" -> :expired
-        o.status != "pending" -> :ended
-        NotificationDelivery.expired?(o, c.at) -> :expired
-        true -> eligible_candidate(c)
+        o.status == "expired" ->
+          :expired
+
+        o.status != "pending" and
+            not (Map.get(c, :burst_retry, false) and o.status == "delivering") ->
+          :ended
+
+        NotificationDelivery.expired?(o, c.at) ->
+          :expired
+
+        true ->
+          eligible_candidate(c)
       end
 
     %{result: result, gates: c.gates, row: o, at: c.at}
@@ -1511,8 +1521,14 @@ defmodule Mondek.NotificationQualification do
       not NotificationObligation.current?(o) or o.status in ~w(superseded suppressed) ->
         :ended
 
+      Mondek.NotificationBurstOrigins.busy?(o.projection) ->
+        :busy
+
       o.status == "delivered" or accepted?(o) ->
         :delivered
+
+      (seconds = Mondek.NotificationBurstOrigins.wait(o)) > 0 ->
+        {:wait, seconds}
 
       o.status == "expired" ->
         :expired
@@ -1731,7 +1747,11 @@ defmodule Mondek.NotificationQualification do
                 where:
                   newer.occurrence_id == ^a.occurrence_id and newer.started_at > ^a.started_at
             ) ->
-          Monitoring.change(current, %{status: "retrying"})
+          if current.projection["batch"] && accepted?(current) do
+            Monitoring.change(current, %{status: "delivered", delivered_at: c.at})
+          else
+            Monitoring.change(current, %{status: "retrying"})
+          end
 
         true ->
           :recorded
