@@ -6,6 +6,10 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Routine notification receipts
+
+Migration `20261230010000` extends the isolated Routine batching tables with a second call identity, receiver delay, duplicate indicator and bounded cleanup index. Existing links remain call one. Stop old workers before applying migrations. Restore a matching database backup for binary rollback once a second call has been recorded. The migration does not enable live batching or send notifications.
+
 ## Controller readiness
 
 After 0.0.17, `/health` checks database access and the controller’s active notification generation. It can wait briefly for a pool connection. The generation query has a one-second timeout with no checkout retries, and the entire database probe has a 1.5-second limit. It returns HTTP 503 during database outages and after a handover. Use it as a readiness probe. Remove any automatic restart policy tied to this endpoint before upgrading. For process liveness, use the process supervisor or a TCP check on the HTTP listener.
