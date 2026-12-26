@@ -10,6 +10,38 @@ defmodule Mondek.BurstProfileTest do
     assert BurstProfile.p95([127 | List.duplicate(60, 19)]) == 60
   end
 
+  test "statement ordinals reset per transaction and carry no query text" do
+    origin = System.monotonic_time(:millisecond)
+    BurstProfile.start(self(), origin)
+    owner = self()
+    on_exit(fn -> :telemetry.detach({BurstProfile, owner}) end)
+
+    for {phase, outcome} <- [freeze: "rollback", freeze: "commit", settle: "commit"] do
+      :telemetry.execute([:mondek, :burst, :locking], %{at: System.monotonic_time()}, %{
+        phase: phase
+      })
+
+      for query <- ["private SQL", outcome] do
+        :telemetry.execute([:mondek, :repo, :query], %{total_time: 0}, %{
+          query: query,
+          result: {:ok, %Postgrex.Result{connection_id: 42}}
+        })
+      end
+    end
+
+    samples = BurstProfile.finish()
+    assert Enum.map(samples, & &1.outcome) == ["rollback", "commit", "commit"]
+
+    for sample <- samples do
+      assert sample.backend == 42
+      assert [%{ordinal: 1} = first, %{ordinal: 2} = last] = sample.statements
+      assert sample.start_us <= first.end_us and first.end_us <= last.end_us
+      assert abs(sample.start_us + sample.lock_us - last.end_us) <= 1
+    end
+
+    refute Jason.encode!(samples) =~ "private SQL"
+  end
+
   test "one uploader drains ready reports in order, waiting after success" do
     start = System.monotonic_time(:millisecond)
     pending = for id <- 1..33, do: {start, id}

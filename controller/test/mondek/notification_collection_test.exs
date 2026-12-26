@@ -607,7 +607,7 @@ defmodule Mondek.NotificationCollectionTest do
               else
                 samples =
                   Task.async(fn ->
-                    Mondek.BurstProfile.start(parent)
+                    BurstProfile.start(parent, start)
 
                     for _ <- 1..20, reduce: job do
                       :done ->

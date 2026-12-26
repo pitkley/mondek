@@ -209,7 +209,7 @@ These are individual local runs. Keep the 50 ms ingestion p95 target for unrelat
 
 ## Routine batching prototype
 
-The prototype selected 100 members. The [real admission profile](#admission-after-review-6) has yet to qualify any size for rollout. The [local profile](ACCEPTANCE-COVERAGE.md) met the pre-schema limits on Apple silicon with PostgreSQL 18 in Compose and a 12-connection pool. These are single-run engineering measurements. Recheck with the implemented eligibility, ownership, receipt, repair and queue paths before rollout.
+The prototype selected 100 members. The [corrected admission profile](#seven-repetitions-at-100-members) qualified this cap for latency. The other cutover gates still apply. The [local profile](ACCEPTANCE-COVERAGE.md) met the pre-schema limits on Apple silicon with PostgreSQL 18 in Compose and a 12-connection pool. These are single-run engineering measurements. Recheck with the implemented eligibility, ownership, receipt, repair and queue paths before rollout.
 
 The profile rotates 40 CRIT reports/s over the same assignments that a single worker repeatedly locks for simulated raw JSON batches. All 1,200 reports committed as current at the offered rate. Ingestion includes report construction and commit. Scheduled latency starts at the planned arrival, including generator lag. Hold time starts just before requesting owner locks and ends after commit or rollback. Times below are milliseconds.
 
@@ -308,7 +308,7 @@ Review 7 confirmed the old runner-row queue with `pg_blocking_pids`. One request
 Run on an idle host in the controller test environment against an isolated database. Keep the four logs together in a fresh directory. A successful ExUnit run verifies the workload. Only the comparison command evaluates the latency thresholds.
 
 ```sh
-export MIX_ENV=test MONDEK_BURST_PROFILE=1 MONDEK_BURST_RUNS=3 MONDEK_BURST_SIZES=100
+export MIX_ENV=test MONDEK_BURST_PROFILE=1 MONDEK_BURST_RUNS=7 MONDEK_BURST_SIZES=100
 logs=$(mktemp -d)
 for layout in single independent; do
   for baseline in 0 1; do
@@ -320,7 +320,7 @@ done
 mix run --no-start profiles/notification_burst_gate.exs "$logs"/*.log
 ```
 
-Each repetition covers first, last and no blocked owner. Require at least three repetitions per layout with and without dispatch. Keep every observation, including the first after startup. Compute nearest-rank p95 from the underlying observations in each cell. Do not average percentiles.
+Each repetition covers first, last and no blocked owner. The original comparison used three repetitions per layout with and without dispatch. The larger cohort uses seven. Set `MONDEK_BURST_RUNS` for both collection and comparison to check the expected repetitions. Keep every observation, including the first after startup. Compute nearest-rank p95 from the underlying observations in each cell. Do not average percentiles.
 
 - For independent installations require scheduled report p95 at most 50 ms in both cells. Review any individual scenario above 50 ms even if the pool passes.
 - For one runner compare upload transaction latency, excluding time waiting to form batches. Require dispatch p95 within 25 ms of baseline. Treat a combined runner and assignment locking query time above 100 ms in any dispatch upload as a review signal. This is a conservative upper bound on lock waits, including other database work.
@@ -339,4 +339,23 @@ All 36 scenarios completed with 99 current reports each. Units are milliseconds.
 
 Independent scenario p95 never exceeded 26 ms. Serial upload p95 rose 9 ms. Rollback p95 for freeze and settlement was 4.6 and 2.2 ms across 34 and 13 independent attempts, and 3.6 and 1.6 ms across 27 and 24 serial attempts.
 
-**The worker gate remains open.** Serial run 2 with no deliberately blocked owner took 127.312 ms from the owner query through freeze commit. Its 35 queries accounted for 99.771 ms. The sampler saw one transaction ID wait and no WAL or heartbeat stall. This does not identify which part of the freeze was slow. The other eight serial freezes took 61.8–70.8 ms. Retain the miss. Before cutover, collect per-statement timing by ordinal with worker phase boundaries on the same timeline as wait samples and repeat a predeclared larger cohort. At least 21 freezes per layout (seven repetitions) let nearest-rank p95 distinguish a single outlier from repeated misses. Keep the 100-member cap and the 100 ms limit.
+**The first cohort missed the worker limit.** Serial run 2 with no deliberately blocked owner took 127.312 ms from the owner query through freeze commit. Its 35 queries accounted for 99.771 ms. The sampler saw one transaction ID wait and no WAL or heartbeat stall. This does not identify which part of the freeze was slow. The other eight serial freezes took 61.8–70.8 ms. Retain the miss. This prompted a second, predeclared cohort with per-statement timing on the wait sampler timeline. At least 21 freezes per layout (seven repetitions) let nearest-rank p95 distinguish a single outlier from repeated misses. Keep the 100-member cap and the 100 ms limit.
+
+#### Seven repetitions at 100 members
+
+Each group contains 21 scenarios, seven per owner position. The cohort was specified before measurement and is evaluated separately from the original nine scenarios. The second-highest of 21 successful freezes is nearest-rank p95. All thresholds are unchanged.
+
+Each worker interval in `Burst reports` now records the PostgreSQL backend ID and the start offset in microseconds from the scenario origin. Its statements have a one-based ordinal, completion offset and Ecto total, queue and decode times in microseconds. The comparison prints the three longest statements and the largest gap before a statement for the longest successful freeze in each dispatch group and for intervals over 100 ms. Gaps include application work, scheduling and instrumentation. Wait samples use milliseconds from the same origin. Matching the backend distinguishes a worker waiting from a worker blocking another session. No statement text, parameters or results are stored.
+
+**The corrected latency gate passed at 100 members.** All 84 scenarios completed. Each group admitted 2,079 current reports at an offered rate of 40/s. No report was dropped. All 42 dispatches delivered the expected member count within 961 ms including settlement. Times below are milliseconds.
+
+| Layout | Baseline p95 | Dispatch p95 | Max dispatch locking queries per request | Freeze commit p95 | Max freeze | Settlement commit p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Independent, 2,079 requests per group | 15 | 20 | 63.7 | 65.0 | 70.0 | 24.5 |
+| Serial, 378 uploads per group | 54 | 64 | 72.7 | 76.6 | 77.8 | 32.7 |
+
+For independent runners, freeze and settlement rollback p95 was 5.1 and 1.6 ms over 61 and 30 rollbacks. For serial uploads it was 4.2 and 1.3 ms over 54 and 57 rollbacks. Each successful freeze used 35 statements. Statement 32, the credit debit and attempt and link inserts, had the highest median at 10.0 ms independent and 10.2 ms serial. The earlier 127.3 ms freeze did not recur. Its cause remains unknown.
+
+One independent dispatch scenario reached 51 ms scheduled ingestion p95 (repetition 5, first owner busy). The report due at 275 ms took 51 ms, including 38.9 ms on its assignment query. PostgreSQL samples showed the freeze backend blocking other transactions between 290 and 314 ms. Dispatch finished at 361 ms. Four more reports due at 1,075–1,150 ms took 75–140 ms, overlapping a 40 ms heartbeat gap and database sampler gaps of 62 and 47 ms. This later cluster falls outside the worker interval. The evidence supports a scheduling or database stall but cannot isolate its cause. All samples remain in the pooled result.
+
+Each of the four test processes also logged a sandbox connection disconnect for `Mondek.Supervisor` at its 120-second ownership timeout. The independent dispatch disconnect appeared in the log for repetition 5 with the last owner busy, a different scenario from the 51 ms observation. No scenario failed or required a rerun. These local measurements exclude HTTP and do not replace the live queue, capacity, UI or upgrade rehearsals. Live apply remains disabled.
