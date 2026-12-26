@@ -5,9 +5,12 @@
 # --outage routine|immediate|changing|coverage|healthy|double 10|40 for a 5,000-output loss and dispatch timings,
 # --urgent-loss 10|40 during a 5,000-interruption outage with Routine workers,
 # --groups [5000|retry] for receiver counts across opening and withdrawal,
+# --windows on|off|live HOSTS, --windows fence 2 or --windows plans for Routine windows,
 # --stage for a 5,000-interruption two-destination staging probe, or
 # --held 0|100|400 for a new page alongside acknowledged Immediate messages.
 Code.require_file("notification_ingestion.exs", __DIR__)
+Code.require_file("notification_windows.exs", __DIR__)
+Code.require_file("notification_window_plans.exs", __DIR__)
 
 defmodule NotificationRoutedProfile do
   @moduledoc """
@@ -47,6 +50,10 @@ defmodule NotificationRoutedProfile do
     {:ok, body, conn} = Plug.Conn.read_body(conn)
     [id] = Plug.Conn.get_req_header(conn, "x-mondek-occurrence")
     doc = Jason.decode!(body)
+
+    if hd(System.argv()) == "--windows" do
+      send(owner, {:payload, id, doc})
+    end
 
     if hd(System.argv()) == "--groups" do
       members = Map.get(doc, "members", [doc])
@@ -135,6 +142,18 @@ defmodule NotificationRoutedProfile do
 
       result =
         case System.argv() do
+          ["--windows", "plans"] ->
+            NotificationWindowPlans.run()
+
+          ["--windows", "live", hosts, "3"] ->
+            NotificationWindowsProfile.run("live", String.to_integer(hosts), &workers/2, nil)
+
+          ["--windows", mode, hosts]
+          when mode in ["on", "off", "live", "fence", "page-on", "page-off"] ->
+            NotificationWindowsProfile.run(mode, String.to_integer(hosts), &workers/2, fn ->
+              {probe("10000000-0000-4000-8000-000000000001", "capacity", "/sink"), locked_probe()}
+            end)
+
           ["--held", count] when count in ["0", "100", "400"] ->
             held(String.to_integer(count))
 
@@ -314,7 +333,7 @@ defmodule NotificationRoutedProfile do
         name: ProfileWorkers,
         queues: [
           notifications: 4,
-          notification_staging: 2,
+          notification_staging: NotificationWindowsProfile.staging_workers(),
           monitoring_staging: 1,
           monitoring_staging_immediate: 1,
           notification_comparisons: 2,
@@ -338,6 +357,7 @@ defmodule NotificationRoutedProfile do
     opts =
       if hd(System.argv()) in [
            "--locks",
+           "--windows",
            "--held",
            "--stage",
            "--groups",
@@ -1211,9 +1231,14 @@ defmodule NotificationRoutedProfile do
         """
         SELECT extract(epoch FROM (s.attempted_at-s.inserted_at))::float8*1000,
           extract(epoch FROM (j.attempted_at-j.inserted_at))::float8*1000
-        FROM occurrences o JOIN oban_jobs s ON s.args->>'event_id'=o.projection->>'event'
+        FROM occurrences o
+        JOIN LATERAL (
+          SELECT attempted_at,inserted_at FROM oban_jobs
+          WHERE args->>'event_id'=o.projection->>'event' AND worker='Mondek.NotificationStagingWorker'
+          ORDER BY attempted_at,id LIMIT 1
+        ) s ON true
         JOIN oban_jobs j ON j.args->>'occurrence_id'=o.id::text
-        WHERE o.id=$1 AND s.worker='Mondek.NotificationStagingWorker' AND j.worker='Mondek.RoutedNotificationWorker'
+        WHERE o.id=$1 AND j.worker='Mondek.RoutedNotificationWorker'
         """,
         [Ecto.UUID.dump!(id)]
       ).rows
