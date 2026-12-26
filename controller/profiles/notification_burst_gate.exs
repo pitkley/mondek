@@ -33,7 +33,11 @@ defmodule NotificationBurstGate do
   defp compare({size, rows}) do
     groups = Enum.group_by(rows, &{&1["layout"], &1["dispatch"]})
     runs = rows |> Enum.map(& &1["run"]) |> Enum.uniq()
-    expected = for run <- runs, owner <- [0, -1, "none"], do: {run, owner}
+
+    repetitions =
+      String.to_integer(System.get_env("MONDEK_BURST_RUNS", Integer.to_string(length(runs))))
+
+    expected = for run <- 1..repetitions, owner <- [0, -1, "none"], do: {run, owner}
     if length(runs) < 3 or map_size(groups) != 4, do: raise("need nine runs per cell at #{size}")
 
     cells =
@@ -84,6 +88,14 @@ defmodule NotificationBurstGate do
       "#{label} #{length(reports)} requests, pooled p95 #{latency} ms, max locking queries #{max_lock / 1000} ms"
     )
 
+    longest_freeze =
+      for row <- rows,
+          sample <- row["timings"],
+          sample["phase"] == "freeze" and sample["outcome"] in ["commit", "COMMIT"],
+          reduce: 0 do
+        duration -> max(duration, sample["lock_us"])
+      end
+
     for row <- rows do
       value = p95(Enum.map(row["reports"], & &1["latency_ms"]))
 
@@ -104,9 +116,11 @@ defmodule NotificationBurstGate do
         IO.puts("    overlapping samples (review required) #{detail}")
       end
 
-      for sample <- row["timings"], sample["lock_us"] > 100_000 do
-        IO.puts("    slow worker interval #{inspect(sample)}")
-        IO.puts("    scenario observations #{inspect(row["observations"])}")
+      for sample <- row["timings"],
+          sample["lock_us"] > 100_000 or
+            (sample["phase"] == "freeze" and sample["lock_us"] == longest_freeze) do
+        IO.puts("    worker interval #{inspect(Map.drop(sample, ["statements"]))}")
+        explain(sample, row["observations"])
       end
     end
 
@@ -120,6 +134,38 @@ defmodule NotificationBurstGate do
 
     %{latency: latency, max_lock: max_lock, locks: locks}
   end
+
+  # A wait can concern another backend even if its timestamp overlaps the worker.
+  defp explain(%{"statements" => statements, "start_us" => start, "backend" => pid}, observations) do
+    finish = List.last(statements)["end_us"]
+    queries = Enum.sort_by(statements, & &1["total_us"], :desc) |> Enum.take(3)
+    IO.puts("    longest statements (us) #{inspect(queries)}")
+
+    {gaps, _} =
+      Enum.map_reduce(statements, start, fn query, previous ->
+        gap = query["end_us"] - query["total_us"] - previous
+        {{gap, query["ordinal"]}, query["end_us"]}
+      end)
+
+    {gap, ordinal} = Enum.max(gaps)
+    IO.puts("    largest gap #{gap} us before statement #{ordinal}")
+
+    for [at, kind, value] <- observations do
+      if kind == "waits" do
+        for [waiter, event, blockers] <- value,
+            waiter == pid or pid in blockers,
+            at * 1000 <= finish and (at + 1) * 1000 >= start do
+          role = if waiter == pid, do: "waiting", else: "blocking"
+          IO.puts("    #{at} ms worker #{role} (#{event})")
+        end
+      else
+        if at * 1000 >= start and (at - value) * 1000 <= finish,
+          do: IO.puts("    #{kind} gap #{value} ms ending at #{at} ms")
+      end
+    end
+  end
+
+  defp explain(_, observations), do: IO.puts("    scenario observations #{inspect(observations)}")
 end
 
 NotificationBurstGate.run(System.argv())

@@ -117,7 +117,9 @@ defmodule Mondek.BurstProfile do
     end
   end
 
-  def start(owner) do
+  def start(owner, start_ms) do
+    Process.put(:burst_origin, System.convert_time_unit(start_ms, :millisecond, :native))
+
     :ok =
       :telemetry.attach_many(
         {__MODULE__, owner},
@@ -132,19 +134,35 @@ defmodule Mondek.BurstProfile do
   def measure(_, _, _, pid) when pid != self(), do: :ok
 
   def measure([:mondek, :burst, :locking], %{at: at}, %{phase: phase}, _) do
-    Process.put(:burst_measure, {phase, at, 0, 0})
+    Process.put(:burst_measure, {phase, at, 0, 0, [], nil})
   end
 
   def measure(_, m, meta, _) do
     if state = Process.get(:burst_measure) do
-      {phase, at, n, q} = state
+      finished = System.monotonic_time()
+      {phase, at, n, q, statements, backend} = state
+      origin = Process.get(:burst_origin)
+      backend = backend || backend_pid(meta.result)
       q = q + m.total_time
 
+      statement = %{
+        ordinal: n + 1,
+        end_us: us(finished - origin),
+        total_us: us(m.total_time),
+        queue_us: us(Map.get(m, :queue_time, 0)),
+        decode_us: us(Map.get(m, :decode_time, 0))
+      }
+
+      statements = [statement | statements]
+
       if meta.query in ["commit", "rollback", "COMMIT", "ROLLBACK"] do
-        elapsed = System.monotonic_time() - at
+        elapsed = finished - at
 
         sample = %{
           phase: phase,
+          start_us: us(at - origin),
+          backend: backend,
+          statements: Enum.reverse(statements),
           outcome: meta.query,
           queries: n + 1,
           lock_us: us(elapsed),
@@ -155,16 +173,18 @@ defmodule Mondek.BurstProfile do
         Process.put(:burst_samples, [sample | Process.get(:burst_samples)])
         Process.delete(:burst_measure)
       else
-        Process.put(:burst_measure, {phase, at, n + 1, q})
+        Process.put(:burst_measure, {phase, at, n + 1, q, statements, backend})
       end
     end
   end
+
+  defp backend_pid({:ok, %Postgrex.Result{connection_id: pid}}), do: pid
+  defp backend_pid(_), do: nil
 
   defp us(t), do: System.convert_time_unit(t, :native, :microsecond)
 
   def finish do
     samples = Process.delete(:burst_samples) |> Enum.reverse()
-    IO.puts("Burst timings " <> Jason.encode!(samples))
 
     for phase <- [:freeze, :settle] do
       true = Enum.any?(samples, &(&1.phase == phase and &1.outcome in ["commit", "COMMIT"]))
