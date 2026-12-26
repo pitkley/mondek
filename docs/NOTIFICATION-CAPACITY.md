@@ -359,3 +359,58 @@ For independent runners, freeze and settlement rollback p95 was 5.1 and 1.6 ms o
 One independent dispatch scenario reached 51 ms scheduled ingestion p95 (repetition 5, first owner busy). The report due at 275 ms took 51 ms, including 38.9 ms on its assignment query. PostgreSQL samples showed the freeze backend blocking other transactions between 290 and 314 ms. Dispatch finished at 361 ms. Four more reports due at 1,075–1,150 ms took 75–140 ms, overlapping a 40 ms heartbeat gap and database sampler gaps of 62 and 47 ms. This later cluster falls outside the worker interval. The evidence supports a scheduling or database stall but cannot isolate its cause. All samples remain in the pooled result.
 
 Each of the four test processes also logged a sandbox connection disconnect for `Mondek.Supervisor` at its 120-second ownership timeout. The independent dispatch disconnect appeared in the log for repetition 5 with the last owner busy, a different scenario from the 51 ms observation. No scenario failed or required a rerun. These local measurements exclude HTTP and do not replace the live queue, capacity, UI or upgrade rehearsals. Live apply remains disabled.
+
+### Routine window capacity rehearsal
+
+The [routed profile commands](ACCEPTANCE-COVERAGE.md) run in a fresh test database with a 12-connection pool, a named Oban instance, the notification scheduler and loopback HTTP. Each of 100 hosts has ten Routine WARN messages at a single destination. The fixture uses 1,000 distinct target mappings on one installation. It pins a test policy directly in the disposable database. Live policy apply remains disabled. The two Routine delivery slots at the destination are separate from its reserved Immediate slot and from the staging queue.
+
+#### Already staged backlog
+
+For `off` and `on`, the profile prepares the reports and stages the obligations before releasing delivery. In the batched case it aligns candidate eligibility and deadlines at release. The first two Routine requests occupy both slots for ten seconds. An unrelated CRIT goes to the same receiver. Another goes to a peer while three Routine transaction permits are occupied by case-lock contenders. Arrival times use the controller's monotonic clock, including ingestion for each Immediate call. These are individual runs.
+
+| Measurement | Off | On |
+| --- | ---: | ---: |
+| Input preparation including staging | 33.00 s | 33.15 s |
+| Routine calls | 1,000 | 100 |
+| First Routine call from release | 0.20 s | 31.08 s |
+| Last Routine call from release | 52.38 s | 44.68 s |
+| Immediate at busy receiver | 146.5 ms | 192.0 ms |
+| Immediate during case contention | 160.3 ms | 103.9 ms |
+| Pool checkout p95 | 0.80 ms | 0.69 ms |
+| Lock or statement timeouts | 0 | 0 |
+
+All 1,000 staged members joined within 4.31 seconds. Each summary held ten members. Maximum close-to-admission was 14.68 seconds, including the receiver backlog. Maximum closer job selection lag was 11.09 seconds and maximum receipt-to-settlement was 26.2 ms. Both Immediate measurements stayed below the 250 ms target. The pair does not establish a bound on the latency difference. All Routine bodies matched the projections. The profile checks delivered status, accepted attempt counts, credit expenditure, claim release and parked job completion.
+
+#### Including staging
+
+The `live` mode ingests the reports, then aligns the captured events to one eligibility time before starting workers. It leaves the entire staging queue in the timed path and uses a healthy receiver. The 30-second budget includes queueing, staging, collection and scheduler delay. A late candidate goes direct. A timely singleton can also go direct. Job selection uses database timestamps and may reflect a later attempt when Oban retries.
+
+| Staging workers | Input preparation | Latest staging | Latest successful join | Missed joins | Direct calls | Total calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2, initial | 14.80 s | Unmeasured | 29.96 s | 9 | 10 | 109 |
+| 3, trial | 14.47 s | 25.44 s | 25.51 s | 0 | 0 | 100 |
+| 2, concurrent fault test | 15.90 s | 32.53 s | 29.99 s | 74 | 74 | 167 |
+| 2, heavy host load | 94.68 s | 80.08 s | 17.92 s | 914 | 914 | 923 |
+| 3, after load subsided | 14.70 s | 23.19 s | 23.29 s | 0 | 0 | 100 |
+| 2, quiet repeat | 14.51 s | 28.03 s | 28.11 s | 0 | 0 | 100 |
+
+**The default staging capacity did not reliably meet the deadline.** Staging time is sampled on member insertion, before the transaction commits. Of the 74 missed joins in the concurrent run, 72 had already missed the deadline by insertion. Of the 914 misses under heavy load, 865 were already late. In the latter run pool checkout p95 rose to 3.75 ms and there were 48 lock or statement timeouts. All 1,000 messages still arrived. The latest successful join excludes late candidates, so it can decrease under extreme load. The load varied substantially between runs. Three staging workers passed both trials but were not tested under equivalent heavy load. Keep the 30-second budget and production worker counts unchanged pending further review.
+
+#### Two-slot recovery and history
+
+With two real Routine slots and one-second windows, the profile holds a ten-member opening at the receiver, lets a second opening finish and recovers one member of the first. The spare slot has to select and defer its closure without making an attempt. The test kills the first Oban executor before it can record the response. The profile uses the real 60-second abandonment interval. Repair completed at 61.059 seconds and the recovery attempt started at 61.063 seconds from admission. The receiver got nine distinct fallback calls and one closure. No claims remained.
+
+The plans mode uses temporary tables with the migrated indexes, 100,000 settled windows and members, and 20 active rows. It captures the actual collector discovery statements and runs `EXPLAIN (ANALYZE, BUFFERS)`. Due discovery took 0.101 ms and used the member due and open-window indexes. Repair took 0.064 ms with the partial repair index. Case discovery took 0.160 ms with no active case population. That last result covers idle discovery only. It does not characterize busy case joins.
+
+#### Immediate health page during staging
+
+**The 250 ms Immediate target failed with batching both off and on.** In each run the profile counted 1,000 available Routine staging jobs, then submitted a new CRIT for a separate assignment on the same runner. The receiver responded immediately. Timing starts at committed eligibility and ends at HTTP arrival. The staging lag uses the first staging job selection for the page event. Timestamps from different clocks can differ slightly.
+
+| Mode | First Immediate call | Staging lag | Routine calls | Pool checkout p95 |
+| --- | ---: | ---: | ---: | ---: |
+| `page-off` | 26.952 s | 26.888 s | 1,000 | 0.689 ms |
+| `page-on` | 27.910 s | 27.826 s | 100 | 0.719 ms |
+
+Both runs passed payload, attempt, credit and receipt checks before failing the latency assertion. The batched run joined all 1,000 members within 27.91 seconds. Neither run logged lock or statement timeouts. The difference between two individual runs cannot establish the added cost of batching.
+
+Health events share the same staging queue in `NotificationStagingWorker.enqueue!/1`. A reserved Immediate delivery slot only helps after a job leaves staging. Monitoring loss already selects a separate queue for urgent staging. Review urgency-aware scheduling for health events before rollout. Include replay, changes to routing or controls, multi-recipient events, unresolved urgency and starvation of Routine work. Preserve admission checks and measure ingestion overhead before adopting any new classification on the capture path.
