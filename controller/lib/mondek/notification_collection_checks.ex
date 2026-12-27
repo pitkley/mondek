@@ -14,7 +14,6 @@ defmodule Mondek.NotificationCollectionChecks do
     NotificationActivation,
     NotificationDecisionControls,
     NotificationPolicy,
-    NotificationProject,
     NotificationQualification,
     NotificationRestrictions,
     Occurrence,
@@ -33,10 +32,7 @@ defmodule Mondek.NotificationCollectionChecks do
     revisions = Enum.uniq([active | Enum.map(rows, fn {_, _, p} -> p["revision"] end)])
 
     projects =
-      Map.new(revisions, fn rev ->
-        snapshot = NotificationPolicy.snapshot!(rev)
-        {rev, {snapshot, if(snapshot, do: NotificationProject.compile!(snapshot.manifest))}}
-      end)
+      Map.new(revisions, &{&1, NotificationPolicy.compiled!(&1)})
 
     %{active: active, projects: projects, rows: rows}
   end

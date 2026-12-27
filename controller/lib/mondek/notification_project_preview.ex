@@ -135,10 +135,7 @@ defmodule Mondek.NotificationProjectPreview do
 
       previous =
         if live,
-          do:
-            NotificationProject.compile!(
-              Mondek.NotificationPolicy.snapshot!(inventory.revision).manifest
-            )
+          do: elem(Mondek.NotificationPolicy.compiled!(inventory.revision), 1)
 
       report =
         Map.merge(review, %{

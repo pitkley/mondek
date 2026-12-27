@@ -10,7 +10,6 @@ defmodule Mondek.NotificationStagingWorker do
   alias Mondek.{
     NotificationDecision,
     NotificationPolicy,
-    NotificationProject,
     NotificationQualification,
     NotificationUrgency,
     Repo
@@ -50,7 +49,7 @@ defmodule Mondek.NotificationStagingWorker do
         [id]
       ).rows
 
-    project = NotificationPolicy.snapshot!(revision).manifest |> NotificationProject.compile!()
+    {_, project} = NotificationPolicy.compiled!(revision)
 
     if selector &&
          Enum.any?(NotificationDecision.recipients(project, selector), fn recipient ->
@@ -86,7 +85,8 @@ defmodule Mondek.NotificationStagingWorker do
            "SELECT policy_revision,staging_version,kind FROM notification_decision_work WHERE event_id=$1 AND staging_job=$2",
            [id, job]
          ).rows do
-      [[_, _, "monitoring"]] ->
+      [[revision, _, "monitoring"]] ->
+        Mondek.NotificationPolicyCache.warm!(revision)
         result(NotificationQualification.stage_page(event, job))
 
       [[revision, version, _]] ->
@@ -111,6 +111,7 @@ defmodule Mondek.NotificationStagingWorker do
 
   defp stage(event, revision) do
     if NotificationPolicy.live?(revision) and NotificationPolicy.live?() do
+      Mondek.NotificationPolicyCache.warm!(revision)
       result(NotificationQualification.stage(event))
     else
       :ok

@@ -59,6 +59,67 @@ defmodule Mondek.NotificationPolicyTest do
     preview
   end
 
+  test "transaction misses stay private and warm hits need no manifest query" do
+    project = manifest()
+
+    assert {:error, :undo} =
+             Repo.transaction(fn ->
+               insert_snapshot(1, project)
+               assert {_, %{operator: %{"recipient" => "ops"}}} = NotificationPolicy.compiled!(1)
+               Repo.rollback(:undo)
+             end)
+
+    replacement = manifest("second")
+    insert_snapshot(1, replacement)
+    expected = {%{revision: 1, endpoints: %{}}, Mondek.NotificationProject.compile!(replacement)}
+    assert NotificationPolicy.compiled!(1) == expected
+    # A missing relation would make any fallback SELECT fail.
+    assert {:error, :undo} =
+             Repo.transaction(fn ->
+               Repo.query!("ALTER TABLE notification_policy_snapshots RENAME TO hidden_snapshots")
+               assert NotificationPolicy.compiled!(1) == expected
+               Repo.rollback(:undo)
+             end)
+  end
+
+  test "concurrent fills, removal, reactivation, eviction and fixture reuse" do
+    cache = Mondek.NotificationPolicyCache
+    insert_snapshot(1, manifest())
+    pinned = {%{revision: 1, endpoints: %{}}, Mondek.NotificationProject.compile!(manifest())}
+    tasks = for _ <- 1..8, do: Task.async(fn -> NotificationPolicy.compiled!(1) end)
+    assert Task.await_many(tasks) == List.duplicate(pinned, 8)
+    insert_snapshot(2, nil)
+    assert {nil, nil} = NotificationPolicy.compiled!(2)
+
+    for rev <- 3..7 do
+      insert_snapshot(rev, manifest("new"))
+      assert {_, %{operator: %{"recipient" => "new"}}} = NotificationPolicy.compiled!(rev)
+    end
+
+    assert :ets.info(cache, :size) == 4
+    refute :ets.member(cache, {Process.whereis(Repo), 1})
+    assert NotificationPolicy.compiled!(1) == pinned
+    :ok = Supervisor.terminate_child(Mondek.Supervisor, cache)
+
+    try do
+      assert NotificationPolicy.compiled!(1) == pinned
+    after
+      {:ok, _} = Supervisor.restart_child(Mondek.Supervisor, cache)
+    end
+
+    assert NotificationPolicy.compiled!(1) == pinned
+    NotificationPolicyFixture.reset!()
+    insert_snapshot(1, nil)
+    assert {nil, nil} = NotificationPolicy.compiled!(1)
+  end
+
+  defp insert_snapshot(revision, manifest) do
+    Repo.query!(
+      "INSERT INTO notification_policy_snapshots(revision, manifest, actor) VALUES ($1,$2,'test')",
+      [revision, manifest]
+    )
+  end
+
   test "batch review binds host mapping and is comparison-only" do
     connect()
 

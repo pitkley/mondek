@@ -23,7 +23,6 @@ defmodule Mondek.NotificationQualification do
     NotificationObligation,
     NotificationOwnership,
     NotificationPolicy,
-    NotificationProject,
     NotificationProjection,
     NotificationRestrictions,
     NotificationScheduler,
@@ -521,16 +520,19 @@ defmodule Mondek.NotificationQualification do
            ).rows do
       [[kind, owner, revision, evidence]] ->
         unless is_map(evidence["boundary"]), do: Repo.rollback(:unknown_provenance)
-        current = NotificationPolicy.snapshot!(NotificationPolicy.active_revision!())
-        active = if current, do: NotificationProject.compile!(current.manifest)
+        checked = NotificationPolicy.active_revision!()
+        {current, active} = NotificationPolicy.compiled!(checked)
         native = NotificationDecisionControls.lock(kind, owner, evidence)
         native_locked_at = System.monotonic_time()
         row = if id, do: Repo.one!(from o in Occurrence, where: o.id == ^id, lock: "FOR UPDATE")
 
         revision = if row, do: row.projection["revision"], else: revision
         {event, evidence, revision} = refresh_support(native, row, {event, evidence, revision})
-        pinned = NotificationPolicy.snapshot!(revision)
-        project = NotificationProject.compile!(pinned.manifest)
+
+        {pinned, project} =
+          if checked == revision,
+            do: {current, active},
+            else: NotificationPolicy.compiled!(revision)
 
         recipients =
           if row do
@@ -796,7 +798,7 @@ defmodule Mondek.NotificationQualification do
              [Ecto.UUID.dump!(event), Ecto.UUID.dump!(c.owner)]
            ).rows do
         [[revision]] ->
-          pinned = NotificationPolicy.snapshot!(revision)
+          {pinned, project} = NotificationPolicy.compiled!(revision)
 
           available =
             for {id, key} <- pinned.endpoints,
@@ -808,7 +810,7 @@ defmodule Mondek.NotificationQualification do
             c
             | revision: revision,
               pinned: pinned,
-              project: NotificationProject.compile!(pinned.manifest),
+              project: project,
               available: available
           }
 
