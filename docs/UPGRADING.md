@@ -4,6 +4,8 @@ Mondek is experimental. Run the controller and runner SDK from the same reviewed
 
 **Stop every controller and worker before restoring PostgreSQL or switching to a replica that may have lost committed transactions.** Restart them against the recovered database with its matching private routing file. A running controller can retain a cached notification policy whose revision number now refers to different routes. If failover already occurred, stop delivery and reconcile any ambiguous receiver calls before resuming.
 
+Health notification staging now runs two Routine workers and one dedicated Immediate worker per controller. Existing jobs keep their original queue, including pages waiting in the Routine queue. No backfill or schema migration is required. Before downgrading, stop new ingestion and let the upgraded workers drain `notification_staging_immediate`, including retries. Older workers do not consume that queue.
+
 Consumer state adds an additive startup migration for bounded runtime entries, source accounting and runner admission counters. Back up the database before upgrading. No existing observations, configuration generations, runner journals or source snapshot identities are rewritten. Use matching controller/SDK revisions when adopting the new state API; existing checks remain unchanged. See [consumer state](CONSUMER-STATE.md).
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.

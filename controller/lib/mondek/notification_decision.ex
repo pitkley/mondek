@@ -77,21 +77,47 @@ defmodule Mondek.NotificationDecision do
   defp block_selector(%{"kind" => "coverage", "coverage_source_id" => id}), do: "coverage:" <> id
   defp block_selector(selector), do: NotificationProject.block_selector(%{selector: selector})
 
+  @doc "Scheduling hint from frozen supporters, before any live eligibility checks."
+  def immediate_health?(project, evidence) do
+    recoveries = ~w(closure resolved recovery flapping_recovery)
+
+    evidence["purpose"] not in recoveries and
+      get_in(evidence, ["boundary", "kind"]) not in recoveries and
+      Enum.any?(evidence["facts"], fn fact ->
+        Enum.any?(fact["supporters"], fn supporter ->
+          selector = supporter["selector"]
+          # Health preferences are shared by all mapped recipients. Eligibility
+          # and route selection are still evaluated separately at admission.
+          selector["kind"] == "health" and
+            match?(
+              {_, %{urgency: "immediate"}},
+              health_preference(project.urgency, fact, supporter)
+            ) and
+            MapSet.size(recipients(project, selector)) > 0
+        end)
+      end)
+  end
+
   defp preference(policy, recipient, fact, supporter) do
     selector = supporter["selector"]
 
     if selector["kind"] == "health" do
-      severity = supporter["severity"] || fact["severity"]
-      impact = supporter["impact_key"] || fact["impact_key"]
-
-      if severity in ~w(WARN CRIT) do
-        selector = Map.put(selector, "severity", severity)
-        selector = if impact, do: Map.put(selector, "impact_key", impact), else: selector
-        choice = NotificationUrgency.health(policy, selector)[String.downcase(severity)]
-        {Map.put(selector, "urgency", choice.urgency), choice}
-      end
+      health_preference(policy, fact, supporter)
     else
       choice = NotificationUrgency.loss(policy, selector, recipient)
+      {Map.put(selector, "urgency", choice.urgency), choice}
+    end
+  end
+
+  defp health_preference(policy, fact, supporter) do
+    selector = supporter["selector"]
+    severity = supporter["severity"] || fact["severity"]
+    impact = supporter["impact_key"] || fact["impact_key"]
+
+    if severity in ~w(WARN CRIT) do
+      selector = Map.put(selector, "severity", severity)
+      selector = if impact, do: Map.put(selector, "impact_key", impact), else: selector
+      choice = NotificationUrgency.health(policy, selector)[String.downcase(severity)]
       {Map.put(selector, "urgency", choice.urgency), choice}
     end
   end

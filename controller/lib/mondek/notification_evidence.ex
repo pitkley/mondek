@@ -67,7 +67,7 @@ defmodule Mondek.NotificationEvidence do
         [] -> {%{}, %{}}
       end
 
-    {_, project} = NotificationPolicy.compiled!(revision)
+    project = Mondek.NotificationPolicyCache.capture_project!(revision)
     supporters = evidence.facts |> Enum.flat_map(& &1.supporters) |> Enum.uniq_by(& &1.id)
     live = MapSet.new(supporters, & &1.id)
     retained = for {recipient, ids} <- members, id <- ids, id in live, do: {recipient, id}

@@ -61,6 +61,23 @@ defmodule Mondek.NotificationDecisionTest do
   defp decide(facts, project \\ project()),
     do: NotificationDecision.evaluate(project, project, facts, @available)
 
+  test "health scheduling considers all mapped supporters and shares impact precedence" do
+    supporter = @urgent |> Map.put("eligible", false) |> Map.put("impact_key", "write")
+    fact = %{@warn | "supporters" => [@routine, supporter]}
+    evidence = %{"facts" => [%{@warn | "supporters" => [@routine]}, fact]}
+    immediate = &NotificationDecision.immediate_health?/2
+    assert immediate.(project(), evidence)
+    refute immediate.(project(%{"mappings" => [@limited]}), evidence)
+    refute immediate.(project(), Map.put(evidence, "purpose", "closure"))
+    refute immediate.(project(), Map.put(evidence, "boundary", %{"kind" => "flapping_recovery"}))
+    refute immediate.(project(), %{"facts" => [%{@warn | "severity" => "OK"}]})
+
+    override = Map.merge(@override, %{"output_key" => "age", "impact_key" => "write"})
+    impact = project(%{"overrides" => [override]})
+    assert immediate.(impact, evidence)
+    refute immediate.(impact, %{"facts" => [@warn]})
+  end
+
   test "only authorized, eligible contributors compete for the same fact" do
     assert [ops, reports] = decide([@warn])
 

@@ -701,7 +701,12 @@ defmodule Mondek.Monitoring do
           # remaining reduction follows report order, so transport batching cannot
           # erase a measured recovery followed by a new failure.
           lock_condition_streams!(Enum.map(locked_assignments, & &1.id))
-          dispositions = Enum.map(params["reports"], &admit(&1, runner, at))
+
+          dispositions =
+            Mondek.NotificationPolicyCache.during_upload(fn ->
+              Enum.map(params["reports"], &admit(&1, runner, at))
+            end)
+
           %{"version" => 1, "dispositions" => dispositions}
         end)
 

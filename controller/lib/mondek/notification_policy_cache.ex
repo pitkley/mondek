@@ -28,6 +28,34 @@ defmodule Mondek.NotificationPolicyCache do
 
   defp key(revision), do: {GenServer.whereis(Repo.get_dynamic_repo()), revision}
 
+  # Ingestion holds the activation lock across all reports. Lazily retain one
+  # project for that upload only, even if the shared table is cold or evicted.
+  # Never copy a transaction-local miss into the shared table.
+  def during_upload(fun) do
+    previous = Process.put(__MODULE__, :empty)
+
+    try do
+      fun.()
+    after
+      if previous, do: Process.put(__MODULE__, previous), else: Process.delete(__MODULE__)
+    end
+  end
+
+  def capture_project!(revision) do
+    case Process.get(__MODULE__) do
+      {^revision, project} ->
+        project
+
+      nil ->
+        elem(fetch!(revision), 1)
+
+      _ ->
+        {_, project} = fetch!(revision)
+        Process.put(__MODULE__, {revision, project})
+        project
+    end
+  end
+
   def fetch!(revision) do
     table = :ets.whereis(__MODULE__)
     key = key(revision)
