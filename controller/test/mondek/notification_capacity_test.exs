@@ -77,6 +77,22 @@ defmodule Mondek.NotificationCapacityTest do
     refute NotificationTransactions.status().reserved
   end
 
+  test "health staging warms its pinned revision before transactional qualification", %{
+    pages: pages
+  } do
+    connect()
+    assert {:ok, 2} = install(pages)
+    assert disposition(ingest(measurement("CRIT"))) == "current"
+    stage = Repo.one!(from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker")
+    cache = Mondek.NotificationPolicyCache
+    :ok = Supervisor.terminate_child(Mondek.Supervisor, cache)
+    {:ok, _} = Supervisor.restart_child(Mondek.Supervisor, cache)
+    assert :ets.info(cache, :size) == 0
+    assert :ok = Mondek.NotificationStagingWorker.perform(stage)
+    assert :ets.member(cache, {Process.whereis(Repo), 2})
+    assert Repo.aggregate(Occurrence, :count) == 2
+  end
+
   test "live removal rechecks open coverage and terminal debt, including the staging gaps", %{
     pages: pages
   } do
