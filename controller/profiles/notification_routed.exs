@@ -12,6 +12,7 @@
 Code.require_file("notification_ingestion.exs", __DIR__)
 Code.require_file("notification_windows.exs", __DIR__)
 Code.require_file("notification_window_plans.exs", __DIR__)
+Code.require_file("notification_matched.exs", __DIR__)
 
 defmodule NotificationRoutedProfile do
   @moduledoc """
@@ -52,8 +53,12 @@ defmodule NotificationRoutedProfile do
     [id] = Plug.Conn.get_req_header(conn, "x-mondek-occurrence")
     doc = Jason.decode!(body)
 
-    if hd(System.argv()) == "--windows" do
-      send(owner, {:payload, id, doc})
+    if matched?() do
+      send(owner, {:sample, id, conn.request_path, doc, now()})
+    else
+      if hd(System.argv()) == "--windows" do
+        send(owner, {:payload, id, doc})
+      end
     end
 
     if hd(System.argv()) == "--groups" do
@@ -76,9 +81,10 @@ defmodule NotificationRoutedProfile do
     end
 
     urgency = doc["urgency"] || get_in(doc, ["members", Access.at(0), "urgency"])
-    send(owner, {urgency, self(), conn.request_path, id, now()})
+    unless matched?(), do: send(owner, {urgency, self(), conn.request_path, id, now()})
 
-    if urgency == "routine" and hd(System.argv()) not in ["--groups", "--urgent-loss", "--outage"] do
+    if not matched?() and urgency == "routine" and
+         hd(System.argv()) not in ["--groups", "--urgent-loss", "--outage"] do
       receive do
         :release -> :ok
       after
@@ -96,6 +102,8 @@ defmodule NotificationRoutedProfile do
       Plug.Conn.send_resp(conn, 204, "")
     end
   end
+
+  defp matched?, do: match?(["--windows", "matched" | _], System.argv())
 
   def run do
     :test = Mix.env()
@@ -143,6 +151,9 @@ defmodule NotificationRoutedProfile do
 
       result =
         case System.argv() do
+          ["--windows", "matched", workload, batching] ->
+            NotificationMatched.run(workload, batching, &workers/2)
+
           ["--windows", "cache", size] when size in ["1000", "5000"] ->
             NotificationWindowsProfile.cache(String.to_integer(size))
 
@@ -345,7 +356,7 @@ defmodule NotificationRoutedProfile do
           notification_control: 1
         ],
         plugins: false,
-        stage_interval: if(hd(System.argv()) == "--stage", do: 1000, else: 100)
+        stage_interval: if(matched?() or hd(System.argv()) == "--stage", do: 1000, else: 100)
       )
 
     producers =

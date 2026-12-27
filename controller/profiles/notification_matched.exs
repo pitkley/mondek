@@ -1,0 +1,455 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule NotificationMatched do
+  @moduledoc "Matched staging workloads for the disposable routed profile."
+  import Ecto.Query
+  alias Mondek.{Assignment, Fixtures, Monitoring, NotificationScheduler, Repo}
+  alias NotificationWindowsProfile, as: Windows
+
+  # This is intentionally capture-only: each transition includes the growing
+  # support set, which is much larger than a single health observation.
+  def run("condition", "on", _) do
+    "mondek_routed_" <> _ = Repo.config()[:database]
+    declaration = %{"namespace" => "capacity", "key" => "shared", "label" => "Shared service"}
+    revision = String.duplicate("b", 64)
+
+    checks =
+      for i <- 1..100 do
+        key = "member-#{i}"
+
+        %{
+          "key" => key,
+          "label" => key,
+          "definition_revision" => revision,
+          "environment" => "prod",
+          "params_owner" => "source",
+          "parameter_schema" => %{"fields" => %{}},
+          "params" => %{},
+          "interval_seconds" => 3,
+          "timeout_seconds" => 2,
+          "freshness_seconds" => 12,
+          "outputs" => [
+            %{
+              "key" => "capacity",
+              "label" => key,
+              "target" => %{"kind" => "host", "key" => key, "label" => key},
+              "condition" => declaration
+            }
+          ]
+        }
+      end
+
+    {:ok, _} =
+      Monitoring.inventory(
+        Map.merge(Fixtures.control(), %{
+          "runner_label" => "Condition probe",
+          "source_id" => "controller-fixture-source",
+          "source_revision" => revision,
+          "inventory_revision" => 1,
+          "complete" => true,
+          "checks" => checks
+        }),
+        Fixtures.at()
+      )
+
+    ids = Repo.all(from a in Assignment, where: like(a.source_key, "member-%"), select: a.id)
+    100 = length(ids)
+    {:ok, _} = Fixtures.connect(%{"prepared" => Map.new(ids, &{&1, 1})})
+
+    samples =
+      for chunk <- Enum.chunk_every(ids, 10) do
+        {us, _} = :timer.tc(fn -> upload(chunk, "CRIT") end)
+        us / 1000
+      end
+
+    [[100, 100, bytes]] =
+      Repo.query!("""
+        SELECT count(*), max((SELECT max(jsonb_array_length(fact->'supporters'))
+          FROM jsonb_array_elements(evidence->'facts') AS fact)),
+          max(octet_length(evidence::text))
+        FROM notification_decision_work WHERE kind='condition'
+      """).rows
+
+    %{mode: "condition", uploads_ms: samples, largest_bytes: bytes}
+  end
+
+  def run(mode, batching, workers) do
+    "mondek_routed_" <> _ = Repo.config()[:database]
+    true = batching in ~w(on off)
+    true = mode in ~w(backlog arrival storm dual large concurrent continued warm latency)
+    targets = if mode == "dual", do: ~w(sink peer), else: ["sink"]
+
+    {ids, pages} =
+      if mode == "storm",
+        do: Enum.split(Windows.seed(100), 100),
+        else: Enum.split(Windows.seed(101), 1000)
+
+    hosts =
+      if mode == "large",
+        do: ids ++ Enum.map(1..4000, fn _ -> Ecto.UUID.generate() end),
+        else: ids
+
+    {primary, other, grants} = split(mode, ids)
+    probe = if mode == "continued", do: NotificationIngestion.seed!()
+
+    grants =
+      case probe do
+        nil -> grants
+        {runner, source} -> runner_grants(runner["installation_id"], source)
+      end
+
+    Windows.policy(hosts, batching, targets, grants)
+    if mode == "warm", do: Mondek.NotificationPolicyCache.warm!(2)
+    arriving = mode in ~w(arrival concurrent)
+    table = :ets.new(:waits, [:duplicate_bag, :public])
+    :ok = :telemetry.attach(__MODULE__, [:mondek, :repo, :query], &Windows.query/4, table)
+
+    try do
+      if mode == "latency" do
+        :ok =
+          :telemetry.attach_many(
+            {__MODULE__, :statements},
+            [[:oban, :job, :start], [:oban, :job, :stop], [:mondek, :repo, :query]],
+            &__MODULE__.observe/4,
+            table
+          )
+      end
+
+      start = now()
+      if mode == "storm", do: upload(pages, "CRIT")
+      if not arriving, do: upload(ids, "WARN")
+
+      Windows.align(
+        "live",
+        if(arriving, do: 0, else: if(mode == "storm", do: 1000, else: length(ids)))
+      )
+
+      # Fixture reports use a fixed historical clock. Only the backlog
+      # exists when align/2 runs. Timestamp new eligibility at capture too.
+      Repo.query!("""
+        CREATE FUNCTION stamp_capture() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.inserted_at := clock_timestamp(); RETURN NEW; END $$
+      """)
+
+      Repo.query!(
+        "CREATE TRIGGER stamp_capture BEFORE INSERT ON notification_events FOR EACH ROW EXECUTE FUNCTION stamp_capture()"
+      )
+
+      background = if probe, do: NotificationIngestion.start(probe)
+      ready = now()
+
+      workers.(3, fn ->
+        {:ok, scheduler} = NotificationScheduler.start_link([])
+
+        try do
+          probes = submit(mode, primary, other, pages, ready)
+          traffic_done = now()
+          copies = length(targets)
+          total = (length(ids) + length(pages)) * copies
+          calls = collect(total, [])
+          Windows.await_receipts(total, now() + 15_000_000)
+          elapsed = (now() - ready) / 1000
+
+          continued =
+            if background, do: NotificationIngestion.stop(background) |> Map.delete(:samples)
+
+          result = summarize(mode, batching, calls, ids, copies, probes, elapsed)
+
+          Map.merge(result, %{
+            preparation_ms: (ready - start) / 1000,
+            submit_ms: (traffic_done - ready) / 1000,
+            delivered_per_second: total * 1000 / elapsed,
+            database: Windows.database(table),
+            statements: statement_costs(table),
+            continued: continued
+          })
+        after
+          GenServer.stop(scheduler)
+        end
+      end)
+    after
+      if mode == "latency", do: :telemetry.detach({__MODULE__, :statements})
+      :telemetry.detach(__MODULE__)
+      :ets.delete(table)
+    end
+  end
+
+  defp submit("storm", _, _, pages, ready), do: Map.new(pages, &{&1, {ready, 0}})
+
+  defp submit(layout, primary, other, pages, _) when layout in ~w(arrival concurrent) do
+    task =
+      if other do
+        {peers, runner} = other
+
+        Task.async(fn ->
+          for chunk <- Enum.chunk_every(peers, 32) do
+            upload(chunk, "WARN", runner)
+            Process.sleep(100)
+          end
+        end)
+      end
+
+    # Ten probes spread over the upload stream, one after each selected chunk.
+    positions = if other, do: 0..9, else: 1..28//3
+    schedule = Map.new(Enum.zip(positions, pages))
+
+    probes =
+      primary
+      |> Enum.chunk_every(32)
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {chunk, i} ->
+        upload(chunk, "WARN")
+        Process.sleep(100)
+        if page = schedule[i], do: [probe(page)], else: []
+      end)
+
+    if task, do: Task.await(task, 60_000)
+    Map.new(probes)
+  end
+
+  defp submit(_, _, _, pages, _) do
+    Map.new(pages, fn page ->
+      Process.sleep(1000)
+      probe(page)
+    end)
+  end
+
+  defp summarize(mode, batching, calls, ids, copies, probes, elapsed) do
+    arriving = mode in ~w(arrival concurrent)
+    if mode != "storm", do: 10 = map_size(probes)
+
+    {urgent, routine} =
+      Enum.split_with(calls, fn {_, _, doc, _} -> doc["urgency"] == "immediate" end)
+
+    Windows.check_payloads(for({id, _, doc, _} <- routine, do: {id, doc}), ids, copies)
+    Windows.check_receipts((length(ids) + map_size(probes)) * copies)
+    verify_receivers!(calls)
+    samples = samples(urgent, probes)
+    true = length(samples) == map_size(probes) * copies
+    stats = Windows.metrics()
+
+    if stats.max_staging_ms && stats.max_staging_ms > elapsed + 1000,
+      do: raise("eligibility clock mismatch")
+
+    lags = Enum.map(samples, & &1.call_ms) |> Enum.sort()
+    p95 = Enum.at(lags, ceil(length(lags) * 0.95) - 1)
+
+    staging = stages()
+    direct = Enum.count(routine, fn {_, _, doc, _} -> doc["kind"] != "routine_burst" end)
+
+    page_p95 =
+      samples
+      |> Enum.group_by(& &1.target, & &1.call_ms)
+      |> Map.new(fn {target, times} ->
+        {target, Enum.at(Enum.sort(times), ceil(length(times) * 0.95) - 1)}
+      end)
+
+    issues =
+      for {reason, true} <- [
+            {:pending, mode != "storm" and Enum.any?(samples, &(&1.pending == 0))},
+            {:page, mode != "storm" and Enum.any?(page_p95, fn {_, ms} -> ms > 250 end)},
+            {:collection,
+             batching == "on" and
+               (stats.missed > 0 or direct > 0 or stats.members != length(ids) * copies)},
+            {:arrival, arriving and batching == "on" and stats.max_join_ms > 20_000},
+            {:unfinished_staging, Enum.any?(staging, fn {_, s} -> s.jobs != s.completed end)}
+          ],
+          do: reason
+
+    %{
+      issues: issues,
+      target_p95_ms: page_p95,
+      mode: mode,
+      batching: batching,
+      elapsed_ms: elapsed,
+      routine_calls: length(routine),
+      direct: direct,
+      staging: staging,
+      windows: stats,
+      pages: length(samples),
+      p95_ms: p95,
+      max_ms: List.last(lags),
+      samples:
+        if(mode == "storm",
+          do: Enum.take(Enum.sort_by(samples, & &1.call_ms, :desc), 10),
+          else: samples
+        )
+    }
+  end
+
+  # Instrument the isolated database-latency probe only. Aggregate by SQL
+  # template, retaining no query text, bind parameters or result rows in JSON.
+  def observe([:oban, :job, :start], _, %{worker: "Mondek.NotificationStagingWorker"}, _) do
+    Process.put(__MODULE__, true)
+  end
+
+  def observe([:oban, :job, :stop], _, _, _), do: Process.delete(__MODULE__)
+
+  def observe([:mondek, :repo, :query], times, meta, table) do
+    if Process.get(__MODULE__) do
+      us = System.convert_time_unit(times.total_time, :native, :microsecond)
+      :ets.insert(table, {:statement, meta.query, us})
+    end
+  end
+
+  def observe(_, _, _, _), do: :ok
+
+  defp statement_costs(table) do
+    rows = :ets.lookup(table, :statement)
+
+    if rows != [] do
+      top =
+        rows
+        |> Enum.group_by(&elem(&1, 1), &elem(&1, 2))
+        |> Enum.map(fn {sql, times} ->
+          tables =
+            Regex.scan(~r/(?:FROM|UPDATE|INTO) "?([a-z_]+)/i, sql, capture: :all_but_first)
+            |> List.flatten()
+            |> Enum.uniq()
+            |> Enum.take(3)
+
+          %{tables: tables, calls: length(times), ms: Enum.sum(times) / 1000}
+        end)
+        |> Enum.sort_by(& &1.ms, :desc)
+        |> Enum.take(12)
+
+      %{count: length(rows), top: top}
+    end
+  end
+
+  defp now, do: System.monotonic_time(:microsecond)
+
+  defp split("concurrent", ids) do
+    {primary, peer} = Enum.split(ids, 500)
+    runner = Ecto.UUID.generate()
+    opts = %{"installation_id" => runner, "prepared" => %{}}
+    {:ok, _} = Fixtures.connect(opts)
+
+    {500, _} =
+      Repo.update_all(from(a in Assignment, where: a.id in ^peer), set: [runner_id: runner])
+
+    {:ok, _} = Fixtures.connect(%{opts | "prepared" => Map.new(peer, &{&1, 1})})
+
+    {primary, {peer, runner}, runner_grants(runner, "controller-fixture-source")}
+  end
+
+  defp split(_, ids), do: {ids, nil, []}
+
+  defp runner_grants(runner, source) do
+    health = %{
+      "id" => "concurrent",
+      "recipient" => "ops",
+      "match" => %{
+        "runner_id" => runner,
+        "source_id" => source,
+        "kind" => "health"
+      }
+    }
+
+    loss = %{
+      "id" => "concurrent-loss",
+      "recipient" => "ops",
+      "match" => %{"runner_id" => runner, "kind" => "runner"}
+    }
+
+    [health, loss]
+  end
+
+  defp upload(ids, health, runner \\ nil) do
+    overrides = if runner, do: %{"installation_id" => runner}, else: %{}
+
+    for chunk <- Enum.chunk_every(ids, 32) do
+      reports =
+        Enum.map(chunk, &Fixtures.measurement(health, 1, Map.put(overrides, "assignment_id", &1)))
+
+      {:ok, %{"dispositions" => results}} =
+        Monitoring.ingest(Fixtures.envelope(reports, overrides), Fixtures.at())
+
+      true = Enum.all?(results, &(&1["disposition"] == "current"))
+    end
+  end
+
+  defp probe(id) do
+    [[pending]] =
+      Repo.query!(
+        "SELECT count(*) FROM oban_jobs WHERE queue='notification_staging' AND state IN ('available','executing')"
+      ).rows
+
+    upload([id], "CRIT")
+    {id, {now(), pending}}
+  end
+
+  defp collect(0, calls), do: calls
+
+  defp collect(left, calls) when left > 0 do
+    receive do
+      {:sample, _, _, %{"kind" => "routing_issues"}, _} ->
+        raise "unmapped fixture generated a routing health warning"
+
+      {:sample, id, path, doc, time} ->
+        collect(left - length(Map.get(doc, "members", [doc])), [{id, path, doc, time} | calls])
+    after
+      120_000 -> raise "missing #{left} messages"
+    end
+  end
+
+  defp verify_receivers!(calls) do
+    expected =
+      Repo.query!("""
+        SELECT (CASE WHEN m.frozen THEN m.window_id ELSE o.id END)::text, o.destination
+        FROM occurrences o LEFT JOIN notification_window_members m ON m.occurrence_id=o.id
+      """).rows
+
+    received =
+      for {id, "/" <> target, doc, _} <- calls,
+          _ <- Map.get(doc, "members", [doc]),
+          do: [id, "webhook:" <> target]
+
+    true = Enum.sort(received) == Enum.sort(expected)
+  end
+
+  defp samples(calls, probes) do
+    rows =
+      Repo.query!("""
+        SELECT o.id::text, i.assignment_id::text, o.projection->'body',o.destination,
+          extract(epoch from j.attempted_at-j.inserted_at)::float8*1000,
+          extract(epoch from j.completed_at-j.attempted_at)::float8*1000,
+          extract(epoch from a.started_at-j.inserted_at)::float8*1000,
+          extract(epoch from a.finished_at-a.started_at)::float8*1000
+        FROM occurrences o JOIN incidents i ON i.id=o.incident_id JOIN attempts a ON a.occurrence_id=o.id
+        JOIN LATERAL (SELECT * FROM oban_jobs WHERE worker='Mondek.NotificationStagingWorker'
+          AND args->>'event_id'=o.projection->>'event' ORDER BY id LIMIT 1) j ON true
+        WHERE o.projection->'body'->>'urgency'='immediate'
+      """).rows
+      |> Map.new(fn [id | data] -> {id, data} end)
+
+    for {id, "/" <> target, doc, time} <- calls do
+      [assignment, ^doc, "webhook:" <> ^target, wait, stage, attempt, receipt] =
+        Map.fetch!(rows, id)
+
+      {eligible, pending} = Map.fetch!(probes, assignment)
+
+      %{
+        call_ms: (time - eligible) / 1000,
+        pending: pending,
+        wait_ms: wait,
+        stage_ms: stage,
+        attempt_ms: attempt,
+        receipt_ms: receipt,
+        target: target
+      }
+    end
+  end
+
+  defp stages do
+    Repo.query!("""
+      SELECT j.queue,count(*),count(j.completed_at),sum(greatest(j.attempt-1,0))::bigint,
+        max(extract(epoch FROM j.completed_at-e.inserted_at)*1000)::float8
+      FROM oban_jobs j JOIN notification_events e ON e.id=(j.args->>'event_id')::uuid
+      WHERE j.worker='Mondek.NotificationStagingWorker' GROUP BY j.queue
+    """).rows
+    |> Map.new(fn [queue, count, done, retries, last] ->
+      {queue, %{jobs: count, completed: done, retries: retries, last_ms: last}}
+    end)
+  end
+end

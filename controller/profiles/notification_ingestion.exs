@@ -11,7 +11,11 @@ defmodule NotificationIngestion do
 
   def start do
     :test = Mix.env()
-    {runner, assignment} = seed!()
+    start(seed!())
+  end
+
+  def start({runner, assignment}) do
+    :test = Mix.env()
 
     Task.async(fn ->
       handler = {__MODULE__, self()}
