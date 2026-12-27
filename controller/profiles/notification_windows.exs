@@ -101,8 +101,7 @@ defmodule NotificationWindowsProfile do
     }
   end
 
-  # Normal delivery and Immediate delivery have separate slots. Health staging
-  # still shares a queue. Insert a page behind an already committed backlog.
+  # Insert a page while the Routine queue has a committed backlog.
   defp page do
     [[waiting]] =
       Repo.query!(
@@ -159,6 +158,7 @@ defmodule NotificationWindowsProfile do
       mode: mode,
       immediate: urgent,
       staging_workers: staging_workers(),
+      routine_staging: staging_completion(),
       messages: length(ids),
       calls: calls,
       direct: direct,
@@ -185,6 +185,18 @@ defmodule NotificationWindowsProfile do
     end
 
     result
+  end
+
+  defp staging_completion do
+    [[jobs, completed, last_ms]] =
+      Repo.query!("""
+        SELECT count(*), count(j.completed_at),
+          max(extract(epoch FROM j.completed_at-e.inserted_at)*1000)::float8
+        FROM oban_jobs j JOIN notification_events e ON e.id=(j.args->>'event_id')::uuid
+        WHERE j.queue='notification_staging' AND j.worker='Mondek.NotificationStagingWorker'
+      """).rows
+
+    %{jobs: jobs, completed: completed, last_ms: last_ms}
   end
 
   defp drain(0, docs), do: docs
@@ -357,14 +369,16 @@ defmodule NotificationWindowsProfile do
   # the cache. Alternate the order across phases to reduce first-run bias.
   def cache(size) do
     "mondek_routed_" <> _ = Repo.config()[:database]
-    [id | _] = seed(2)
-    policy([id | Enum.map(2..size, fn _ -> Ecto.UUID.generate() end)], "off")
+    ids = Enum.take(seed(4), 32)
+    id = hd(ids)
+    policy(ids ++ Enum.map(33..size, fn _ -> Ecto.UUID.generate() end), "off")
     cache = Mondek.NotificationPolicyCache
     samples = :counters.new(1, [])
     :ok = :telemetry.attach(__MODULE__, [:mondek, :repo, :query], &__MODULE__.loads/4, samples)
 
     try do
       capture = compare(samples, fn -> ingest([id]) end, [:cold, :warm])
+      upload = compare(samples, fn -> ingest(ids) end, [:warm, :cold], 5)
       ingest([id])
       [[event]] = Repo.query!("SELECT event_id::text FROM notification_decision_work").rows
 
@@ -395,6 +409,7 @@ defmodule NotificationWindowsProfile do
       %{
         hosts: size,
         capture: capture,
+        upload_32: upload,
         staging: staging,
         admission: admission,
         table_bytes: bytes,
@@ -415,7 +430,7 @@ defmodule NotificationWindowsProfile do
 
   def loads(_, _, _, _), do: :ok
 
-  defp compare(samples, fun, order) do
+  defp compare(samples, fun, order, count \\ 25) do
     Map.new(order, fn mode ->
       cache = Mondek.NotificationPolicyCache
       :ok = Supervisor.terminate_child(Mondek.Supervisor, cache)
@@ -424,7 +439,7 @@ defmodule NotificationWindowsProfile do
       :counters.put(samples, 1, 0)
 
       times =
-        for _ <- 1..25 do
+        for _ <- 1..count do
           {:error, us} =
             Repo.transaction(fn ->
               {us, _} = :timer.tc(fun)
@@ -436,7 +451,7 @@ defmodule NotificationWindowsProfile do
 
       {mode,
        %{
-         median_us: Enum.at(Enum.sort(times), 12),
+         median_us: Enum.at(Enum.sort(times), div(count, 2)),
          samples: length(times),
          loads: :counters.get(samples, 1)
        }}

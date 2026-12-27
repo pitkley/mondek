@@ -413,7 +413,7 @@ The plans mode uses temporary tables with the migrated indexes, 100,000 settled 
 
 Both runs passed payload, attempt, credit and receipt checks before failing the latency assertion. The batched run joined all 1,000 members within 27.91 seconds. Neither run logged lock or statement timeouts. The difference between two individual runs cannot establish the added cost of batching.
 
-Health events share the same staging queue in `NotificationStagingWorker.enqueue!/1`. A reserved Immediate delivery slot only helps after a job leaves staging. Monitoring loss already selects a separate queue for urgent staging. Review urgency-aware scheduling for health events before rollout. Include replay, changes to routing or controls, multi-recipient events, unresolved urgency and starvation of Routine work. Preserve admission checks and measure ingestion overhead before adopting any new classification on the capture path.
+At this baseline, health events shared a single staging queue in `NotificationStagingWorker.enqueue!/1`. A reserved Immediate delivery slot only helps after a job leaves staging. Monitoring loss already selects a separate queue for urgent staging. Review urgency-aware scheduling for health events before rollout. Include replay, changes to routing or controls, multi-recipient events, unresolved urgency and starvation of Routine work. Preserve admission checks and measure ingestion overhead before adopting any new classification on the capture path.
 
 #### Compiled policy reuse before changing staging queues
 
@@ -428,15 +428,36 @@ MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs --
 MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs --windows cache 5000
 ```
 
-Each probe replays one Routine health report, staging and direct admission under rollback 25 times per condition. A cold transaction reuses the active project when pinned to the same revision. A warm transaction also has a populated table. The probe checks isolation by looking up revision 2 in a second disposable database where it represents removal.
+Each probe replays one Routine health report, staging and direct admission under rollback 25 times per condition. The updated probe also measures five full uploads of 32 reports per condition. A cold transaction reuses the active project when pinned to the same revision. A warm transaction also has a populated table. The probe checks isolation by looking up revision 2 in a second disposable database where it represents removal.
 
 | Host mappings | Capture cold / warm | Stage cold / warm | Admit cold / warm | Mean warm lookup over 200 reads | ETS bytes for one entry including table |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1,000 | 29.33 / 17.72 ms | 18.73 / 15.11 ms | 20.92 / 15.80 ms | 38 µs | 198,576 |
 | 5,000 | 19.59 / 17.50 ms | 32.18 / 14.67 ms | 36.51 / 15.90 ms | 183 µs | 958,448 |
 
-Times for each phase are medians from one isolated run. Each staging and admission series went from 25 persisted manifest reads and compilations to zero after warming. Capture made zero reads in both conditions. Its timing varies independently of caching. The lookup includes copying into the caller. ETS accounting excludes caller heaps and externally referenced binary storage.
+Times for each phase are medians from one isolated run before health classification was introduced. Each staging and admission series went from 25 persisted manifest reads and compilations to zero after warming. Capture made zero reads in both conditions. Its timing varies independently of caching. The lookup includes copying into the caller. ETS accounting excludes caller heaps and externally referenced binary storage.
 
 In paired local `--windows live 100` runs with two workers, latest join fell from 28.08 s at `3ea400d` to 21.26 s. Both runs delivered 1,000 members in 100 calls with zero misses, direct sends or lock timeouts. Preparation took 14.47 and 14.81 s. Maximum close-to-admit time rose from 4.56 to 6.23 s, including closer selection of 2.09 and 3.57 s respectively. Total drain took 34.59 and 36.29 s. A faster individual admission does not establish faster backlog drain.
 
 The increase in total drain did not recur in four independent review pairs. Cached runs drained in 33.94–34.83 s with zero misses. Baseline runs drained in 35.22–55.21 s with 8, 400, 0 and 0 misses. The instrumented pair recorded 4,106 manifest loads before caching and six afterwards. Each window waits 30 seconds from its first join, so much of total drain is fixed. Compare last staging completion and latest join for staging throughput, then closer selection and close-to-admit for delivery. These runs do not qualify live apply.
+
+#### Dedicated Immediate health staging
+
+One `notification_staging_immediate` worker runs alongside two `notification_staging` workers per controller. The split applies to health events under live policies. Monitoring loss retains its two separate staging queues. Receiver slots are unchanged.
+
+Capture and comparison use the event's pinned policy and frozen evidence. A single mapped Immediate failure anywhere in the event selects the Immediate queue for the entire job. Health preferences use the same severity, impact and override resolution as routing. Supporters count for scheduling even when live controls may hold or deny them. Staging and delivery still enforce current eligibility, grants, restrictions and destination identity. Explicit recoveries, unspecified urgency and events without an Immediate failure use Routine staging. An Immediate alert's recovery may therefore wait behind Routine work. A shared condition that loses one supporter while another still has an Immediate failure remains Immediate.
+
+A wake during an active job increments its version and preserves its queue. A version mismatch on completion sends the same job through another pass. Old jobs keep their original queue across upgrade. Replayed reports do not create new jobs. A new staging pass after completion uses the pinned policy even if a newer policy has changed the urgency.
+
+Health capture now consults a compiled project. Under the activation lock, one upload lazily retains one revision in the ingestion process and discards it on return or rollback. This also covers condition continuity. A cold transactional miss still cannot populate the shared table.
+
+The following single-page diagnostics used the routed profile's accelerated 100 ms scheduler interval, one destination and 1,000 waiting Routine jobs. They check payloads, receipts and credits. They do not measure production p95.
+
+| Probe | Staging lag | Eligibility to first call | Last Routine staging completion | Latest join | Routine calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--windows page-off 100` | 33.4 ms | 158.2 ms | 23.67 s | — | 1,000 |
+| `--windows page-on 100` | 37.0 ms | 175.8 ms | 24.63 s | 21.65 s | 100 |
+
+Neither probe recorded lock or statement timeouts. All 1,000 collected messages joined before deadline with no direct fallback. Last staging completion measures completed Routine jobs against the aligned eligibility time, including repeat staging. The probes recorded 1,359 and 1,204 completed jobs respectively. Check the completed count against the job count before interpreting that maximum.
+
+With `--windows cache 5000`, two runs of five cold uploads each produced exactly five manifest loads per run. Each warm series produced zero. Median times for 32 reports were 571 and 506 ms cold, 579 and 486 ms warm. Individual cold captures took 60 and 47 ms versus 21 and 19 ms warm. These local runs shared the host with other verification work. Repeat with matched loads and production intervals before enabling live batching.

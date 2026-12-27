@@ -338,6 +338,7 @@ defmodule NotificationRoutedProfile do
         queues: [
           notifications: 4,
           notification_staging: NotificationWindowsProfile.staging_workers(),
+          notification_staging_immediate: 1,
           monitoring_staging: 1,
           monitoring_staging_immediate: 1,
           notification_comparisons: 2,
