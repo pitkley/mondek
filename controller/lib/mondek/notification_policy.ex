@@ -44,6 +44,8 @@ defmodule Mondek.NotificationPolicy do
     Repo.query!("SELECT FROM notification_policy_snapshots WHERE live LIMIT 1").num_rows == 1
   end
 
+  defdelegate compiled!(revision), to: Mondek.NotificationPolicyCache, as: :fetch!
+
   def snapshot!(revision) do
     [[manifest, endpoints]] =
       Repo.query!(

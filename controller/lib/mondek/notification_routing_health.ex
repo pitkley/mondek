@@ -12,7 +12,6 @@ defmodule Mondek.NotificationRoutingHealth do
     NotificationActivation,
     NotificationDelivery,
     NotificationPolicy,
-    NotificationProject,
     NotificationRestrictions,
     NotificationReviewInventory,
     NotificationRoutingPreview,
@@ -55,9 +54,8 @@ defmodule Mondek.NotificationRoutingHealth do
   def perform(_) do
     with {:ok, inventory} <- NotificationReviewInventory.routing_health(),
          true <- NotificationPolicy.live?(inventory.revision),
-         policy = NotificationPolicy.snapshot!(inventory.revision) do
+         {policy, project} = NotificationPolicy.compiled!(inventory.revision) do
       file = Application.get_env(:mondek, :notification_destinations)
-      project = NotificationProject.compile!(policy.manifest)
       current = if is_map(file), do: NotificationActivation.endpoint_identities(file), else: %{}
 
       available =

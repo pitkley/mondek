@@ -20,7 +20,6 @@ defmodule Mondek.LegacyRecovery do
     NotificationObligation,
     NotificationOwnership,
     NotificationPolicy,
-    NotificationProject,
     NotificationProjection,
     NotificationRestrictions,
     NotificationScheduler,
@@ -152,8 +151,7 @@ defmodule Mondek.LegacyRecovery do
   end
 
   defp authority(row, revision) do
-    snapshot = NotificationPolicy.snapshot!(revision)
-    project = NotificationProject.compile!(snapshot.manifest)
+    {snapshot, project} = NotificationPolicy.compiled!(revision)
 
     with {:destination, id} <- NotificationDelivery.route(row),
          recipient when is_binary(recipient) <- project.endpoints[id],

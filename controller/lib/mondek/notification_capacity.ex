@@ -10,7 +10,7 @@ defmodule Mondek.NotificationCapacity do
 
   alias Mondek.{
     NotificationDecision,
-    NotificationProject,
+    NotificationPolicy,
     NotificationQueues,
     NotificationRestrictions,
     NotificationTransactions,
@@ -45,10 +45,10 @@ defmodule Mondek.NotificationCapacity do
 
   defp current do
     case Repo.query!(
-           "SELECT manifest FROM notification_policy_snapshots JOIN notification_policy_pointer USING (revision) WHERE live"
+           "SELECT revision FROM notification_policy_snapshots JOIN notification_policy_pointer USING (revision) WHERE live"
          ).rows do
       [] -> nil
-      [[manifest]] -> NotificationProject.compile!(manifest)
+      [[revision]] -> elem(NotificationPolicy.compiled!(revision), 1)
     end
   end
 

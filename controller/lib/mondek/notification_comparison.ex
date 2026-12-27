@@ -15,7 +15,6 @@ defmodule Mondek.NotificationComparison do
     NotificationDecision,
     NotificationDecisionControls,
     NotificationPolicy,
-    NotificationProject,
     NotificationRestrictions,
     NotificationScheduler,
     Repo
@@ -149,24 +148,18 @@ defmodule Mondek.NotificationComparison do
         :obsolete
 
       [[kind, owner, revision, evidence, first?]] ->
-        pinned = NotificationPolicy.snapshot!(revision)
+        {pinned, project} = NotificationPolicy.compiled!(revision)
         checked = NotificationPolicy.active_revision!()
-        project = NotificationProject.compile!(pinned.manifest)
 
         # Compute the original choice without consulting live evidence,
         # before taking the loss, native owner or recipient locks.
         choices = if first?, do: frozen_choices(kind, project, evidence)
         links = if kind == "monitoring", do: :whole_event, else: fact_links(event)
 
-        current_snapshot =
-          if revision == checked, do: pinned, else: NotificationPolicy.snapshot!(checked)
-
-        current =
-          cond do
-            revision == checked -> project
-            current_snapshot -> NotificationProject.compile!(current_snapshot.manifest)
-            true -> nil
-          end
+        {current_snapshot, current} =
+          if revision == checked,
+            do: {pinned, project},
+            else: NotificationPolicy.compiled!(checked)
 
         Maintenance.lock!(:shared)
         Correlations.lock!(:shared)

@@ -15,7 +15,6 @@ defmodule Mondek.NotificationEvidence do
     MonitoringIncident,
     NotificationDecision,
     NotificationPolicy,
-    NotificationProject,
     NotificationRestrictions,
     NotificationReviewInventory,
     Repo,
@@ -68,7 +67,7 @@ defmodule Mondek.NotificationEvidence do
         [] -> {%{}, %{}}
       end
 
-    project = NotificationPolicy.snapshot!(revision).manifest |> NotificationProject.compile!()
+    {_, project} = NotificationPolicy.compiled!(revision)
     supporters = evidence.facts |> Enum.flat_map(& &1.supporters) |> Enum.uniq_by(& &1.id)
     live = MapSet.new(supporters, & &1.id)
     retained = for {recipient, ids} <- members, id <- ids, id in live, do: {recipient, id}
