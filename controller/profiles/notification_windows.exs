@@ -331,7 +331,7 @@ defmodule NotificationWindowsProfile do
     end
   end
 
-  defp database(table) do
+  def database(table) do
     waits = for {:checkout, us} <- :ets.lookup(table, :checkout), do: us
 
     %{
@@ -344,7 +344,7 @@ defmodule NotificationWindowsProfile do
 
   defp now, do: System.monotonic_time(:microsecond)
 
-  defp seed(hosts) do
+  def seed(hosts) do
     ids =
       for i <- 1..(hosts * 10) do
         {:ok, a} =
@@ -484,7 +484,7 @@ defmodule NotificationWindowsProfile do
     end
   end
 
-  defp policy(ids, mode) do
+  def policy(ids, mode, targets \\ ["sink"], grants \\ []) do
     prior = NotificationPolicy.snapshot!(1)
 
     hosts =
@@ -502,7 +502,7 @@ defmodule NotificationWindowsProfile do
       "recipient" => "ops",
       "priority" => 2,
       "match" => %{"kind" => "health", "urgency" => "routine"},
-      "destinations" => ["sink"]
+      "destinations" => targets
     }
 
     seconds = if mode == "fence", do: 1, else: 30
@@ -513,7 +513,18 @@ defmodule NotificationWindowsProfile do
         else: Map.put(route, "batch", %{"window_seconds" => seconds})
 
     manifest =
-      prior.manifest |> Map.put("batch_hosts", hosts) |> Map.update!("routes", &[rule | &1])
+      prior.manifest
+      |> Map.put("batch_hosts", hosts)
+      |> Map.update!("mappings", &(grants ++ &1))
+      |> Map.update!("routes", fn routes ->
+        [
+          rule
+          | Enum.map(routes, fn
+              %{"id" => "primary"} = r -> Map.put(r, "destinations", targets)
+              r -> r
+            end)
+        ]
+      end)
 
     Mondek.NotificationProject.compile!(manifest)
 
@@ -551,7 +562,7 @@ defmodule NotificationWindowsProfile do
     :ok
   end
 
-  defp align(mode, n) do
+  def align(mode, n) do
     Repo.query!("ALTER TABLE notification_bursts ADD COLUMN receipt_at timestamptz")
 
     Repo.query!(
@@ -591,7 +602,7 @@ defmodule NotificationWindowsProfile do
     end
   end
 
-  defp metrics do
+  def metrics do
     [[members, windows, late, join_ms, admission_ms, selection_ms, repair_ms, stage_ms, expired]] =
       Repo.query!("""
         SELECT count(*),count(distinct window_id),count(*) FILTER(WHERE joined_at IS NULL OR joined_at>=deadline),
@@ -626,7 +637,7 @@ defmodule NotificationWindowsProfile do
     end
   end
 
-  defp await_receipts(n, deadline) do
+  def await_receipts(n, deadline) do
     unless Repo.aggregate(from(a in Attempt, where: a.status == "accepted"), :count) == n do
       if now() > deadline, do: raise("missing receipts")
       Process.sleep(25)
@@ -653,7 +664,7 @@ defmodule NotificationWindowsProfile do
     end
   end
 
-  defp check_payloads(docs, ids) do
+  def check_payloads(docs, ids, copies \\ 1) do
     expected =
       Repo.query!("""
       SELECT (CASE WHEN m.frozen THEN m.window_id ELSE o.id END)::text,o.projection->'body'
@@ -662,7 +673,7 @@ defmodule NotificationWindowsProfile do
       """).rows
 
     actual = for {id, doc} <- docs, body <- Map.get(doc, "members", [doc]), do: [id, body]
-    true = length(expected) == length(ids)
+    true = length(expected) == length(ids) * copies
     true = Enum.sort(expected) == Enum.sort(actual)
 
     # Reconstruct the intended host from the fixture, independently of the
@@ -680,7 +691,7 @@ defmodule NotificationWindowsProfile do
     end
   end
 
-  defp check_receipts(n) do
+  def check_receipts(n) do
     ^n = Repo.aggregate(Attempt, :count)
     [[0]] = Repo.query!("SELECT count(*) FROM notification_claims").rows
     [[0]] = Repo.query!("SELECT count(*) FROM occurrences WHERE status <> 'delivered'").rows
