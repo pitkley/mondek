@@ -414,3 +414,27 @@ The plans mode uses temporary tables with the migrated indexes, 100,000 settled 
 Both runs passed payload, attempt, credit and receipt checks before failing the latency assertion. The batched run joined all 1,000 members within 27.91 seconds. Neither run logged lock or statement timeouts. The difference between two individual runs cannot establish the added cost of batching.
 
 Health events share the same staging queue in `NotificationStagingWorker.enqueue!/1`. A reserved Immediate delivery slot only helps after a job leaves staging. Monitoring loss already selects a separate queue for urgent staging. Review urgency-aware scheduling for health events before rollout. Include replay, changes to routing or controls, multi-recipient events, unresolved urgency and starvation of Routine work. Preserve admission checks and measure ingestion overhead before adopting any new classification on the capture path.
+
+#### Compiled policy reuse before changing staging queues
+
+Each controller keeps up to four immutable revisions in a supervised ETS table, evicting the oldest insertion first. The key combines the Repo process and revision. Each Repo must remain bound to one database history. Stop controllers before restoring or replacing that history. Tests that truncate policy history restart the cache owner. A restart during a fill invalidates the old table reference.
+
+Only committed reads outside transactions populate the table. Staging warms its pinned revision before taking locks. Transactional readers can hit the table but handle misses on their own connection without publishing. A revision used exclusively in cold transactions can therefore compile repeatedly until a reader outside a transaction warms it. Concurrent misses can duplicate compilation. Entries hold the compiled project and recorded endpoint identities, including an empty pair for a removed policy. Current revision, live flags, mounted identities, restrictions, acknowledgements and admission remain fresh. Unpublished manifests still compile independently.
+
+Run from the controller with the same isolated PostgreSQL setup as the windows rehearsal.
+
+```sh
+MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs --windows cache 1000
+MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs --windows cache 5000
+```
+
+Each probe replays one Routine health report, staging and direct admission under rollback 25 times per condition. A cold transaction reuses the active project when pinned to the same revision. A warm transaction also has a populated table. The probe checks isolation by looking up revision 2 in a second disposable database where it represents removal.
+
+| Host mappings | Capture cold / warm | Stage cold / warm | Admit cold / warm | Mean warm lookup over 200 reads | ETS bytes for one entry including table |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 29.33 / 17.72 ms | 18.73 / 15.11 ms | 20.92 / 15.80 ms | 38 µs | 198,576 |
+| 5,000 | 19.59 / 17.50 ms | 32.18 / 14.67 ms | 36.51 / 15.90 ms | 183 µs | 958,448 |
+
+Times for each phase are medians from one isolated run. Each staging and admission series went from 25 persisted manifest reads and compilations to zero after warming. Capture made zero reads in both conditions. Its timing varies independently of caching. The lookup includes copying into the caller. ETS accounting excludes caller heaps and externally referenced binary storage.
+
+In paired local `--windows live 100` runs with two workers, latest join fell from 28.08 s at `3ea400d` to 21.26 s. Both runs delivered 1,000 members in 100 calls with zero misses, direct sends or lock timeouts. Preparation took 14.47 and 14.81 s. Maximum close-to-admit time rose from 4.56 to 6.23 s, including closer selection of 2.09 and 3.57 s respectively. Total drain took 34.59 and 36.29 s. A faster individual admission does not establish faster backlog drain. Repeat this comparison when testing Immediate staging isolation. These runs do not qualify live apply.

@@ -353,6 +353,122 @@ defmodule NotificationWindowsProfile do
     ids
   end
 
+  # Replay identical inputs under rollback. A transaction miss cannot populate
+  # the cache. Alternate the order across phases to reduce first-run bias.
+  def cache(size) do
+    "mondek_routed_" <> _ = Repo.config()[:database]
+    [id | _] = seed(2)
+    policy([id | Enum.map(2..size, fn _ -> Ecto.UUID.generate() end)], "off")
+    cache = Mondek.NotificationPolicyCache
+    samples = :counters.new(1, [])
+    :ok = :telemetry.attach(__MODULE__, [:mondek, :repo, :query], &__MODULE__.loads/4, samples)
+
+    try do
+      capture = compare(samples, fn -> ingest([id]) end, [:cold, :warm])
+      ingest([id])
+      [[event]] = Repo.query!("SELECT event_id::text FROM notification_decision_work").rows
+
+      stage = fn ->
+        {:ok, [row]} = Mondek.NotificationQualification.stage(event)
+        row
+      end
+
+      staging = compare(samples, stage, [:warm, :cold])
+      row = stage.()
+
+      admission =
+        compare(
+          samples,
+          fn ->
+            {:ok, {_, _, _}} = Mondek.NotificationQualification.admit_routed(row.id)
+          end,
+          [:cold, :warm]
+        )
+
+      bytes = :ets.info(cache, :memory) * :erlang.system_info(:wordsize)
+
+      {copy_us, _} =
+        :timer.tc(fn -> Enum.each(1..200, fn _ -> NotificationPolicy.compiled!(2) end) end)
+
+      check_database!()
+
+      %{
+        hosts: size,
+        capture: capture,
+        staging: staging,
+        admission: admission,
+        table_bytes: bytes,
+        mean_hit_us: copy_us / 200
+      }
+    after
+      :telemetry.detach(__MODULE__)
+    end
+  end
+
+  def loads(
+        _,
+        _,
+        %{query: "SELECT manifest, endpoints FROM notification_policy_snapshots" <> _},
+        samples
+      ),
+      do: :counters.add(samples, 1, 1)
+
+  def loads(_, _, _, _), do: :ok
+
+  defp compare(samples, fun, order) do
+    Map.new(order, fn mode ->
+      cache = Mondek.NotificationPolicyCache
+      :ok = Supervisor.terminate_child(Mondek.Supervisor, cache)
+      {:ok, _} = Supervisor.restart_child(Mondek.Supervisor, cache)
+      if mode == :warm, do: cache.warm!(2)
+      :counters.put(samples, 1, 0)
+
+      times =
+        for _ <- 1..25 do
+          {:error, us} =
+            Repo.transaction(fn ->
+              {us, _} = :timer.tc(fun)
+              Repo.rollback(us)
+            end)
+
+          us
+        end
+
+      {mode,
+       %{
+         median_us: Enum.at(Enum.sort(times), 12),
+         samples: length(times),
+         loads: :counters.get(samples, 1)
+       }}
+    end)
+  end
+
+  defp check_database! do
+    config = Keyword.update!(Repo.config(), :database, &(&1 <> "_other"))
+    :ok = Repo.__adapter__().storage_up(config)
+
+    try do
+      {:ok, pid} = Repo.start_link(Keyword.put(config, :name, nil))
+      original = Repo.put_dynamic_repo(pid)
+
+      try do
+        Repo.query!(
+          "CREATE TABLE notification_policy_snapshots(revision bigint, manifest jsonb, endpoints jsonb)"
+        )
+
+        Repo.query!("INSERT INTO notification_policy_snapshots VALUES (2,NULL,'{}')")
+        {nil, nil} = NotificationPolicy.compiled!(2)
+      after
+        Repo.put_dynamic_repo(original)
+        Supervisor.stop(pid)
+      end
+
+      {%{revision: 2}, _} = NotificationPolicy.compiled!(2)
+    after
+      :ok = Repo.__adapter__().storage_down(config)
+    end
+  end
+
   defp policy(ids, mode) do
     prior = NotificationPolicy.snapshot!(1)
 

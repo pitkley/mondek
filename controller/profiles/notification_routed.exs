@@ -6,6 +6,7 @@
 # --urgent-loss 10|40 during a 5,000-interruption outage with Routine workers,
 # --groups [5000|retry] for receiver counts across opening and withdrawal,
 # --windows on|off|live HOSTS, --windows fence 2 or --windows plans for Routine windows,
+# --windows cache 1000|5000 for transaction-local misses versus warm reads,
 # --stage for a 5,000-interruption two-destination staging probe, or
 # --held 0|100|400 for a new page alongside acknowledged Immediate messages.
 Code.require_file("notification_ingestion.exs", __DIR__)
@@ -142,6 +143,9 @@ defmodule NotificationRoutedProfile do
 
       result =
         case System.argv() do
+          ["--windows", "cache", size] when size in ["1000", "5000"] ->
+            NotificationWindowsProfile.cache(String.to_integer(size))
+
           ["--windows", "plans"] ->
             NotificationWindowPlans.run()
 
