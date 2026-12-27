@@ -68,7 +68,7 @@ defmodule Mondek.NotificationCollection do
     p = row.projection
 
     history =
-      Repo.query!(
+      Repo.cached_query!(
         """
         SELECT m.first_at,m.deadline,m.state FROM notification_window_members m
         WHERE m.incident_id=$1 AND m.recipient=$2 AND m.endpoint=$3
@@ -96,7 +96,7 @@ defmodule Mondek.NotificationCollection do
       end
 
     if not released do
-      Repo.query!(
+      Repo.cached_query!(
         """
         INSERT INTO notification_window_members
           (occurrence_id,obligation_id,incident_id,recipient,endpoint,attention_revision,version,epoch,
@@ -121,12 +121,12 @@ defmodule Mondek.NotificationCollection do
         ]
       )
 
-      Repo.query!(
+      Repo.cached_query!(
         "UPDATE occurrences SET collection_revision=0,first_eligible_at=coalesce(first_eligible_at,$2) WHERE id=$1",
         [dump(row.id), first]
       )
 
-      Repo.query!("SELECT pg_notify('public.oban_mondek_due','{}')")
+      Repo.cached_query!("SELECT pg_notify('public.oban_mondek_due','{}')")
 
       {1, _} =
         Repo.update_all(from(j in Oban.Job, where: j.id == ^job.id and j.state == "available"),
@@ -143,7 +143,7 @@ defmodule Mondek.NotificationCollection do
     assignment = Repo.get!(Mondek.Assignment, incident.assignment_id)
 
     [[capture, ack, case_ack]] =
-      Repo.query!(
+      Repo.cached_query!(
         """
         SELECT e.inserted_at,
           (SELECT until FROM controls WHERE incident_id=$2 AND kind IN ('acknowledgement','acknowledgement_ended')
