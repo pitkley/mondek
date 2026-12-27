@@ -4,6 +4,8 @@ defmodule Mondek.NotificationBurst do
   @moduledoc "Atomic admission and settlement of sealed Routine notifications. No transport inside transactions."
   import Ecto.Query
 
+  require Mondek.Repo
+
   alias Mondek.{
     NotificationCollection,
     NotificationProjection,
@@ -25,7 +27,7 @@ defmodule Mondek.NotificationBurst do
     key = dump(id)
 
     rows =
-      Repo.query!(
+      Repo.cached_query!(
         """
           SELECT m.occurrence_id::text,m.job_id,m.definition FROM notification_windows w
           JOIN notification_window_members m ON m.window_id=w.id
@@ -156,7 +158,7 @@ defmodule Mondek.NotificationBurst do
   end
 
   defp lock_window!(s) do
-    case Repo.query!(
+    case Repo.cached_query!(
            """
              SELECT definition FROM notification_windows WHERE id=$1 AND generation=$2 AND closer_job=$3
                AND state='sealed' AND NOT EXISTS(SELECT FROM notification_bursts WHERE id=$1) FOR UPDATE
@@ -196,7 +198,7 @@ defmodule Mondek.NotificationBurst do
     Checks.budget!(deadline)
 
     members =
-      Repo.query!(
+      Repo.cached_query!(
         """
           SELECT occurrence_id::text,job_id,definition FROM notification_window_members
           WHERE window_id=$1 AND state='waiting' AND NOT frozen AND NOT release_pending
@@ -213,14 +215,14 @@ defmodule Mondek.NotificationBurst do
     raw = Enum.map(ids, &dump/1)
     Checks.budget!(deadline)
 
-    Repo.query!(
+    Repo.cached_query!(
       "SELECT occurrence_id FROM correlation_credits WHERE occurrence_id=ANY($1) ORDER BY occurrence_id FOR UPDATE",
       [raw]
     )
 
     Checks.budget!(deadline)
 
-    Repo.query!(
+    Repo.cached_query!(
       "SELECT obligation_id FROM notification_claims WHERE occurrence_id=ANY($1) ORDER BY obligation_id FOR UPDATE",
       [raw]
     )
@@ -293,12 +295,12 @@ defmodule Mondek.NotificationBurst do
   defp split!(key, overflow) do
     id = Ecto.UUID.bingenerate()
 
-    Repo.query!(
+    Repo.cached_query!(
       "INSERT INTO notification_windows(id,partition_key,definition,closes_at,state) SELECT $2,partition_key,definition,closes_at,'sealed' FROM notification_windows WHERE id=$1",
       [key, id]
     )
 
-    Repo.query!(
+    Repo.cached_query!(
       "UPDATE notification_window_members SET window_id=$1 WHERE occurrence_id=ANY($2)",
       [id, overflow]
     )
@@ -307,7 +309,7 @@ defmodule Mondek.NotificationBurst do
   end
 
   defp persist!(s, ids, bytes, at) do
-    Repo.query!(
+    Repo.cached_query!(
       """
       INSERT INTO notification_bursts(id,generation,attempt_id,job_id,body,digest,admitted_at)
       VALUES($1,$2,gen_random_uuid(),$3,$4,$5,$6)
@@ -319,7 +321,7 @@ defmodule Mondek.NotificationBurst do
 
     # The BEFORE status trigger wakes collection and increments its revision.
     # Clear the dirty bit only after that trigger has run.
-    Repo.query!("UPDATE occurrences SET collection_dirty=false WHERE id=ANY($1)", [ids])
+    Repo.cached_query!("UPDATE occurrences SET collection_dirty=false WHERE id=ANY($1)", [ids])
   end
 
   defp debit!(key, ids, at, number) do
@@ -328,7 +330,7 @@ defmodule Mondek.NotificationBurst do
     # The AFTER INSERT trigger creates the claim. Its promotion must happen
     # in the next statement, after all child attempts are visible.
     [[^n, ^n]] =
-      Repo.query!(
+      Repo.cached_query!(
         """
           WITH credits AS (
             UPDATE correlation_credits SET spent=spent+1
@@ -351,7 +353,7 @@ defmodule Mondek.NotificationBurst do
     expected = if number == 1, do: n, else: 0
 
     [[^n, ^expected, ^expected]] =
-      Repo.query!(
+      Repo.cached_query!(
         """
           WITH claimed AS (
             UPDATE notification_claims SET kind='burst',claimant=$1 WHERE token=ANY($2)
@@ -370,7 +372,7 @@ defmodule Mondek.NotificationBurst do
 
   def retry(key, job, encoded, stop) do
     ids =
-      Repo.query!(
+      Repo.cached_query!(
         "SELECT a.occurrence_id FROM notification_burst_links l JOIN attempts a ON a.id=l.attempt_id WHERE burst_id=$1 AND call_number=1 ORDER BY position",
         [key]
       ).rows
@@ -382,11 +384,11 @@ defmodule Mondek.NotificationBurst do
       {selected, locks, deadline} = Checks.lock_subset!(prepared, :retry)
       if length(selected.rows) != length(ids) or ids == [], do: Repo.rollback(:busy)
       Checks.budget!(deadline)
-      Repo.query!("SELECT id FROM notification_windows WHERE id=$1 FOR UPDATE", [key])
+      Repo.cached_query!("SELECT id FROM notification_windows WHERE id=$1 FOR UPDATE", [key])
       Checks.budget!(deadline)
 
       tokens =
-        Repo.query!(
+        Repo.cached_query!(
           """
           SELECT c.token FROM notification_claims c JOIN correlation_credits cr USING(occurrence_id)
             WHERE c.kind='burst' AND c.claimant=$1 AND c.occurrence_id=ANY($2)
@@ -421,7 +423,7 @@ defmodule Mondek.NotificationBurst do
 
       if System.monotonic_time(:millisecond) >= stop, do: Repo.rollback(:timeout)
 
-      case Repo.query!(
+      case Repo.cached_query!(
              """
                UPDATE notification_bursts SET retry_id=gen_random_uuid(),retried_at=statement_timestamp(),receipt=NULL
                WHERE id=$1 AND job_id=$2 AND body=$3 AND retry_at<=statement_timestamp()
@@ -433,7 +435,7 @@ defmodule Mondek.NotificationBurst do
              [key, job.id, bytes, job.state, job.attempted_at, job.args, job.queue]
            ).rows do
         [[at]] ->
-          Repo.query!(
+          Repo.cached_query!(
             "UPDATE attempts SET status='failed_or_ambiguous',finished_at=$2 WHERE id=ANY($1) AND status='started'",
             [tokens, at]
           )
@@ -452,7 +454,7 @@ defmodule Mondek.NotificationBurst do
   def settle(key) do
     transact(fn ->
       ids =
-        Repo.query!(
+        Repo.cached_query!(
           "SELECT occurrence_id FROM notification_window_members WHERE window_id=$1 AND frozen",
           [key]
         ).rows
@@ -462,7 +464,7 @@ defmodule Mondek.NotificationBurst do
       Checks.budget!(deadline)
 
       owners =
-        Repo.query!(
+        Repo.cached_query!(
           "SELECT DISTINCT i.assignment_id FROM incidents i JOIN notification_window_members m ON m.incident_id=i.id WHERE m.window_id=$1 AND m.frozen",
           [key]
         ).rows
@@ -474,7 +476,7 @@ defmodule Mondek.NotificationBurst do
         phase: :settle
       })
 
-      if Repo.query!(
+      if Repo.cached_query!(
            "SELECT id FROM assignments WHERE id=ANY($1) ORDER BY id FOR UPDATE SKIP LOCKED",
            [owners]
          ).num_rows != length(owners), do: Repo.rollback(:busy)
@@ -482,16 +484,19 @@ defmodule Mondek.NotificationBurst do
       Checks.budget!(deadline)
 
       done =
-        case Repo.query!("SELECT repair_done FROM notification_windows WHERE id=$1 FOR UPDATE", [
-               key
-             ]).rows do
+        case Repo.cached_query!(
+               "SELECT repair_done FROM notification_windows WHERE id=$1 FOR UPDATE",
+               [
+                 key
+               ]
+             ).rows do
           [[done]] -> done
           [] -> Repo.rollback(:stale_window)
         end
 
       Checks.budget!(deadline)
 
-      case Repo.query!(
+      case Repo.cached_query!(
              "SELECT receipt,coalesce(retried_at,admitted_at)+interval '60 seconds'<=statement_timestamp()
              AND (receipt IS NOT NULL OR NOT EXISTS(SELECT FROM oban_jobs j WHERE j.id=job_id AND j.state='executing' AND j.attempted_at<=coalesce(retried_at,admitted_at))),settled_at FROM notification_bursts WHERE id=$1 FOR UPDATE",
              [key]
@@ -506,7 +511,7 @@ defmodule Mondek.NotificationBurst do
           Checks.budget!(deadline)
 
           tokens =
-            Repo.query!(
+            Repo.cached_query!(
               "SELECT token FROM notification_claims WHERE kind='burst' AND claimant=$1 AND occurrence_id=ANY($2) ORDER BY obligation_id FOR UPDATE",
               [key, ids]
             ).rows
@@ -514,36 +519,41 @@ defmodule Mondek.NotificationBurst do
 
           if length(tokens) != length(ids) or ids == [], do: Repo.rollback(:fenced)
           Checks.budget!(deadline)
-          Repo.query!("SELECT id FROM occurrences WHERE id=ANY($1) ORDER BY id FOR UPDATE", [ids])
+
+          Repo.cached_query!(
+            "SELECT id FROM occurrences WHERE id=ANY($1) ORDER BY id FOR UPDATE",
+            [ids]
+          )
+
           Checks.budget!(deadline)
           success = status == "accepted"
 
-          Repo.query!(
+          Repo.cached_query!(
             "UPDATE attempts SET status=$2,finished_at=statement_timestamp() WHERE id=ANY($1) AND status='started'",
             [tokens, if(success, do: "accepted", else: "failed_or_ambiguous")]
           )
 
-          Repo.query!(
+          Repo.cached_query!(
             "UPDATE occurrences SET collection_revision=NULL,collection_dirty=false WHERE id=ANY($1)",
             [ids]
           )
 
-          Repo.query!(
+          Repo.cached_query!(
             "UPDATE occurrences SET status='delivered',delivered_at=statement_timestamp() WHERE id=ANY($1) AND status='delivering' AND $2",
             [ids, success]
           )
 
-          Repo.query!(
+          Repo.cached_query!(
             "UPDATE occurrences SET status='retrying' WHERE id=ANY($1) AND status='delivering' AND NOT $2",
             [ids, success]
           )
 
-          Repo.query!(
+          Repo.cached_query!(
             "UPDATE notification_window_members SET state=$2 WHERE occurrence_id=ANY($1)",
             [ids, if(success, do: "ended", else: "direct")]
           )
 
-          Repo.query!(
+          Repo.cached_query!(
             """
             UPDATE oban_jobs j SET
               state=CASE WHEN $2 THEN 'completed'::oban_job_state
@@ -557,12 +567,13 @@ defmodule Mondek.NotificationBurst do
             [key, success]
           )
 
-          Repo.query!(
+          Repo.cached_query!(
             "UPDATE notification_bursts SET settled_at=statement_timestamp() WHERE id=$1",
             [key]
           )
 
-          Repo.query!("UPDATE notification_windows SET repair_done=true WHERE id=$1", [key])
+          Repo.cached_query!("UPDATE notification_windows SET repair_done=true WHERE id=$1", [key])
+
           :done
 
         _ ->
@@ -576,7 +587,7 @@ defmodule Mondek.NotificationBurst do
     Checks.budget!(deadline)
 
     [[number]] =
-      Repo.query!(
+      Repo.cached_query!(
         """
           UPDATE notification_bursts SET
             possible_duplicate=EXISTS(
@@ -592,7 +603,7 @@ defmodule Mondek.NotificationBurst do
 
     Checks.budget!(deadline)
 
-    Repo.query!(
+    Repo.cached_query!(
       """
         WITH accepted AS (
           UPDATE attempts SET status='accepted',finished_at=statement_timestamp()
@@ -608,7 +619,7 @@ defmodule Mondek.NotificationBurst do
     )
 
     Checks.budget!(deadline)
-    Repo.query!("UPDATE notification_windows SET repair_done=true WHERE id=$1", [id])
+    Repo.cached_query!("UPDATE notification_windows SET repair_done=true WHERE id=$1", [id])
     :done
   end
 
@@ -622,7 +633,7 @@ defmodule Mondek.NotificationBurst do
         lock_window!(s)
 
         [[degrade]] =
-          Repo.query!(
+          Repo.cached_query!(
             """
               UPDATE notification_windows SET contention_generation=generation,
                 contention_us=CASE WHEN contention_generation=generation THEN contention_us ELSE 0 END + $2
@@ -632,7 +643,7 @@ defmodule Mondek.NotificationBurst do
           ).rows
 
         result =
-          Repo.query!(
+          Repo.cached_query!(
             """
               WITH counts AS (
                 SELECT occurrence_id,CASE WHEN busy_generation=$2 THEN busy_count+1 ELSE 1 END AS n
@@ -651,7 +662,7 @@ defmodule Mondek.NotificationBurst do
 
         if [true] in result.rows do
           [[key]] =
-            Repo.query!(
+            Repo.cached_query!(
               """
                 UPDATE notification_windows SET degraded=true,generation=generation+1,contention_us=0,
                   state=CASE WHEN EXISTS(SELECT FROM notification_window_members WHERE window_id=$1 AND state='waiting') THEN 'sealed' ELSE 'empty' END

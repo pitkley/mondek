@@ -7,6 +7,8 @@ defmodule Mondek.NotificationCollectionChecks do
   """
   import Ecto.Query
 
+  require Mondek.Repo
+
   alias Mondek.{
     Assignment,
     Incident,
@@ -77,7 +79,7 @@ defmodule Mondek.NotificationCollectionChecks do
   defp evidence_for([]), do: %{}
 
   defp evidence_for(events) do
-    Repo.query!(
+    Repo.cached_query!(
       "SELECT event_id::text,evidence FROM notification_decision_work WHERE event_id=ANY($1) AND kind='individual'",
       [events]
     ).rows
@@ -95,7 +97,7 @@ defmodule Mondek.NotificationCollectionChecks do
     remaining = div(deadline - System.monotonic_time(:microsecond), 1000)
     if remaining < 1, do: Repo.rollback(:budget)
 
-    Repo.query!(
+    Repo.cached_query!(
       "SELECT set_config('statement_timeout',$1,true),set_config('lock_timeout',$1,true)",
       ["#{remaining}ms"]
     )
@@ -211,7 +213,7 @@ defmodule Mondek.NotificationCollectionChecks do
     if System.monotonic_time(:microsecond) >= deadline, do: Repo.rollback(:budget)
 
     [[at, _, _]] =
-      Repo.query!(
+      Repo.cached_query!(
         "SELECT clock_timestamp(), set_config('statement_timeout',NULL,true),set_config('lock_timeout','60ms',true)"
       ).rows
 
@@ -285,7 +287,7 @@ defmodule Mondek.NotificationCollectionChecks do
   # staging. Include ambiguous attempts and historical correlation batches.
   @doc false
   def legacy_attempts(ids) do
-    Repo.query!(
+    Repo.cached_query!(
       """
       SELECT DISTINCT o.id::text FROM occurrences o
       JOIN notification_obligations n ON n.owner_id=o.incident_id AND n.owner_kind='individual'

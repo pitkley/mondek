@@ -12,6 +12,8 @@ defmodule Mondek.NotificationCollection do
 
   import Ecto.Query
 
+  require Mondek.Repo
+
   alias Mondek.{
     NotificationBatchPolicy,
     NotificationCollectionChecks,
@@ -272,7 +274,7 @@ defmodule Mondek.NotificationCollection do
 
   defp join_due(key, clock) do
     snapshot =
-      Repo.query!(
+      Repo.cached_query!(
         """
         SELECT m.occurrence_id::text FROM notification_window_members m
         JOIN occurrences o ON o.id=m.occurrence_id
@@ -306,11 +308,11 @@ defmodule Mondek.NotificationCollection do
     snapshot = Enum.filter(snapshot, fn [id] -> MapSet.member?(accepted, id) end)
     ids = Enum.map(snapshot, fn [id] -> dump(id) end)
     # Serializes the first window and the handover at equality.
-    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 773824))", [key])
+    Repo.cached_query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 773824))", [key])
 
     NotificationCollectionChecks.budget!(deadline)
 
-    Repo.query!(
+    Repo.cached_query!(
       """
       SELECT id FROM notification_windows WHERE partition_key=$1 AND state<>'empty'
       AND (state='open' OR id IN (SELECT window_id FROM notification_window_members WHERE occurrence_id=ANY($2)))
@@ -322,7 +324,7 @@ defmodule Mondek.NotificationCollection do
     NotificationCollectionChecks.budget!(deadline)
 
     members =
-      Repo.query!(
+      Repo.cached_query!(
         """
         SELECT occurrence_id::text,job_id,deadline,state,estimated_bytes,definition,release_pending
         FROM notification_window_members WHERE occurrence_id=ANY($1)
@@ -375,7 +377,7 @@ defmodule Mondek.NotificationCollection do
     retained = for {id, _, _, _, _} <- ready, id not in overdue, do: dump(id)
 
     if retained != [] do
-      Repo.query!(
+      Repo.cached_query!(
         "UPDATE notification_window_members SET due_at=$2 WHERE occurrence_id=ANY($1)",
         [retained, DateTime.add(at, 30)]
       )
@@ -384,7 +386,7 @@ defmodule Mondek.NotificationCollection do
       revisions =
         for {id, _, _, _, _} <- ready, id not in overdue, do: checks[id].row.collection_revision
 
-      Repo.query!(
+      Repo.cached_query!(
         """
         UPDATE occurrences o SET collection_dirty=false
         FROM unnest($1::uuid[],$2::bigint[]) AS x(id,rev)
@@ -398,7 +400,7 @@ defmodule Mondek.NotificationCollection do
   end
 
   def credited(ids) do
-    Repo.query!(
+    Repo.cached_query!(
       """
       SELECT o.id::text FROM occurrences o JOIN correlation_credits c ON c.occurrence_id=o.id
       WHERE o.id=ANY($1) AND c.epoch=1 AND c.spent=0 AND c."limit">=2 AND o.message_version=1
@@ -414,7 +416,7 @@ defmodule Mondek.NotificationCollection do
   end
 
   defp seal(key, at) do
-    Repo.query!(
+    Repo.cached_query!(
       "UPDATE notification_windows SET state='sealed',generation=generation+1 WHERE partition_key=$1 AND state='open' AND closes_at<=$2 RETURNING id,generation",
       [key, at]
     ).rows
@@ -428,7 +430,7 @@ defmodule Mondek.NotificationCollection do
     unless Enum.all?(ready, &(elem(&1, 4) == definition)), do: Repo.rollback(:partition_collision)
 
     open =
-      case Repo.query!(
+      case Repo.cached_query!(
              """
              SELECT w.id,w.closes_at,w.definition,count(m.occurrence_id),coalesce(sum(m.estimated_bytes),0)
              FROM notification_windows w LEFT JOIN notification_window_members m ON m.window_id=w.id AND m.state='waiting'
@@ -455,7 +457,7 @@ defmodule Mondek.NotificationCollection do
       window = group.id || Ecto.UUID.bingenerate()
       state = if group.sealed, do: "sealed", else: "open"
 
-      Repo.query!(
+      Repo.cached_query!(
         """
         INSERT INTO notification_windows(id,partition_key,definition,closes_at,state)
         VALUES ($1,$2,$3,$4,$5)
@@ -465,14 +467,14 @@ defmodule Mondek.NotificationCollection do
         [window, key, definition, group.close, state]
       )
 
-      Repo.query!(
+      Repo.cached_query!(
         "UPDATE notification_window_members SET window_id=$2,state='waiting' WHERE occurrence_id=ANY($1)",
         [Enum.map(group.joined, &dump/1), window]
       )
 
       if group.sealed do
         [[generation]] =
-          Repo.query!("SELECT generation FROM notification_windows WHERE id=$1", [window]).rows
+          Repo.cached_query!("SELECT generation FROM notification_windows WHERE id=$1", [window]).rows
 
         Mondek.NotificationBurstWorker.enqueue!(window, generation)
       end
@@ -490,18 +492,18 @@ defmodule Mondek.NotificationCollection do
            do: Repo.rollback(:busy)
 
     [[window]] =
-      Repo.query!(
+      Repo.cached_query!(
         "UPDATE notification_window_members SET state=$2,due_at=NULL,release_pending=false WHERE occurrence_id=$1 RETURNING window_id",
         [id, state]
       ).rows
 
-    Repo.query!(
+    Repo.cached_query!(
       "UPDATE occurrences SET collection_revision=NULL,collection_dirty=false WHERE id=$1",
       [id]
     )
 
     if window do
-      Repo.query!(
+      Repo.cached_query!(
         """
         UPDATE notification_windows SET generation=generation+1,
           state=CASE WHEN EXISTS(SELECT FROM notification_window_members WHERE window_id=$1 AND state='waiting') THEN state ELSE 'empty' END

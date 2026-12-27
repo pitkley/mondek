@@ -778,6 +778,76 @@ defmodule Mondek.NotificationCollectionTest do
     assert %{"count" => 12} = Jason.decode!(bytes)
   end
 
+  test "literal statements reuse the connection plan and bind fresh parameters" do
+    require Mondek.Repo
+
+    Repo.checkout(fn ->
+      for n <- [1, 2] do
+        assert [[^n]] = Repo.cached_query!("SELECT $1::integer AS admission_probe", [n]).rows
+      end
+
+      assert [[3]] = Repo.cached_query!("SELECT $1::integer + 1 AS admission_probe", [2]).rows
+
+      assert [[2, uses]] =
+               Repo.query!("""
+               SELECT count(*),sum(custom_plans+generic_plans)::bigint FROM pg_prepared_statements
+               WHERE statement LIKE 'SELECT $1::integer% AS admission_probe'
+               """).rows
+
+      assert uses >= 3
+    end)
+  end
+
+  @tag :reboot
+  test "the freeze lock budget uses bounded statements and reuses named plans" do
+    {job, _} = sealed()
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach_many(
+        handler,
+        [[:mondek, :burst, :locking], [:mondek, :repo, :query]],
+        &__MODULE__.observe_sql/4,
+        self()
+      )
+
+    try do
+      Repo.checkout(fn ->
+        assert {:ok, {:send, _}} = admit_setup(job)
+        assert {:complete, queries} = Process.get(:freeze_sql)
+        assert length(queries) <= 23
+
+        plans =
+          Repo.query!("SELECT statement,custom_plans+generic_plans FROM pg_prepared_statements").rows
+          |> Map.new(fn [sql, uses] -> {sql, uses} end)
+
+        # The shared/exclusive guard suffix is deliberately dynamic.
+        assert Enum.count(queries, &(not Map.has_key?(plans, &1))) <= 1
+
+        assert Enum.any?(plans, fn {sql, uses} ->
+                 String.starts_with?(sql, "SELECT set_config('statement_timeout'") and uses >= 10
+               end)
+      end)
+    after
+      :telemetry.detach(handler)
+    end
+  end
+
+  def observe_sql([:mondek, :burst, :locking], _, %{phase: :freeze}, pid) when pid == self(),
+    do: Process.put(:freeze_sql, [])
+
+  def observe_sql([:mondek, :repo, :query], _, %{query: query}, pid) when pid == self() do
+    if is_list(Process.get(:freeze_sql)) do
+      if String.starts_with?(query, "SELECT clock_timestamp(), set_config") do
+        Process.put(:freeze_sql, {:complete, Process.get(:freeze_sql)})
+      else
+        Process.put(:freeze_sql, [query | Process.get(:freeze_sql)])
+      end
+    end
+  end
+
+  def observe_sql(_, _, _, _), do: :ok
+
   @tag :reboot
   test "budget failure and successful re-admission count separately for the same window" do
     {job, _} = sealed()
