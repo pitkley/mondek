@@ -451,13 +451,58 @@ A wake during an active job increments its version and preserves its queue. A ve
 
 Health capture now consults a compiled project. Under the activation lock, one upload lazily retains one revision in the ingestion process and discards it on return or rollback. This also covers condition continuity. A cold transactional miss still cannot populate the shared table.
 
-The following single-page diagnostics used the routed profile's accelerated 100 ms scheduler interval, one destination and 1,000 waiting Routine jobs. They check payloads, receipts and credits. They do not measure production p95.
-
-| Probe | Staging lag | Eligibility to first call | Last Routine staging completion | Latest join | Routine calls |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `--windows page-off 100` | 33.4 ms | 158.2 ms | 23.67 s | — | 1,000 |
-| `--windows page-on 100` | 37.0 ms | 175.8 ms | 24.63 s | 21.65 s | 100 |
-
-Neither probe recorded lock or statement timeouts. All 1,000 collected messages joined before deadline with no direct fallback. Last staging completion measures completed Routine jobs against the aligned eligibility time, including repeat staging. The probes recorded 1,359 and 1,204 completed jobs respectively. Check the completed count against the job count before interpreting that maximum.
-
 With `--windows cache 5000`, two runs of five cold uploads each produced exactly five manifest loads per run. Each warm series produced zero. Median times for 32 reports were 571 and 506 ms cold, 579 and 486 ms warm. Individual cold captures took 60 and 47 ms versus 21 and 19 ms warm. These local runs shared the host with other verification work. Repeat with matched loads and production intervals before enabling live batching.
+
+#### Matched health staging rehearsal
+
+The [reproduction commands](ACCEPTANCE-COVERAGE.md) run one controller with a 12-connection pool, a 1,000 ms Oban staging interval, a running notification scheduler and loopback HTTP. Each run uses a separate database. Use the same profile files against each controller revision, with the original application modules, migrations and test fixtures. The pre-cache build can warn about unavailable helpers used only by the separate cache probe. Do not run that probe on the baseline.
+
+The backlog starts after capture with all 1,000 Routine messages eligible together. Arrival uses serial uploads of up to 32 reports with a 100 ms pause after each Routine upload. Pages are separate uploads on the same runner. The collector groups ten checks per host across 100 hosts. The ten spaced pages per destination must each arrive within 250 ms because nearest-rank p95 of ten is the maximum. Queue wait is from job insertion to first selection and includes time before commit. Receiver time starts when ingestion returns and ends when the loopback sink reads the request. These clocks have different origins. Do not add the two measures. Attempt start and receipt duration use PostgreSQL timestamps.
+
+The three builds were baseline `3ea400d`, cache only `39327d2` and split staging `34932e4`. Runs were serial on the same host, rotating build order across workloads. Timing samples are local observations. The first baseline and cache-only batched arrival fixtures inherited a historical clock, causing 1,000 false expirations each. Those two runs are excluded. The profile now timestamps incoming events in the scratch database and rejects staging ages longer than the run. The eligibility clock for the simultaneous backlog was already aligned.
+
+| Workload | Batching | Baseline p95 | Cache p95 | Split p95 | Split latest join | Split Routine calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Backlog | Off | 26,497 ms | 18,202 ms | 96 ms | — | 1,000 |
+| Backlog | On | 28,358 ms | 21,225 ms | 118 ms | 24.28 s | 100 |
+| Arrival | Off | 2,095 ms | 1,151 ms | 94 ms | — | 1,000 |
+| Arrival | On | 2,380 ms | 1,150 ms | 122 ms | 1.59 s | 100 |
+
+All three batched split-queue backlog trials collected 1,000 members with zero direct calls, missed joins, staging retries or database timeouts. For arrival, each member has its own eligibility time. Its 20-second limit is stricter than the backlog's 30-second allowance.
+
+| Split backlog | Latest join | Last Routine staging completion | Max closer selection | Max close to admission | Last receipt observed | Page p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 24.28 s | 25.16 s | 2.15 s | 4.35 s | 34.38 s | 118 ms |
+| 2 | 23.58 s | 24.58 s | 2.24 s | 4.66 s | 34.69 s | 112 ms |
+| 3 | 23.99 s | 24.62 s | 2.09 s | 3.87 s | 33.90 s | 136 ms |
+
+The split backlog dispatched about 29 accepted messages per second including the fixed collection wait. Each probe saw at least 666 pending Routine staging jobs in the first run. The ten Immediate pages accounted for 20 completed staging jobs in every run. Comparison can wake an already staged event. Track that work independently from receiver calls. Removing a pass must preserve the version handoff and every control wake.
+
+**Storm.** With 900 CRIT failures queued first and 100 Routine failures behind them, the shared queue with caching finished staging in 22.23 s. The split workers finished Immediate staging in 26.48 s and Routine staging in 14.76 s. Latest Routine join fell from 17.27 s to 3.86 s. The last of 900 pages reached the receiver at 37.38 s with caching alone and 35.75 s with split staging. This is a saturated single destination, measured from worker startup. It is separate from the spaced page target. Keep the dedicated worker count at one. Faster staging alone would not eliminate the downstream wait.
+
+**Other single-factor trials.** A prewarmed revision gave 116 ms page p95 and 22.68 s latest join. With 5,000 host mappings the corresponding values were 119 ms and 22.86 s. Both collected all 1,000 messages. Two destinations received 1,000 Routine messages each. The first batched trial had a latest join of 29.56 s, leaving just 0.44 s of margin. Per-destination page p95 was 125 and 135 ms with collection, 118 and 133 ms without.
+
+**Extra database latency failed both targets.** The local relay requested a 1 ms sleep on each client-to-PostgreSQL read of up to 64 KiB, leaving responses untouched. Scheduling overhead and packet boundaries can add more delay. This is a sensitivity test, not a calibrated network RTT. The lag was present during preparation, staging and delivery. Routine staging finished at 75.14 s. Of 1,000 Routine messages, 561 reached staging after deadline and another seven missed collection. The other 432 joined within 29.68 s but none reached batched admission. All 1,000 went direct. The profile verified all 1,010 accepted attempts and spent credits. Drain took 348.50 s with 431 lock or statement timeouts. Pool checkout p95 was 1.85 ms. The slowest page reached the receiver at 258.93 ms, with 104.58 ms between insertion and pickup and 110.81 ms in staging.
+
+The staging executor trace counted 52,750 SQL events for 1,221 completed jobs, about 43 per job including transaction control. The most expensive individual query template checked a policy snapshot 3,669 times for 7.77 s of cumulative Ecto time. Other repeated reads included 3,446 result stream queries and 2,446 incident queries. Check which live flags can be fetched together under the same activation lock. Preserve the final owner and eligibility checks. Trace failed acquisitions separately from staging, since speeding up staging alone cannot explain why all joined work also went direct. Keep the 30-second allowance and worker limits unchanged while investigating.
+
+**Slow receiver and case lock.** The separate `3 40` routed diagnostic held the two Routine receiver slots for ten seconds. The first call took 61.71 ms at that receiver and 48.70 ms during unrelated case contention. Of 439 ingestion requests, throughput was 39.73/s, p95 latency 13.63 ms and p95 checkout 0.074 ms. Oldest queued work reached 10.73 s. This diagnostic uses the accelerated scheduler and a smaller backlog.
+
+**Paired ingestion and lock checks.** All 84 scenarios in the [seven-repetition procedure](#serial-uploads-and-pooled-ingestion) passed the workload assertions and the pooled gate. Results are milliseconds.
+
+| 100 members | Baseline p95 | Dispatch p95 | Maximum dispatch locking queries | Freeze commit p95 | Settlement commit p95 | Slowest delivery |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Independent | 16 | 19 | 63.48 | 65.20 | 35.67 | 845 |
+| Serial | 54 | 58 | 62.76 | 69.50 | 26.73 | 977 |
+
+Independent installations submitted 2,079 requests per cell. Serial uploads numbered 379 without dispatch and 378 with dispatch. One independent baseline scenario exceeded 50 ms (run 3, owner 0, p95 123 ms). Database sampling gaps of 31–55 ms overlapped that interval. Dispatch was disabled, and these gaps alone do not identify a cause. No independent dispatch scenario exceeded 50 ms. The longest independent committed freeze overlapped transaction-ID waits. Keep the outlier alongside the pooled results.
+
+**Additional checks.** With current timestamps on the page fixtures, the baseline and cache-only backlog repeats finished staging at 32.23 s and 24.52 s, with page p95 of 27.97 s and 21.60 s respectively. The earlier backlog page fixtures had historical event times, so their last staging ages are excluded. Monotonic receiver timings were independent of those timestamps.
+
+Two runners each uploaded 500 failures in chunks of up to 32 with 100 ms pauses. All 1,000 joined within 9.67 s of eligibility and reached the receiver in 100 calls. The slowest page took 142 ms. During a separate backlog drain, 344 unrelated healthy uploads succeeded with ingestion p95 of 27.18 ms and checkout p95 of 0.092 ms. Latest join was 22.63 s and page p95 was 119 ms. The initial versions of both trials produced one unexpected call each. Both passed after adding the missing runner mappings for health and monitoring loss. The origin of the extra calls was not independently confirmed.
+
+The second two-destination trial also collected every message, with latest join at 29.29 s and last Routine staging completion including repeat work at 30.53 s. Receiver p95 was 123 ms and 133 ms. Both trials left less than one second of join margin.
+
+For a shared condition, ten uploads of ten failures grew the support set to 100 members. Median upload time was 252 ms for baseline, 247 ms for cache only and 256 ms for split staging. The largest stored evidence was 44,869 bytes in each run. These capture-only samples measure a growing payload and do not establish sustainable throughput. The corrected fixture declares the condition in inventory and checks all facts for the support set. Early trials with a stream-only declaration or a failed first-fact assertion are excluded.
+
+**Decision.** Keep live batching disabled. Get an independent review of the measurements before optimizing repeated staging reads and investigating frozen batch acquisition retries under delay. Repeat the delayed trial and the two-destination workload after any change. Keep the existing worker counts, collection allowance and live eligibility checks.
