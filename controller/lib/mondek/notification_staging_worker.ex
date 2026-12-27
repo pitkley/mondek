@@ -20,20 +20,31 @@ defmodule Mondek.NotificationStagingWorker do
     # change after the worker reads its version needs exactly one more pass.
     id = Ecto.UUID.dump!(event)
 
-    [[kind, active]] =
+    [[kind, active, revision, evidence]] =
       Repo.query!(
         """
           UPDATE notification_decision_work w SET staging_version=staging_version+1
           WHERE event_id=$1 RETURNING kind, EXISTS (
-            SELECT FROM oban_jobs WHERE id=w.staging_job AND state IN ('available','scheduled','executing','retryable'))
+            SELECT FROM oban_jobs WHERE id=w.staging_job AND state IN ('available','scheduled','executing','retryable')),
+            policy_revision, CASE WHEN kind <> 'monitoring' THEN evidence END
         """,
         [id]
       ).rows
 
     unless active do
-      queue = if kind == "monitoring", do: monitoring_queue(id), else: :notification_staging
+      queue =
+        if kind == "monitoring", do: monitoring_queue(id), else: health_queue(revision, evidence)
+
       schedule!(event, queue, 0, nil)
     end
+  end
+
+  defp health_queue(revision, evidence) do
+    project = Mondek.NotificationPolicyCache.capture_project!(revision)
+
+    if NotificationDecision.immediate_health?(project, evidence),
+      do: :notification_staging_immediate,
+      else: :notification_staging
   end
 
   # Every interruption within a monitoring event has the same native loss

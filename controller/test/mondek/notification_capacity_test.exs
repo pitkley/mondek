@@ -13,6 +13,7 @@ defmodule Mondek.NotificationCapacityTest do
     NotificationQualification,
     NotificationQueues,
     NotificationRestrictions,
+    NotificationStagingWorker,
     NotificationTransactions
   }
 
@@ -75,6 +76,221 @@ defmodule Mondek.NotificationCapacityTest do
     refute NotificationPolicy.live?()
     assert NotificationPolicy.ever_live?()
     refute NotificationTransactions.status().reserved
+  end
+
+  test "a cold 32-report upload reads one manifest and replay schedules nothing", %{pages: pages} do
+    ids =
+      for i <- 1..32 do
+        {:ok, a} =
+          create_source_fixture("service", "Test #{i}", %{
+            "path" => "/",
+            "warn_percent" => 80,
+            "crit_percent" => 90
+          })
+
+        a["id"]
+      end
+
+    {:ok, _} = connect(%{"prepared" => Map.new(ids, &{&1, 1})})
+    assert {:ok, 2} = install(pages)
+    reports = Enum.map(ids, &measurement("CRIT", 1, %{"assignment_id" => &1}))
+    cache = Mondek.NotificationPolicyCache
+    :ok = Supervisor.terminate_child(Mondek.Supervisor, cache)
+    {:ok, _} = Supervisor.restart_child(Mondek.Supervisor, cache)
+    key = make_ref()
+    :ok = :telemetry.attach(key, [:mondek, :repo, :query], &__MODULE__.observe/4, self())
+
+    try do
+      assert {:ok, %{"dispositions" => results}} = Monitoring.ingest(envelope(reports), at())
+      assert Enum.all?(results, &(&1["disposition"] == "current"))
+      assert_received :manifest
+      refute_received :manifest
+      assert {:ok, %{"dispositions" => duplicates}} = Monitoring.ingest(envelope(reports), at())
+      assert Enum.all?(duplicates, &(&1["disposition"] == "duplicate"))
+      refute_received :manifest
+    after
+      :telemetry.detach(key)
+    end
+
+    assert Repo.aggregate(
+             from(j in Oban.Job, where: j.queue == "notification_staging_immediate"),
+             :count
+           ) == 32
+
+    assert :ets.info(cache, :size) == 0
+    assert Process.get(cache) == nil
+  end
+
+  def observe(
+        _,
+        _,
+        %{query: "SELECT manifest, endpoints FROM notification_policy_snapshots" <> _},
+        owner
+      )
+      when owner == self(), do: send(owner, :manifest)
+
+  def observe(
+        _,
+        _,
+        %{
+          query:
+            "SELECT policy_revision,staging_version,kind FROM notification_decision_work" <> _
+        },
+        {owner, worker}
+      )
+      when worker == self() do
+    send(owner, :version_read)
+
+    receive do
+      :continue -> :ok
+    after
+      5000 -> raise "staging race timed out"
+    end
+  end
+
+  def observe(_, _, _, _), do: :ok
+
+  test "a newer page stages before WARN and a concurrent wake keeps one pinned job", %{
+    pages: pages
+  } do
+    connect()
+    assert {:ok, 2} = install(pages)
+    assert disposition(ingest(measurement("WARN"))) == "current"
+    assert disposition(ingest(measurement("CRIT", 2))) == "current"
+
+    [warn, crit] =
+      Repo.all(
+        from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker", order_by: j.id
+      )
+
+    assert warn.queue == "notification_staging"
+    assert crit.queue == "notification_staging_immediate"
+    owner = self()
+
+    task =
+      Task.async(fn ->
+        key = make_ref()
+
+        :ok =
+          :telemetry.attach(key, [:mondek, :repo, :query], &__MODULE__.observe/4, {owner, self()})
+
+        try do
+          NotificationStagingWorker.perform(crit)
+        after
+          :telemetry.detach(key)
+        end
+      end)
+
+    assert_receive :version_read, 3000
+    event = crit.args["event_id"]
+    assert {:ok, _} = Repo.transaction(fn -> NotificationStagingWorker.enqueue!(event) end)
+    send(task.pid, :continue)
+    assert {:snooze, 0} = Task.await(task)
+    assert :ok = NotificationStagingWorker.perform(crit)
+    assert :ok = NotificationStagingWorker.perform(warn)
+
+    assert Repo.aggregate(
+             from(j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker"),
+             :count
+           ) == 2
+
+    assert [a, b] = Repo.all(Occurrence)
+
+    for row <- [a, b] do
+      assert row.projection["event"] == event
+      accept(row)
+    end
+
+    assert disposition(ingest(measurement("OK", 3))) == "current"
+
+    assert Repo.one!(
+             from j in Oban.Job,
+               where: j.worker == "Mondek.NotificationStagingWorker",
+               order_by: [desc: j.id],
+               limit: 1
+           ).queue == "notification_staging"
+  end
+
+  for {severity, blocked, slots} <- [
+        {"CRIT", :notification_staging, 2},
+        {"WARN", :notification_staging_immediate, 1}
+      ] do
+    test "#{severity} stages while all #{blocked} slots are occupied", %{pages: pages} do
+      connect()
+      assert {:ok, 2} = install(pages)
+      Process.register(self(), CapacityOwner)
+
+      start_supervised!(
+        {Oban,
+         name: CapacityWorkers,
+         repo: Repo,
+         queues: [notification_staging: 2, notification_staging_immediate: 1],
+         plugins: false}
+      )
+
+      holders = for _ <- 1..unquote(slots), do: stall(unquote(blocked))
+
+      try do
+        assert disposition(ingest(measurement(unquote(severity)))) == "current"
+        wait_for(fn -> Repo.aggregate(Occurrence, :count) == 2 end, 200)
+
+        assert length(Oban.check_queue(CapacityWorkers, queue: unquote(blocked)).running) ==
+                 unquote(slots)
+      after
+        for pid <- holders, do: send(pid, :finish)
+      end
+    end
+  end
+
+  test "comparison restages with the pinned preference but honors current denials", %{
+    pages: pages,
+    routine: routine
+  } do
+    connect()
+    assert {:ok, 2} = install(pages)
+    assert disposition(ingest(measurement("CRIT"))) == "current"
+
+    jobs =
+      from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker", order_by: j.id
+
+    initial = Repo.one!(jobs)
+    assert :ok = NotificationStagingWorker.perform(initial)
+    assert {:ok, 3} = install(routine)
+
+    assert {:ok, "pending"} =
+             NotificationRestrictions.deny(Ecto.UUID.generate(), "support", "*", "ops")
+
+    NotificationComparisonFixture.compare!()
+    assert [_, replacement] = Repo.all(jobs)
+    assert replacement.queue == "notification_staging_immediate"
+    assert replacement.args == initial.args
+    assert :ok = NotificationStagingWorker.perform(replacement)
+    denied = Repo.one!(from o in Occurrence, where: o.destination == "webhook:b")
+    refute match?({:ok, {_, _, _}}, NotificationQualification.admit_routed(denied.id))
+    refute Repo.exists?(from a in Attempt, where: a.occurrence_id == ^denied.id)
+  end
+
+  test "a pre-upgrade Routine job stays put across comparison and worker startup", %{pages: pages} do
+    connect()
+    assert {:ok, 2} = install(pages)
+    assert disposition(ingest(measurement("CRIT"))) == "current"
+    jobs = from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker"
+    original = Repo.one!(jobs)
+    assert {1, _} = Repo.update_all(jobs, set: [queue: "notification_staging"])
+    NotificationComparisonFixture.compare!()
+    assert Repo.one!(jobs).id == original.id
+    assert Repo.one!(jobs).queue == "notification_staging"
+
+    start_supervised!(
+      {Oban,
+       name: CapacityWorkers,
+       repo: Repo,
+       queues: [notification_staging: 2, notification_staging_immediate: 1],
+       plugins: false}
+    )
+
+    wait_for(fn -> Repo.get!(Oban.Job, original.id).state == "completed" end, 200)
+    assert Repo.aggregate(Occurrence, :count) == 2
   end
 
   test "health staging warms its pinned revision before transactional qualification", %{

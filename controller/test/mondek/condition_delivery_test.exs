@@ -1351,6 +1351,58 @@ defmodule Mondek.ConditionDeliveryTest do
   end
 
   @tag :tmp_dir
+  test "shared conditions stage the newest failure first and preserve continuing pages", %{
+    tmp_dir: dir
+  } do
+    alias Mondek.{NotificationPolicy, NotificationProjectPreview, NotificationStagingWorker}
+    [first, peer] = routed_checks(dir, "routine")
+    on_exit(fn -> Mondek.NotificationTransactions.reserve(false) end)
+
+    project =
+      put_in(
+        NotificationPolicy.snapshot!(1).manifest,
+        ["overrides", Access.at(0), "crit"],
+        "immediate"
+      )
+
+    assert {:ok, %{valid: true} = preview} =
+             NotificationProjectPreview.review(%{"manifest" => project})
+
+    assert {:ok, 2} =
+             NotificationPolicy.install(project, preview.review_token, 1, "operator", live: true)
+
+    job = fn event ->
+      Repo.one!(
+        from j in Oban.Job,
+          where:
+            j.worker == "Mondek.NotificationStagingWorker" and
+              fragment("?->>'event_id' = ?", j.args, ^event)
+      )
+    end
+
+    earlier = job.(shared_sample(first, "WARN", 1))
+    latest = job.(shared_sample(peer, "CRIT", 1))
+    assert earlier.queue == "notification_staging"
+    assert latest.queue == "notification_staging_immediate"
+    assert :ok = NotificationStagingWorker.perform(latest)
+    # WARN is still supported for both recipients. Only ops can see CRIT.
+    projected = from o in Occurrence, where: not is_nil(o.projection), order_by: o.destination
+    rows = Repo.all(projected)
+    assert Enum.map(rows, & &1.destination) == ~w(webhook:a webhook:b webhook:c)
+    assert :ok = NotificationStagingWorker.perform(earlier)
+    assert Repo.all(projected) == rows
+
+    for row <- rows do
+      assert row.projection["event"] == latest.args["event_id"]
+      assert {:ok, {_, attempt, _}} = NotificationQualification.admit_routed(row.id)
+      assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+    end
+
+    assert job.(shared_sample(first, "OK", 2)).queue == "notification_staging_immediate"
+    assert job.(shared_sample(peer, "OK", 2)).queue == "notification_staging"
+  end
+
+  @tag :tmp_dir
   test "an old admission lookup cannot retire the reviewed successor job", %{tmp_dir: dir} do
     [a, b] = routed_checks(dir, "routine")
 
