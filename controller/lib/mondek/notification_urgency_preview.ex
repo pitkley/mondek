@@ -39,7 +39,8 @@ defmodule Mondek.NotificationUrgencyPreview do
 
     if Map.has_key?(fact, "severity") do
       fields!(fact, @common ++ @health)
-      if Map.has_key?(fact, "impact_key"), do: key!(fact["impact_key"])
+      for field <- ~w(source_id check_key output_key), do: key!(fact[field], field)
+      if Map.has_key?(fact, "impact_key"), do: key!(fact["impact_key"], "impact_key")
 
       choices =
         Urgency.health(
@@ -142,9 +143,9 @@ defmodule Mondek.NotificationUrgencyPreview do
       do: invalid!("Unexpected scenario fields, expected #{Enum.join(allowed, ", ")}")
   end
 
-  defp key!(key) do
+  defp key!(key, field) do
     unless is_binary(key) and byte_size(key) in 1..512 and String.trim(key) != "",
-      do: invalid!("Invalid impact selector")
+      do: invalid!("Expected a nonempty #{field}")
   end
 
   defp invalid!(message), do: raise(ArgumentError, message)
