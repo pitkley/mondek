@@ -8,6 +8,8 @@ defmodule Mondek.NotificationRestrictions do
   """
   use Oban.Worker, queue: :notification_comparisons, max_attempts: 20
 
+  require Mondek.Repo
+
   alias Mondek.{
     NotificationActivation,
     NotificationPolicy,
@@ -85,7 +87,7 @@ defmodule Mondek.NotificationRestrictions do
     unless Repo.in_transaction?(), do: raise(ArgumentError, "Guard requires a transaction")
     ids = recipients |> Enum.uniq() |> Enum.sort()
 
-    Repo.query!(
+    Repo.cached_query!(
       """
       INSERT INTO notification_recipient_guards (recipient)
       SELECT id FROM unnest($1::text[]) AS ids(id) ORDER BY id ON CONFLICT DO NOTHING
@@ -135,7 +137,7 @@ defmodule Mondek.NotificationRestrictions do
 
   @doc false
   def by_scope(recipients) do
-    Repo.query!(
+    Repo.cached_query!(
       "SELECT scope,recipient FROM notification_restrictions WHERE recipient=ANY($1) AND status<>'cancelled'",
       [recipients]
     ).rows

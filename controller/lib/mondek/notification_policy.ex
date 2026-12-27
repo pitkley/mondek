@@ -6,6 +6,8 @@ defmodule Mondek.NotificationPolicy do
   A removed policy has its own revision and nil manifest. An event keeps its
   original revision even when adoption, removal or reactivation races it.
   """
+  require Mondek.Repo
+
   alias Mondek.{
     NotificationActivation,
     NotificationDestinations,
@@ -20,13 +22,13 @@ defmodule Mondek.NotificationPolicy do
   @remove_salt "notification-comparison-removal-v1"
 
   def active_revision! do
-    [[revision]] = Repo.query!("SELECT revision FROM notification_policy_pointer").rows
+    [[revision]] = Repo.cached_query!("SELECT revision FROM notification_policy_pointer").rows
     revision
   end
 
   def live? do
     [[live]] =
-      Repo.query!(
+      Repo.cached_query!(
         "SELECT live FROM notification_policy_snapshots JOIN notification_policy_pointer USING (revision)"
       ).rows
 
@@ -35,7 +37,9 @@ defmodule Mondek.NotificationPolicy do
 
   def live?(revision) do
     [[live]] =
-      Repo.query!("SELECT live FROM notification_policy_snapshots WHERE revision=$1", [revision]).rows
+      Repo.cached_query!("SELECT live FROM notification_policy_snapshots WHERE revision=$1", [
+        revision
+      ]).rows
 
     live
   end

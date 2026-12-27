@@ -6,6 +6,8 @@ defmodule Mondek.NotificationActivation do
   successful start gets its own generation, even for an unchanged file.
   """
   require Logger
+  require Mondek.Repo
+
   alias Mondek.{NotificationDelivery, NotificationOwnership, NotificationQueues, Repo}
 
   @live_timeout 2_000
@@ -258,7 +260,7 @@ defmodule Mondek.NotificationActivation do
 
   @doc "Take shared activation at the beginning of a planning or admission transaction."
   def lock! do
-    Repo.query!("SELECT pg_advisory_xact_lock_shared(774022)")
+    Repo.cached_query!("SELECT pg_advisory_xact_lock_shared(774022)")
     check_binding!("SELECT generation,file_revision FROM notification_activation FOR SHARE")
   end
 
