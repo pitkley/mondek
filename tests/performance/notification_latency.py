@@ -7,13 +7,16 @@ import os
 from pathlib import Path
 
 
+DELAY_US = int(os.environ.get("MONDEK_RELAY_US", "1000"))
+
+
 async def copy(
     source: asyncio.StreamReader, destination: asyncio.StreamWriter, delay: bool
 ) -> None:
     try:
         while packet := await source.read(65536):
             if delay:
-                await asyncio.sleep(0.001)
+                await asyncio.sleep(DELAY_US / 1_000_000)
             destination.write(packet)
             await destination.drain()
     except ConnectionError:
@@ -37,11 +40,12 @@ async def main() -> int:
             "profiles/notification_routed.exs",
             "--windows",
             "matched",
-            "latency",
-            "on",
+            os.environ.get("MONDEK_WORKLOAD", "backlog"),
+            os.environ.get("MONDEK_BATCHING", "on"),
             cwd=Path(__file__).resolve().parents[2] / "controller",
             env={
                 **os.environ,
+                "MONDEK_RELAY_US": str(DELAY_US),
                 "MIX_ENV": "test",
                 "PGPORT": str(port),
                 "PGHOST": "127.0.0.1",

@@ -779,6 +779,46 @@ defmodule Mondek.NotificationCollectionTest do
   end
 
   @tag :reboot
+  test "budget failure and successful re-admission count separately for the same window" do
+    {job, _} = sealed()
+    key = Ecto.UUID.dump!(job.args["burst_id"])
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach_many(
+        handler,
+        [[:mondek, :burst, :locking], [:mondek, :burst, :admission]],
+        &__MODULE__.observe_admission/4,
+        self()
+      )
+
+    try do
+      prior = Map.get(Mondek.NotificationTransactions.status().admission, :budget, 0)
+      assert {:ok, :contended} = Mondek.NotificationBurst.admit(job)
+      assert Mondek.NotificationTransactions.status().admission.budget == prior + 1
+      assert_received {:admission, :budget, ^key}
+      refute Repo.exists?(Attempt)
+      assert {:ok, {:send, _}} = admit_setup(job)
+      assert_received {:admission, :frozen, ^key}
+      refute_received {:admission, :frozen, _}
+    after
+      :telemetry.detach(handler)
+    end
+  end
+
+  def observe_admission([:mondek, :burst, :locking], _, %{phase: :freeze}, pid)
+      when pid == self() do
+    unless Process.put(:delayed_first_lock, true), do: Process.sleep(55)
+  end
+
+  def observe_admission([:mondek, :burst, :admission], %{count: 1}, meta, pid)
+      when pid == self() do
+    send(pid, {:admission, meta.outcome, meta.window})
+  end
+
+  def observe_admission(_, _, _, _), do: :ok
+
+  @tag :reboot
   test "five seconds of cumulative acquisition retries degrades a sealed generation" do
     {job, [owner | _]} = sealed()
 

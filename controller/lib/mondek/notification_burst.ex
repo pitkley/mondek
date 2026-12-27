@@ -63,7 +63,7 @@ defmodule Mondek.NotificationBurst do
 
         # Count only this execution's retry backoff and failed acquisition.
         # Neither receiver queue time nor message preparation is contention.
-        case transact(fn ->
+        case acquisition(key, fn ->
                started = System.monotonic_time(:microsecond)
                Process.put({__MODULE__, :acquisition}, started)
                freeze(snapshot)
@@ -71,7 +71,7 @@ defmodule Mondek.NotificationBurst do
           {:error, {:owners, busy}} ->
             contention(snapshot, busy, backoff_us)
 
-          {:error, why} when why in [:budget, :notification_lock_timeout] ->
+          {:error, why} when why in [:budget, :server_cancel, :notification_lock_timeout] ->
             contention(snapshot, [], backoff_us)
 
           result ->
@@ -82,12 +82,40 @@ defmodule Mondek.NotificationBurst do
     end
   end
 
-  defp transact(fun) do
+  # Emit after rollback or commit, outside the lock budget. Only outcome is
+  # a metric label. The window key is for correlating retries in diagnostics.
+  defp acquisition(key, fun) do
+    result = transact(fun, :server_cancel)
+
+    outcome =
+      case result do
+        {:ok, {:send, _}} -> :frozen
+        {:ok, :changed} -> :changed
+        {:error, {:owners, _}} -> :owner_busy
+        {:error, :notification_lock_timeout} -> :lock_timeout
+        {:error, why} when why in [:budget, :server_cancel] -> why
+        _ -> :other
+      end
+
+    report(key, outcome)
+    result
+  end
+
+  defp report(key, outcome) do
+    NotificationTransactions.record_admission(outcome)
+
+    :telemetry.execute([:mondek, :burst, :admission], %{count: 1}, %{
+      outcome: outcome,
+      window: key
+    })
+  end
+
+  defp transact(fun, cancel_reason \\ :budget) do
     NotificationTransactions.transaction(:routine, fun)
   rescue
     e in Postgrex.Error ->
       if e.postgres[:code] == :query_canceled,
-        do: {:error, :budget},
+        do: {:error, cancel_reason},
         else: reraise(e, __STACKTRACE__)
   end
 
@@ -589,54 +617,58 @@ defmodule Mondek.NotificationBurst do
       backoff_us + System.monotonic_time(:microsecond) -
         Process.delete({__MODULE__, :acquisition})
 
-    transact(fn ->
-      lock_window!(s)
+    result =
+      transact(fn ->
+        lock_window!(s)
 
-      [[degrade]] =
-        Repo.query!(
-          """
-            UPDATE notification_windows SET contention_generation=generation,
-              contention_us=CASE WHEN contention_generation=generation THEN contention_us ELSE 0 END + $2
-            WHERE id=$1 RETURNING contention_us>=5000000
-          """,
-          [s.key, elapsed]
-        ).rows
-
-      result =
-        Repo.query!(
-          """
-            WITH counts AS (
-              SELECT occurrence_id,CASE WHEN busy_generation=$2 THEN busy_count+1 ELSE 1 END AS n
-              FROM notification_window_members WHERE window_id=$1 AND state='waiting' AND NOT frozen
-                AND ($3 OR occurrence_id=ANY($4))
-            )
-            UPDATE notification_window_members m SET busy_generation=$2,busy_count=c.n,
-              release_pending=$3 OR c.n>=3,
-              state=CASE WHEN $3 OR c.n>=3 THEN 'candidate' ELSE m.state END,
-              window_id=CASE WHEN $3 OR c.n>=3 THEN NULL ELSE window_id END,
-              due_at=CASE WHEN $3 OR c.n>=3 THEN statement_timestamp() ELSE due_at END
-            FROM counts c WHERE m.occurrence_id=c.occurrence_id RETURNING m.release_pending
-          """,
-          [s.key, s.gen, degrade, Enum.map(busy, &dump/1)]
-        )
-
-      if [true] in result.rows do
-        [[key]] =
+        [[degrade]] =
           Repo.query!(
             """
-              UPDATE notification_windows SET degraded=true,generation=generation+1,contention_us=0,
-                state=CASE WHEN EXISTS(SELECT FROM notification_window_members WHERE window_id=$1 AND state='waiting') THEN 'sealed' ELSE 'empty' END
-              WHERE id=$1 RETURNING partition_key
+              UPDATE notification_windows SET contention_generation=generation,
+                contention_us=CASE WHEN contention_generation=generation THEN contention_us ELSE 0 END + $2
+              WHERE id=$1 RETURNING contention_us>=5000000
             """,
-            [s.key]
+            [s.key, elapsed]
           ).rows
 
-        Oban.insert!(NotificationCollection.new(%{partition: key}))
-        Mondek.NotificationBurstWorker.schedule!(s.key)
-        :changed
-      else
-        :contended
-      end
-    end)
+        result =
+          Repo.query!(
+            """
+              WITH counts AS (
+                SELECT occurrence_id,CASE WHEN busy_generation=$2 THEN busy_count+1 ELSE 1 END AS n
+                FROM notification_window_members WHERE window_id=$1 AND state='waiting' AND NOT frozen
+                  AND ($3 OR occurrence_id=ANY($4))
+              )
+              UPDATE notification_window_members m SET busy_generation=$2,busy_count=c.n,
+                release_pending=$3 OR c.n>=3,
+                state=CASE WHEN $3 OR c.n>=3 THEN 'candidate' ELSE m.state END,
+                window_id=CASE WHEN $3 OR c.n>=3 THEN NULL ELSE window_id END,
+                due_at=CASE WHEN $3 OR c.n>=3 THEN statement_timestamp() ELSE due_at END
+              FROM counts c WHERE m.occurrence_id=c.occurrence_id RETURNING m.release_pending
+            """,
+            [s.key, s.gen, degrade, Enum.map(busy, &dump/1)]
+          )
+
+        if [true] in result.rows do
+          [[key]] =
+            Repo.query!(
+              """
+                UPDATE notification_windows SET degraded=true,generation=generation+1,contention_us=0,
+                  state=CASE WHEN EXISTS(SELECT FROM notification_window_members WHERE window_id=$1 AND state='waiting') THEN 'sealed' ELSE 'empty' END
+                WHERE id=$1 RETURNING partition_key
+              """,
+              [s.key]
+            ).rows
+
+          Oban.insert!(NotificationCollection.new(%{partition: key}))
+          Mondek.NotificationBurstWorker.schedule!(s.key)
+          :changed
+        else
+          :contended
+        end
+      end)
+
+    if result == {:ok, :changed}, do: report(s.key, :contention_release)
+    result
   end
 end
