@@ -161,14 +161,22 @@ defmodule NotificationMatched do
           total = (length(ids) + length(pages)) * copies
           calls = collect(total, [])
           Windows.await_receipts(total, now() + 15_000_000)
-          elapsed = (now() - ready) / 1000
+          received = now()
+          elapsed = (received - ready) / 1000
+          staging_at_receipt = stages()
 
           continued =
             if background, do: NotificationIngestion.stop(background) |> Map.delete(:samples)
 
-          result = summarize(mode, batching, calls, ids, copies, probes, elapsed, group_size)
+          staging = wait_for_staging(staging_at_receipt, received + 15_000_000)
+          staging_wait_ms = (now() - received) / 1000
+
+          result =
+            summarize(mode, batching, calls, ids, copies, probes, elapsed, group_size, staging)
 
           Map.merge(result, %{
+            staging_at_receipt: staging_at_receipt,
+            staging_wait_ms: staging_wait_ms,
             calibration: calibration,
             destinations: copies,
             group_size: group_size,
@@ -233,7 +241,7 @@ defmodule NotificationMatched do
     end)
   end
 
-  defp summarize(mode, batching, calls, ids, copies, probes, elapsed, group_size) do
+  defp summarize(mode, batching, calls, ids, copies, probes, elapsed, group_size, staging) do
     arriving = mode in ~w(arrival concurrent)
     if mode != "storm", do: 10 = map_size(probes)
 
@@ -249,6 +257,13 @@ defmodule NotificationMatched do
 
     Windows.check_receipts((length(ids) + map_size(probes)) * copies)
     verify_receivers!(calls)
+
+    receive do
+      {:sample, _, _, _, _} -> raise "unexpected additional receiver call"
+    after
+      0 -> :ok
+    end
+
     samples = samples(urgent, probes)
     true = length(samples) == map_size(probes) * copies
     stats = Windows.metrics()
@@ -259,7 +274,6 @@ defmodule NotificationMatched do
     lags = Enum.map(samples, & &1.call_ms) |> Enum.sort()
     p95 = Enum.at(lags, ceil(length(lags) * 0.95) - 1)
 
-    staging = stages()
     direct = Enum.count(routine, fn {_, _, doc, _} -> doc["kind"] != "routine_burst" end)
 
     page_p95 =
@@ -507,6 +521,17 @@ defmodule NotificationMatched do
         receipt_ms: receipt,
         target: target
       }
+    end
+  end
+
+  # A comparison can request another staging pass after delivery. Preserve
+  # receipt timings and bound the extra observation independently.
+  defp wait_for_staging(snapshot, deadline) do
+    if Enum.any?(snapshot, fn {_, s} -> s.jobs != s.completed end) and now() < deadline do
+      Process.sleep(100)
+      wait_for_staging(stages(), deadline)
+    else
+      snapshot
     end
   end
 
