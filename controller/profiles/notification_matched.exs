@@ -77,12 +77,18 @@ defmodule NotificationMatched do
     "mondek_routed_" <> _ = Repo.config()[:database]
     true = batching in ~w(on off)
     true = mode in ~w(backlog arrival storm dual large concurrent continued warm latency)
-    targets = if mode == "dual", do: ~w(sink peer), else: ["sink"]
+    copies = if mode == "dual", do: 2, else: env_int("DESTINATIONS", 1, [1, 2])
+    targets = Enum.take(~w(sink peer), copies)
+    group_size = env_int("WINDOW_SIZE", 10, [10, 100])
+    size = env_int("MESSAGES", 1000, [400, 1000])
+    true = size == 1000 or mode in ~w(arrival backlog latency)
+    calibration = calibrate()
+    trace = mode == "latency" or System.get_env("MONDEK_RELAY_US") != nil
 
     {ids, pages} =
       if mode == "storm",
         do: Enum.split(Windows.seed(100), 100),
-        else: Enum.split(Windows.seed(101), 1000)
+        else: Enum.split(Windows.seed(div(size, 10) + 1), size)
 
     hosts =
       if mode == "large",
@@ -98,14 +104,22 @@ defmodule NotificationMatched do
         {runner, source} -> runner_grants(runner["installation_id"], source)
       end
 
-    Windows.policy(hosts, batching, targets, grants)
+    Windows.policy(hosts, batching, targets, grants, group_size)
     if mode == "warm", do: Mondek.NotificationPolicyCache.warm!(2)
     arriving = mode in ~w(arrival concurrent)
     table = :ets.new(:waits, [:duplicate_bag, :public])
     :ok = :telemetry.attach(__MODULE__, [:mondek, :repo, :query], &Windows.query/4, table)
 
+    :ok =
+      :telemetry.attach(
+        {__MODULE__, :admission},
+        [:mondek, :burst, :admission],
+        &__MODULE__.observe/4,
+        table
+      )
+
     try do
-      if mode == "latency" do
+      if trace do
         :ok =
           :telemetry.attach_many(
             {__MODULE__, :statements},
@@ -144,7 +158,6 @@ defmodule NotificationMatched do
         try do
           probes = submit(mode, primary, other, pages, ready)
           traffic_done = now()
-          copies = length(targets)
           total = (length(ids) + length(pages)) * copies
           calls = collect(total, [])
           Windows.await_receipts(total, now() + 15_000_000)
@@ -153,9 +166,14 @@ defmodule NotificationMatched do
           continued =
             if background, do: NotificationIngestion.stop(background) |> Map.delete(:samples)
 
-          result = summarize(mode, batching, calls, ids, copies, probes, elapsed)
+          result = summarize(mode, batching, calls, ids, copies, probes, elapsed, group_size)
 
           Map.merge(result, %{
+            calibration: calibration,
+            destinations: copies,
+            group_size: group_size,
+            routine_messages: length(ids),
+            admission: admission(table),
             preparation_ms: (ready - start) / 1000,
             submit_ms: (traffic_done - ready) / 1000,
             delivered_per_second: total * 1000 / elapsed,
@@ -168,7 +186,8 @@ defmodule NotificationMatched do
         end
       end)
     after
-      if mode == "latency", do: :telemetry.detach({__MODULE__, :statements})
+      :telemetry.detach({__MODULE__, :admission})
+      if trace, do: :telemetry.detach({__MODULE__, :statements})
       :telemetry.detach(__MODULE__)
       :ets.delete(table)
     end
@@ -190,7 +209,7 @@ defmodule NotificationMatched do
       end
 
     # Ten probes spread over the upload stream, one after each selected chunk.
-    positions = if other, do: 0..9, else: 1..28//3
+    positions = if other || length(primary) < 900, do: 0..9, else: 1..28//3
     schedule = Map.new(Enum.zip(positions, pages))
 
     probes =
@@ -214,14 +233,20 @@ defmodule NotificationMatched do
     end)
   end
 
-  defp summarize(mode, batching, calls, ids, copies, probes, elapsed) do
+  defp summarize(mode, batching, calls, ids, copies, probes, elapsed, group_size) do
     arriving = mode in ~w(arrival concurrent)
     if mode != "storm", do: 10 = map_size(probes)
 
     {urgent, routine} =
       Enum.split_with(calls, fn {_, _, doc, _} -> doc["urgency"] == "immediate" end)
 
-    Windows.check_payloads(for({id, _, doc, _} <- routine, do: {id, doc}), ids, copies)
+    Windows.check_payloads(
+      for({id, _, doc, _} <- routine, do: {id, doc}),
+      ids,
+      copies,
+      group_size
+    )
+
     Windows.check_receipts((length(ids) + map_size(probes)) * copies)
     verify_receivers!(calls)
     samples = samples(urgent, probes)
@@ -275,6 +300,50 @@ defmodule NotificationMatched do
           else: samples
         )
     }
+  end
+
+  defp env_int(key, default, allowed) do
+    value = String.to_integer(System.get_env("MONDEK_" <> key, Integer.to_string(default)))
+    true = value in allowed
+    value
+  end
+
+  defp calibrate do
+    if delay = System.get_env("MONDEK_RELAY_US") do
+      %{
+        requested_us: String.to_integer(delay),
+        direct: probe_db(55433),
+        relay: probe_db(Repo.config()[:port])
+      }
+    end
+  end
+
+  defp probe_db(port) do
+    opts = Keyword.take(Repo.config(), [:username, :password, :database])
+    {:ok, conn} = Postgrex.start_link([hostname: "127.0.0.1", port: port] ++ opts)
+
+    try do
+      for {kind, options} <- [raw: [], cached: [cache_statement: "calibration"]], into: %{} do
+        run = fn -> Postgrex.query!(conn, "SELECT 1", [], options) end
+        run.()
+        times = for _ <- 1..101, do: elem(:timer.tc(run), 0)
+        {kind, %{median_us: Enum.at(Enum.sort(times), 50)}}
+      end
+    after
+      GenServer.stop(conn)
+    end
+  end
+
+  defp admission(table) do
+    :ets.lookup(table, :admission)
+    |> Enum.group_by(&elem(&1, 1), &elem(&1, 2))
+    |> Map.new(fn {outcome, keys} ->
+      {outcome, %{count: length(keys), windows: length(Enum.uniq(keys))}}
+    end)
+  end
+
+  def observe([:mondek, :burst, :admission], _, meta, table) do
+    :ets.insert(table, {:admission, meta.outcome, meta.window})
   end
 
   # Instrument the isolated database-latency probe only. Aggregate by SQL

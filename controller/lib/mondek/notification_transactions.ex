@@ -15,6 +15,20 @@ defmodule Mondek.NotificationTransactions do
   end
 
   def reserve(enabled), do: GenServer.call(__MODULE__, {:reserve, enabled})
+
+  def record_admission(outcome)
+      when outcome in [
+             :budget,
+             :server_cancel,
+             :frozen,
+             :changed,
+             :owner_busy,
+             :lock_timeout,
+             :other,
+             :contention_release
+           ],
+      do: GenServer.cast(__MODULE__, {:admission, outcome})
+
   def status, do: GenServer.call(__MODULE__, :status)
 
   # Legacy receipts have no timeout replay protocol.
@@ -49,7 +63,7 @@ defmodule Mondek.NotificationTransactions do
   @impl true
   def init(slots) do
     reserve = Application.get_env(:mondek, :notification_reserve, false)
-    {:ok, %{limit: slots, active: %{}, waiting: [], reserve: reserve}}
+    {:ok, %{limit: slots, admission: %{}, active: %{}, waiting: [], reserve: reserve}}
   end
 
   @impl true
@@ -66,6 +80,7 @@ defmodule Mondek.NotificationTransactions do
   def handle_call(:status, _, state) do
     {:reply,
      %{
+       admission: state.admission,
        limit: state.limit,
        reserved: state.reserve,
        routine: routine(state),
@@ -74,6 +89,10 @@ defmodule Mondek.NotificationTransactions do
   end
 
   @impl true
+  def handle_cast({:admission, outcome}, state) do
+    {:noreply, update_in(state.admission, &Map.update(&1, outcome, 1, fn n -> n + 1 end))}
+  end
+
   def handle_cast({:release, ref}, state) do
     Process.demonitor(ref, [:flush])
     {:noreply, release(state, ref)}

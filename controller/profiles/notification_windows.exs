@@ -484,7 +484,7 @@ defmodule NotificationWindowsProfile do
     end
   end
 
-  def policy(ids, mode, targets \\ ["sink"], grants \\ []) do
+  def policy(ids, mode, targets \\ ["sink"], grants \\ [], group_size \\ 10) do
     prior = NotificationPolicy.snapshot!(1)
 
     hosts =
@@ -492,7 +492,7 @@ defmodule NotificationWindowsProfile do
         %{
           "target_kind" => "host",
           "target_key" => id,
-          "host" => "web-#{div(i, 10)}",
+          "host" => "web-#{div(i, group_size)}",
           "environment" => "prod"
         }
       end)
@@ -664,7 +664,7 @@ defmodule NotificationWindowsProfile do
     end
   end
 
-  def check_payloads(docs, ids, copies \\ 1) do
+  def check_payloads(docs, ids, copies \\ 1, group_size \\ 10) do
     expected =
       Repo.query!("""
       SELECT (CASE WHEN m.frozen THEN m.window_id ELSE o.id END)::text,o.projection->'body'
@@ -678,7 +678,7 @@ defmodule NotificationWindowsProfile do
 
     # Reconstruct the intended host from the fixture, independently of the
     # stored partition and the renderer. No window can mix two host groups.
-    hosts = ids |> Enum.with_index() |> Map.new(fn {id, i} -> {id, div(i, 10)} end)
+    hosts = ids |> Enum.with_index() |> Map.new(fn {id, i} -> {id, div(i, group_size)} end)
 
     memberships =
       Repo.query!("""
