@@ -510,3 +510,32 @@ For a shared condition, ten uploads of ten failures grew the support set to 100 
 #### Diagnosing admission retries
 
 On a running controller, inspect `Mondek.NotificationTransactions.status().admission` in the release console. The counters are local to this process lifetime. Missing keys mean zero. Track changes over an interval. Repeated `budget` (local deadline) or `server_cancel` (PostgreSQL query cancellation, including statement timeout) with few `frozen` outcomes indicates admission pressure. Check `owner_busy` and `lock_timeout` separately. A `changed` result means the candidate set changed during validation. A `contention_release` records a committed release after contention and can follow a failed attempt. Neither is a delivery count. The profile also reports distinct affected windows using the `[:mondek, :burst, :admission]` telemetry event. Aggregate its count by outcome only. Never use window identifiers as metric labels.
+
+#### Prepared statement comparison
+
+The controller prepares fixed SQL literals once per connection when named statements are available. The statement name depends on the SQL text. Parameters, returned rows and authorization decisions are never cached by this change. Deployments using a connection pooler need support for named prepared statements to reproduce these results. The 50 ms budget, per-statement timeout updates, activation and owner locks, final guards, collection deadline and queue sizes are unchanged.
+
+Before enabling caching, forced custom and generic EXPLAIN plans on a 400-message fixture both used the occurrences index and scanned the small claims table for 10 and 100 IDs. The generic credits lookup retained its index at 100 IDs where the custom plan switched to a sequential scan. These are representative lock queries on a small database. Production history and data distribution can change the plan.
+
+Three isolated builds processed 400 Routine arrivals in groups of ten per host plus ten spaced Immediate pages. Each used a fresh database and the same loopback relay with 750 µs requested per upstream chunk. The extra delay column subtracts direct from relayed warm prepared SELECT 1 median latency (101 samples each). Raw SELECT 1 includes preparation. Each row is a single diagnostic run. Timing differences between rows include variations in relay and system load.
+
+| Revision | Direct → relay, prepared | Extra delay | Direct → relay, raw | Latest join | Page p95 | Routine HTTP calls | Drain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Counters only, `430c534` | 249 → 1,209 µs | 960 µs | 505 → 2,518 µs | 2.93 s | 216 ms | 400 direct | 198.57 s |
+| Admission and shared guards, `994bc20` | 250 → 1,354 µs | 1,104 µs | 487 → 2,544 µs | 2.62 s | 217 ms | 40 batches | 53.53 s |
+| Plus staging, `62881f8` | 251 → 1,469 µs | 1,218 µs | 476 → 2,570 µs | 2.42 s | 213 ms | 40 batches | 52.65 s |
+
+All messages joined before deadline in all three arrival trials. The baseline recorded 1,226 local budget failures, 172 server cancellations, four owner conflicts and 40 releases after contention. Every window fell back. After admission caching all 40 froze on their first attempt. With staging caching there was one local budget retry and 40 successful freezes. The slowest initial staging time across the builds was 2.52, 2.49 and 2.19 seconds respectively. The admission change explains most of the benefit in this workload. One run per build cannot establish the size of the incremental staging improvement.
+
+An earlier exploratory run with 731 µs added delay had 35 budget failures but still collected every window. An attempted comparison that loaded inconsistent module versions during recompilation failed and was discarded. Use independent build directories and avoid recompiling under a running profile.
+
+**Delayed restart stress test.** Two runs with 1,000 simultaneously eligible messages and 100 members per host exercised large windows. This differs from the original ten-member backlog. Prepared SELECT 1 medians were 252 → 1,285 and 255 → 1,394 µs (raw 475 → 2,574 and 480 → 2,690 µs). Both runs froze all eight formed windows, each with one budget retry and one owner conflict across the workload. Page p95 was 197 and 200 ms. All expected payloads, attempts, credits and claim checks passed.
+
+| Trial | Batched members | Staged late | Other misses | Individual calls | Last initial staging | Delivery elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `62881f8` | 746 | 252 | 2 | 254 | 39.83 s | 46.16 s |
+| Same controller, `642aefd` profile | 769 | 228 | 3 | 231 | 38.64 s | 44.40 s |
+
+The first run still had 25 incomplete Routine staging jobs at inspection. The repeat recorded 54 outstanding at receipt. All 1,262 Routine jobs were complete after 1.58 additional seconds, with no additional calls observed. The first run's final job state remains unknown. Preserve the separate clocks for initial eligibility, delivery and later staging work.
+
+**Decision after review 11.** Admission caching restored batching during the short arrival test. The delayed backlog still exceeds the 30-second allowance and produces hundreds of individual calls. Keep live batching off. Repeat the full arrival, backlog, multiple destination and contention gates before rollout. Assess staging reads and repeat passes separately before considering a change to restart acceptance.
