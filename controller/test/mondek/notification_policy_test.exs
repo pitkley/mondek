@@ -82,6 +82,46 @@ defmodule Mondek.NotificationPolicyTest do
              end)
   end
 
+  test "the same revision can identify different policies in separate Repo processes" do
+    insert_snapshot(1, manifest())
+    assert {_, %{operator: %{"recipient" => "ops"}}} = first = NotificationPolicy.compiled!(1)
+
+    # Shadow the history on a private connection without requiring CREATEDB in CI.
+    pool = start_supervised!({Repo, name: nil, pool: DBConnection.ConnectionPool, pool_size: 1})
+    original = Repo.put_dynamic_repo(pool)
+
+    try do
+      Repo.checkout(fn ->
+        Repo.query!(
+          "CREATE TEMP TABLE notification_policy_snapshots (LIKE public.notification_policy_snapshots INCLUDING DEFAULTS)"
+        )
+
+        insert_snapshot(1, manifest("other"))
+        assert {_, %{operator: %{"recipient" => "other"}}} = NotificationPolicy.compiled!(1)
+      end)
+    after
+      Repo.put_dynamic_repo(original)
+    end
+
+    assert NotificationPolicy.compiled!(1) == first
+  end
+
+  test "a delayed fill from a prior cache owner cannot populate the new history" do
+    cache = Mondek.NotificationPolicyCache
+    insert_snapshot(1, manifest())
+    old_table = :ets.whereis(cache)
+    value = NotificationPolicy.compiled!(1)
+    key = {Process.whereis(Repo), 1}
+    assert :ets.member(old_table, key)
+
+    NotificationPolicyFixture.reset!()
+    insert_snapshot(1, nil)
+    refute :ets.whereis(cache) == old_table
+    assert :ok = GenServer.call(cache, {old_table, key, value})
+    refute :ets.member(cache, key)
+    assert {nil, nil} = NotificationPolicy.compiled!(1)
+  end
+
   test "concurrent fills, removal, reactivation, eviction and fixture reuse" do
     cache = Mondek.NotificationPolicyCache
     insert_snapshot(1, manifest())
