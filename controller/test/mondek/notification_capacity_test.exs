@@ -78,6 +78,44 @@ defmodule Mondek.NotificationCapacityTest do
     refute NotificationTransactions.status().reserved
   end
 
+  test "a padded inventory key cannot roll back a live upload or block staging", %{pages: pages} do
+    connect()
+    assert {:ok, 2} = install(pages)
+    normal = measurement("WARN")
+    id = "10000000-0000-4000-8000-000000000002"
+    padded = "disk" <> String.duplicate(" ", 600)
+    assert Mondek.Parameters.text?(padded, 200)
+
+    assert {1, _} =
+             Repo.update_all(from(a in Assignment, where: a.id == ^id), set: [source_key: padded])
+
+    report =
+      measurement("CRIT", 1, %{"assignment_id" => id})
+      |> put_in(["results", Access.at(0), "key"], "readiness")
+
+    assert {:ok,
+            %{"dispositions" => [%{"disposition" => "current"}, %{"disposition" => "current"}]}} =
+             Monitoring.ingest(envelope([normal, report]), at())
+
+    jobs =
+      Repo.all(
+        from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker", order_by: j.id
+      )
+
+    assert Enum.map(jobs, & &1.queue) == ~w(notification_staging notification_staging_immediate)
+
+    for job <- jobs do
+      assert :ok = NotificationStagingWorker.perform(job)
+
+      assert Repo.aggregate(
+               from(o in Occurrence,
+                 where: fragment("?->>'event' = ?", o.projection, ^job.args["event_id"])
+               ),
+               :count
+             ) == 2
+    end
+  end
+
   test "a cold 32-report upload reads one manifest and replay schedules nothing", %{pages: pages} do
     ids =
       for i <- 1..32 do

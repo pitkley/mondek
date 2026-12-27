@@ -59,9 +59,11 @@ defmodule Mondek.NotificationUrgency do
   def health(%__MODULE__{} = project, fact, check, output) do
     preferences!(check, @health, false)
     preferences!(output, @health, false)
-    scope = {identity!(fact, "source_id"), identity!(fact, "check_key")}
-    key = identity!(fact, "output_key")
-    impact = optional!(fact, "impact_key")
+    # Inventory identities are already admitted. Match them verbatim: applying
+    # manifest limits here could abort every report in the runner's upload.
+    scope = {fact["source_id"], fact["check_key"]}
+    key = fact["output_key"]
+    impact = fact["impact_key"]
 
     Map.new(@health, fn field ->
       choice =

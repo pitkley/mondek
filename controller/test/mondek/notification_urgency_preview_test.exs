@@ -14,6 +14,13 @@ defmodule Mondek.NotificationUrgencyPreviewTest do
   defp sample, do: @scenario |> File.read!() |> Jason.decode!()
   defp project, do: @policy |> File.read!() |> Jason.decode!()
 
+  test "offline health examples still require valid selector keys" do
+    for field <- ~w(source_id check_key output_key impact_key) do
+      scenario = put_in(sample(), ["facts", Access.at(0), field], String.duplicate("x", 513))
+      assert_raise ArgumentError, fn -> Simulation.preview!(project(), scenario) end
+    end
+  end
+
   test "loss rules and facts require textual installation UUIDs" do
     for invalid <- ["east", "1234567890123456", String.duplicate("x", 36)] do
       policy = put_in(project(), ["loss_overrides", Access.at(0), "runner_id"], invalid)

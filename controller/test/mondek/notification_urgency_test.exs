@@ -38,6 +38,22 @@ defmodule Mondek.NotificationUrgencyTest do
            }
   end
 
+  test "admitted keys match literally while policy selectors remain strict" do
+    policy = Urgency.compile!(@project)
+
+    for field <- ~w(source_id check_key output_key) do
+      padded = @fact[field] <> String.duplicate(" ", 600)
+      fact = Map.put(@fact, field, padded)
+
+      assert %{urgency: "immediate", origin: "installation_default"} =
+               Urgency.health(policy, fact)["crit"]
+
+      assert_raise ArgumentError, ~r/Expected a nonempty/, fn ->
+        Urgency.compile!(%{@project | "overrides" => [Map.put(@output, field, padded)]})
+      end
+    end
+  end
+
   test "resolve fields independently across runners, without prefix expansion" do
     for rules <- [[@check, @output], [@output, @check]], runner <- [@east, @west] do
       policy = Urgency.compile!(%{@project | "overrides" => rules})
