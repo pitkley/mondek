@@ -8,6 +8,8 @@ defmodule Mondek.NotificationQualification do
   """
   import Ecto.Query
 
+  require Mondek.Repo
+
   alias Mondek.{
     Attempt,
     CorrelationCredit,
@@ -514,7 +516,7 @@ defmodule Mondek.NotificationQualification do
 
   defp prepare(event, id, snapshot \\ nil) do
     case snapshot ||
-           Repo.query!(
+           Repo.cached_query!(
              "SELECT kind,owner_id::text,policy_revision,evidence FROM notification_decision_work WHERE event_id=$1",
              [Ecto.UUID.dump!(event)]
            ).rows do
@@ -602,7 +604,7 @@ defmodule Mondek.NotificationQualification do
          %Occurrence{projection: %{"purpose" => "failure"} = p},
          original
        ) do
-    case Repo.query!(
+    case Repo.cached_query!(
            """
            SELECT w.event_id::text,w.evidence,w.policy_revision
            FROM notification_condition_heads h JOIN notification_decision_work w USING(event_id)
@@ -643,11 +645,11 @@ defmodule Mondek.NotificationQualification do
     if c.live, do: NotificationMisses.close(c)
 
     if c.kind != "monitoring" do
-      Repo.query!("DELETE FROM notification_projection_issues WHERE event_id=$1", [
+      Repo.cached_query!("DELETE FROM notification_projection_issues WHERE event_id=$1", [
         Ecto.UUID.dump!(c.id)
       ])
     else
-      Repo.query!(
+      Repo.cached_query!(
         "DELETE FROM notification_projection_issues WHERE event_id=$1 AND fact=ANY($2)",
         [Ecto.UUID.dump!(c.id), Enum.map(c.evidence["facts"], & &1["id"])]
       )
@@ -698,7 +700,7 @@ defmodule Mondek.NotificationQualification do
   # those outputs under the same guards as admission. Replaying a previous
   # event must never retire today's cycles, even if its fingerprint recurs.
   defp with_restored_support(%{kind: "condition", done: false, terminal: false} = c) do
-    case Repo.query!(
+    case Repo.cached_query!(
            "SELECT cycles,members FROM notification_condition_heads WHERE owner_id=$1 AND event_id=$2",
            [Ecto.UUID.dump!(c.owner), Ecto.UUID.dump!(c.id)]
          ).rows do
@@ -723,7 +725,7 @@ defmodule Mondek.NotificationQualification do
         {updated, support} = retire_recovered(c, actions, updated, support)
 
         if support != members do
-          Repo.query!(
+          Repo.cached_query!(
             "UPDATE notification_condition_heads SET cycles=$2,members=$3 WHERE owner_id=$1",
             [Ecto.UUID.dump!(c.owner), updated, support]
           )
@@ -758,7 +760,7 @@ defmodule Mondek.NotificationQualification do
   # Compare original incident identities, not stream IDs alone. An output
   # may already have failed again when the earlier recovery is staged.
   defp resolved_support(c, recipients) do
-    Repo.query!(
+    Repo.cached_query!(
       """
       WITH attempted AS MATERIALIZED (
         SELECT o.id,n.recipient,n.destination_identity,o.projection->>'cycle' AS cycle,
@@ -793,7 +795,7 @@ defmodule Mondek.NotificationQualification do
   defp openings(%{evidence: %{"boundary" => %{"deferred_event_id" => event} = b}} = c)
        when is_binary(event) do
     old =
-      case Repo.query!(
+      case Repo.cached_query!(
              "SELECT policy_revision FROM notification_decision_work WHERE event_id=$1 AND owner_id=$2 AND kind='individual' AND evidence->>'outcome'='deferred'",
              [Ecto.UUID.dump!(event), Ecto.UUID.dump!(c.owner)]
            ).rows do
@@ -925,7 +927,7 @@ defmodule Mondek.NotificationQualification do
         {p, target}
 
       {:error, reason} ->
-        Repo.query!(
+        Repo.cached_query!(
           """
           INSERT INTO notification_projection_issues(event_id,recipient,fact,destination,reason)
           VALUES ($1,$2,$3,$4,$5) ON CONFLICT(event_id,recipient,fact,destination)

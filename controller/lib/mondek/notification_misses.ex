@@ -5,6 +5,8 @@ defmodule Mondek.NotificationMisses do
   A missing route without an obligation has no automatic catch-up. Track
   misses separately from held work, with an explicit release per endpoint.
   """
+  require Mondek.Repo
+
   alias Mondek.{NotificationProject, Repo}
 
   def list(page) do
@@ -47,7 +49,7 @@ defmodule Mondek.NotificationMisses do
       end
 
     if missing ++ blocked != [] do
-      Repo.query!(
+      Repo.cached_query!(
         """
         INSERT INTO notification_route_misses(event_id,fact,recipient,reason,immediate)
         SELECT $1,fact,recipient,reason,immediate FROM jsonb_to_recordset($2)
@@ -58,7 +60,7 @@ defmodule Mondek.NotificationMisses do
       )
     end
 
-    Repo.query!(
+    Repo.cached_query!(
       "SELECT fact,recipient FROM notification_route_misses WHERE event_id=$1 AND fact=ANY($2)",
       [event, ids]
     ).rows
@@ -72,7 +74,7 @@ defmodule Mondek.NotificationMisses do
         else: MapSet.to_list(c.restored)
 
     if ids != [] do
-      Repo.query!(
+      Repo.cached_query!(
         "UPDATE notification_route_misses SET closed=true WHERE event_id=$1 AND fact=ANY($2) AND NOT closed",
         [Ecto.UUID.dump!(c.id), ids]
       )
@@ -80,7 +82,7 @@ defmodule Mondek.NotificationMisses do
   end
 
   def pending?(event, fact, recipient, destination) do
-    Repo.query!(
+    Repo.cached_query!(
       "SELECT FROM notification_route_misses WHERE event_id=$1 AND fact=$2 AND recipient IN ('*',$3) AND NOT closed
         AND NOT EXISTS (SELECT FROM notification_route_releases WHERE event_id=$1 AND fact=$2 AND recipient=$3 AND destination=$4 AND outcome IN ('reserved','covered'))",
       [Ecto.UUID.dump!(event), fact, recipient, destination]

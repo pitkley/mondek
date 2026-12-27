@@ -7,6 +7,8 @@ defmodule Mondek.NotificationStagingWorker do
   """
   use Oban.Worker, queue: :notification_staging, max_attempts: 20
 
+  require Mondek.Repo
+
   alias Mondek.{
     NotificationDecision,
     NotificationPolicy,
@@ -21,7 +23,7 @@ defmodule Mondek.NotificationStagingWorker do
     id = Ecto.UUID.dump!(event)
 
     [[kind, active, revision, evidence]] =
-      Repo.query!(
+      Repo.cached_query!(
         """
           UPDATE notification_decision_work w SET staging_version=staging_version+1
           WHERE event_id=$1 RETURNING kind, EXISTS (
@@ -52,7 +54,7 @@ defmodule Mondek.NotificationStagingWorker do
   # All disclosure and delivery decisions are checked again under guard.
   defp monitoring_queue(id) do
     [[revision, selector]] =
-      Repo.query!(
+      Repo.cached_query!(
         """
         SELECT policy_revision, evidence #> '{facts,0,supporters,0,selector}'
         FROM notification_decision_work WHERE event_id=$1
@@ -79,7 +81,7 @@ defmodule Mondek.NotificationStagingWorker do
     opts = if yield_to_page, do: [schedule_in: 1], else: []
     job = new(args, [queue: queue] ++ opts) |> Oban.insert!()
 
-    Repo.query!(
+    Repo.cached_query!(
       """
       UPDATE notification_decision_work
       SET staging_job=$2, staging_offset=$3, staging_pass_version=$4 WHERE event_id=$1
@@ -92,7 +94,7 @@ defmodule Mondek.NotificationStagingWorker do
   def perform(%Oban.Job{id: job, args: %{"event_id" => event}}) do
     id = Ecto.UUID.dump!(event)
 
-    case Repo.query!(
+    case Repo.cached_query!(
            "SELECT policy_revision,staging_version,kind FROM notification_decision_work WHERE event_id=$1 AND staging_job=$2",
            [id, job]
          ).rows do
@@ -103,7 +105,7 @@ defmodule Mondek.NotificationStagingWorker do
       [[revision, version, _]] ->
         case stage(event, revision) do
           :ok ->
-            case Repo.query!(
+            case Repo.cached_query!(
                    "UPDATE notification_decision_work SET staging_job=NULL WHERE event_id=$1 AND staging_job=$2 AND staging_version=$3",
                    [id, job, version]
                  ).num_rows do

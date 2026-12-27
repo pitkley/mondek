@@ -261,7 +261,7 @@ defmodule Mondek.NotificationActivation do
   @doc "Take shared activation at the beginning of a planning or admission transaction."
   def lock! do
     Repo.cached_query!("SELECT pg_advisory_xact_lock_shared(774022)")
-    check_binding!("SELECT generation,file_revision FROM notification_activation FOR SHARE")
+    check_binding!(:shared)
   end
 
   @doc """
@@ -279,7 +279,7 @@ defmodule Mondek.NotificationActivation do
         Repo.query!("SET LOCAL transaction_timeout = '1900ms'")
         Repo.query!("SET LOCAL statement_timeout = '1750ms'")
         writer_gate!()
-        check_binding!("SELECT generation,file_revision FROM notification_activation FOR UPDATE")
+        check_binding!(:exclusive)
         fun.()
       end,
       timeout: @live_timeout
@@ -294,10 +294,21 @@ defmodule Mondek.NotificationActivation do
       {:error, :activation_timeout}
   end
 
-  defp check_binding!(query) do
+  defp check_binding!(mode) do
     {generation, revision} = bound()
 
-    unless Repo.query!(query).rows == [[generation, revision]],
+    result =
+      case mode do
+        :shared ->
+          Repo.cached_query!(
+            "SELECT generation,file_revision FROM notification_activation FOR SHARE"
+          )
+
+        :exclusive ->
+          Repo.query!("SELECT generation,file_revision FROM notification_activation FOR UPDATE")
+      end
+
+    unless result.rows == [[generation, revision]],
       do: Repo.rollback(:stale_notification_config)
 
     :ok
