@@ -133,6 +133,9 @@ defmodule NotificationMatched do
       if mode == "storm", do: upload(pages, "CRIT")
       if not arriving, do: upload(ids, "WARN")
 
+      # Conservative start before the scratch schema and eligibility update.
+      aligning = now()
+
       Windows.align(
         "live",
         if(arriving, do: 0, else: if(mode == "storm", do: 1000, else: length(ids)))
@@ -162,7 +165,7 @@ defmodule NotificationMatched do
           calls = collect(total, [])
           Windows.await_receipts(total, now() + 15_000_000)
           received = now()
-          elapsed = (received - ready) / 1000
+          elapsed = (received - if(arriving, do: ready, else: aligning)) / 1000
           staging_at_receipt = stages()
 
           continued =
@@ -174,6 +177,8 @@ defmodule NotificationMatched do
           result =
             summarize(mode, batching, calls, ids, copies, probes, elapsed, group_size, staging)
 
+          verify_coverage!(ids, Map.keys(probes), targets)
+
           Map.merge(result, %{
             staging_at_receipt: staging_at_receipt,
             staging_wait_ms: staging_wait_ms,
@@ -182,6 +187,7 @@ defmodule NotificationMatched do
             group_size: group_size,
             routine_messages: length(ids),
             admission: admission(table),
+            alignment_ms: (ready - aligning) / 1000,
             immediate_retries: length(:ets.lookup(table, :immediate_retry)),
             preparation_ms: (ready - start) / 1000,
             submit_ms: (traffic_done - ready) / 1000,
@@ -190,6 +196,7 @@ defmodule NotificationMatched do
             statements: statement_costs(table),
             continued: continued
           })
+          |> qualify()
         after
           GenServer.stop(scheduler)
         end
@@ -304,6 +311,7 @@ defmodule NotificationMatched do
       elapsed_ms: elapsed,
       routine_calls: length(routine),
       direct: direct,
+      direct_by_target: direct_by_target(routine),
       staging: staging,
       windows: stats,
       pages: length(samples),
@@ -315,6 +323,92 @@ defmodule NotificationMatched do
           else: samples
         )
     }
+  end
+
+  # Validate against the fixture, independent of stored routing choices.
+  defp verify_coverage!(ids, pages, targets) do
+    expected =
+      for {urgency, keys} <- [{"immediate", pages}, {"routine", ids}],
+          key <- keys,
+          target <- targets,
+          do: [urgency, key, "webhook:" <> target]
+
+    actual =
+      Repo.query!("""
+        SELECT o.projection->'body'->>'urgency',i.assignment_id::text,o.destination
+        FROM occurrences o JOIN incidents i ON i.id=o.incident_id
+        JOIN correlation_credits c ON c.occurrence_id=o.id AND c.spent=1
+      """).rows
+
+    true = Enum.sort(expected) == Enum.sort(actual)
+  end
+
+  defp direct_by_target(calls) do
+    calls
+    |> Enum.group_by(fn {_, "/" <> target, _, _} -> target end)
+    |> Map.new(fn {target, rows} ->
+      times = for {_, _, doc, time} <- rows, doc["kind"] != "routine_burst", do: time
+      # Exact rolling half-open one-second intervals, independent of wall clock.
+      sorted = Enum.sort(times)
+      total = length(sorted)
+
+      {_, peak} =
+        Enum.reduce(Enum.with_index(sorted, 1), {sorted, 0}, fn {at, n}, {left, peak} ->
+          rest = Enum.drop_while(left, &(&1 <= at - 1_000_000))
+          {rest, max(peak, n - (total - length(rest)))}
+        end)
+
+      {target, %{count: total, peak_second: peak}}
+    end)
+  end
+
+  defp qualify(r) do
+    [[formed, degraded, invalid]] =
+      Repo.query!("""
+        SELECT count(*), count(*) FILTER (WHERE degraded),
+          (SELECT count(*) FROM notification_window_members
+           WHERE frozen IS DISTINCT FROM (joined_at IS NOT NULL AND joined_at < deadline))
+        FROM notification_windows
+      """).rows
+
+    frozen = get_in(r.admission, [:frozen, :count]) || 0
+    distinct = get_in(r.admission, [:frozen, :windows]) || 0
+
+    complete =
+      formed == distinct and distinct == frozen and frozen == r.routine_calls - r.direct and
+        invalid == 0 and degraded == 0 and not Map.has_key?(r.admission, :contention_release)
+
+    delay =
+      if r.calibration,
+        do: r.calibration.relay.cached.median_us - r.calibration.direct.cached.median_us
+
+    restart =
+      r.mode in ~w(backlog latency) and r.batching == "on" and
+        r.routine_messages == 1000 and delay in 750..1250
+
+    {limit, ms} = if r.destinations == 1, do: {400, 75_000}, else: {1100, 105_000}
+
+    issues =
+      if restart and complete and r.direct == r.windows.missed and
+           r.windows.members == r.routine_messages * r.destinations and r.direct <= limit and
+           r.elapsed_ms <= ms, do: List.delete(r.issues, :collection), else: r.issues
+
+    extra =
+      for {reason, true} <- [
+            {:calibration, delay != nil and delay not in 750..1250},
+            {:admission, not complete},
+            {:restart_drain, restart and r.elapsed_ms > ms}
+          ],
+          do: reason
+
+    Map.merge(r, %{
+      issues: extra ++ issues,
+      added_us: delay,
+      restart_gate: restart,
+      formed: formed,
+      degraded: degraded,
+      invalid_members: invalid
+    })
   end
 
   defp env_int(key, default, allowed) do
