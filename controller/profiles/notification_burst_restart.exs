@@ -160,7 +160,7 @@ defmodule NotificationBurstRestart do
       )
 
     {:ok, _} = Application.ensure_all_started(:mondek)
-    {:ok, _} = NotificationScheduler.start_link([])
+    {:ok, scheduler} = NotificationScheduler.start_link([])
 
     if phase == "recover" do
       try do
@@ -171,6 +171,7 @@ defmodule NotificationBurstRestart do
         report_recovery()
       end
 
+      GenServer.stop(scheduler)
       Application.stop(:mondek)
     else
       workers =
