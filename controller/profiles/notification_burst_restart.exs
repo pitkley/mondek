@@ -37,6 +37,9 @@ defmodule NotificationBurstRestart do
 
       command.(phase)
 
+      members = member_jobs(false)
+      20 = length(members)
+      20 = length(Enum.uniq_by(members, &List.last/1))
       original = closers()
 
       [[_, _, 1, "executing", "sealed", false], [_, _, 1, "executing", "sealed", false]] =
@@ -80,6 +83,7 @@ defmodule NotificationBurstRestart do
             do: [window, job, 2, "completed", "sealed", true]
 
       ^rescued = closers()
+      ^members = member_jobs(true)
       ["/peer", "/sink"] = Enum.sort(for {_, path, _, _} <- calls, do: path)
       NotificationMatched.verify_coverage!(ids, [], ~w(sink peer))
       NotificationMatched.verify_receivers!(calls)
@@ -98,6 +102,19 @@ defmodule NotificationBurstRestart do
     after
       File.rm(path)
     end
+  end
+
+  defp member_jobs(completed) do
+    Repo.query!(
+      """
+      SELECT m.occurrence_id::text, m.job_id
+      FROM notification_window_members m JOIN oban_jobs j ON j.id=m.job_id
+      WHERE j.args->>'occurrence_id'=m.occurrence_id::text
+        AND (NOT $1::boolean OR (j.state='completed' AND m.frozen AND m.state='ended'))
+      ORDER BY m.occurrence_id
+      """,
+      [completed]
+    ).rows
   end
 
   defp closers do
