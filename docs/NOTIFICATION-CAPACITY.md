@@ -554,3 +554,31 @@ For the shorter delayed probe use the [relay procedure](ACCEPTANCE-COVERAGE.md) 
 | Off | 0.251 → 1.225 | 0.974 | 173 / 218 | 175 / 184 | 0 |
 
 Both single trials passed. The batched trial had no missed joins. Neither reproduced the lock timeout. The controlled concurrent worker test exercises that path, including a real assignment lock wait, but does not establish a latency bound. Retain the first page in repeated qualification and capture retry counts alongside latency. A first page here is the first probe during backlog processing, not a guarantee about an idle cold start.
+
+#### Phase 3b step 4 requalification
+
+Controller `16954c1` ran on one local host with disposable PostgreSQL, a fresh database and loopback HTTP per run. The [matched procedure](ACCEPTANCE-COVERAGE.md) covered 16 combinations three times each. Each trial submitted 1,000 Routine messages per destination, ten per host, and ten spaced Immediate pages per destination. Page latency includes the first probe. The maximum is also nearest-rank p95 for each destination within a trial. Keep these maxima separate from a pooled p95.
+
+The profile in `e00a4d7` added fixture-based assignment and destination coverage, credit checks, counts of distinct freezes, persisted degradation and rolling direct-call volume. It starts backlog timing before alignment. The earlier trigger measured the membership write after the locked decision. In one two-destination restart it marked two frozen members late, with the latest write at 30,001.307 ms. The precise selection times cannot be recovered from that run. It remains in the evidence and was repeated. Profile `6913723` retains both clocks by recovering the decision time from the first reconciliation wake, which collection sets in the same transaction to exactly 30 seconds after selection. Update this instrument if that scheduling rule changes. Earlier passing write-time results bound selection from above.
+
+Three initial delayed trials measured 1.386–1.394 ms of added latency. They were retained separately and rerun after reducing requested relay delay from 750 to 600 µs per upstream chunk. No performance threshold was changed. The profiles are diagnostic for this host and database, not a network SLA.
+
+**Healthy and arrival results.** All six healthy backlogs and all twelve batched arrival runs had zero missed joins and zero direct calls. Worst latest join times in seconds follow.
+
+| Destinations | Local backlog | Local arrival | Delayed arrival |
+| --- | ---: | ---: | ---: |
+| One | 17.98 | 0.97 | 2.30 |
+| Two | 22.99 | 1.59 | 3.59 |
+
+**Other probes.** Concurrent uploads joined within 5.96 s. A separate drain had 337 healthy uploads with zero errors and p95 of 27.52 ms. The 5,000-mapping and prewarmed backlogs joined within 18.76 and 17.90 s. The shared condition reached 100 supporters and 44,869 bytes of evidence. A delayed backlog with 100 per host delivered 98 individual calls, finished in 35.33 s and had a 208 ms maximum page. The 900-page storm reached its last receiver in 30.11 s, with last Immediate and Routine staging at 21.46 and 13.13 s. This saturates a receiver and is separate from the spaced page target. The accelerated slow-receiver and case-lock diagnostics reached their first calls in 50.59 and 49.69 ms.
+
+**Paired checks.** All 84 scenarios and pooled limits passed. Independent ingestion p95 was 14 ms without dispatch and 17 ms with dispatch. Serial upload p95 was 53 and 57 ms. Worst dispatch locking queries were 58.12 and 51.57 ms. Committed freeze and settlement p95 were 58.06 and 52.03 ms for independent installations and 77.56 and 29.10 ms for serial uploads.
+
+**Delayed restart results.** All 48 matrix trials passed the applicable limits with exact receiver and accounting checks. The measured relay increment ranged from 1.031 to 1.230 ms. The slowest of 720 page deliveries took 226.502 ms and was a first probe. No Immediate retry was triggered, so evidence for the retry itself remains the controlled lock test. All formed restart windows froze without contention release. Individual-call peaks use a rolling one-second interval per receiver.
+
+| Receivers | Direct calls by trial (sink / peer) | Peak per second by trial | Slowest drain | Allowed direct / drain |
+| --- | --- | --- | ---: | --- |
+| One | 108, 91, 90 | 19, 20, 20 | 41.92 s | 400 / 75 s |
+| Two | 320 / 321, 318 / 320, 325 / 323 | 17 / 17, 17 / 18, 17 / 18 | 59.59 s | 1,100 / 105 s |
+
+The accepted restart limits still permit substantial individual traffic. In the repeated first dual trial, the longest observed close-to-admission and receipt-to-settlement times were 20.15 and 13.65 seconds. Retain these observations for recovery and discovery testing. Passing capacity alone does not enable live batching.
