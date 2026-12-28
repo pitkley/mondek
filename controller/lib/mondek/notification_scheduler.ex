@@ -8,18 +8,23 @@ defmodule Mondek.NotificationScheduler do
   """
   use GenServer
   require Logger
-  alias Mondek.Repo
+  alias Mondek.{NotificationCaseProbe, Repo}
 
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @impl true
-  def init(_), do: {:ok, %{listening: false}, {:continue, :scan}}
+  def init(_) do
+    send(self(), :probe)
+
+    {:ok, %{listening: false, timer: nil, probe: %NotificationCaseProbe{}, running: nil},
+     {:continue, :scan}}
+  end
 
   @impl true
   def handle_continue(:scan, state) do
     listening = state.listening or Oban.Notifier.listen(Oban, :mondek_due) == :ok
     delay = scan_delay()
-    {:noreply, %{listening: listening, timer: :erlang.start_timer(delay, self(), :scan)}}
+    {:noreply, %{state | listening: listening, timer: :erlang.start_timer(delay, self(), :scan)}}
   end
 
   defp scan_delay do
@@ -45,7 +50,36 @@ defmodule Mondek.NotificationScheduler do
       1000
   end
 
+  # Discovery and Oban insertion can both block. Only one supervised task
+  # runs per scheduler and only its completion arms the next probe.
   @impl true
+  def handle_info(:probe, %{running: nil, probe: cursor} = state) do
+    owner = self()
+
+    case Task.Supervisor.start_child(Mondek.NotificationProbeTasks, fn ->
+           send(owner, {:probed, self(), NotificationCaseProbe.tick(cursor)})
+         end) do
+      {:ok, pid} ->
+        {:noreply, %{state | running: {pid, Process.monitor(pid)}}}
+
+      {:error, :max_children} ->
+        # A previous scheduler generation still owns the only slot.
+        Process.send_after(self(), :probe, 1000)
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:probed, pid, cursor}, %{running: {pid, ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    Process.send_after(self(), :probe, cursor.delay)
+    {:noreply, %{state | running: nil, probe: cursor}}
+  end
+
+  def handle_info({:DOWN, ref, :process, pid, _}, %{running: {pid, ref}} = state) do
+    Process.send_after(self(), :probe, 8000)
+    {:noreply, %{state | running: nil}}
+  end
+
   def handle_info({:timeout, timer, :scan}, %{timer: timer} = state),
     do: {:noreply, state, {:continue, :scan}}
 

@@ -28,6 +28,7 @@ defmodule Mondek.Application do
           Supervisor.child_spec({Oban, Application.fetch_env!(:mondek, Oban)},
             start: {__MODULE__, :start_oban, []}
           ),
+          {Task.Supervisor, name: Mondek.NotificationProbeTasks, max_children: 1},
           Mondek.NotificationQueues,
           MondekWeb.Endpoint
         ] ++
