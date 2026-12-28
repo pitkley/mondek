@@ -428,7 +428,9 @@ Three sequential [plans rehearsals](ACCEPTANCE-COVERAGE.md) at `e0d9d2c` used fr
 
 The due query read 500 due members, 100 dirty occurrences joined to active members and 100 closing windows before limiting the result to 50 partitions. Repair found ten completed closers needing replacement. Both staging paths consulted the interval index. An existing attempt ruled out reuse in the first. The second returned one interval. The settlement update completed ten scheduled jobs under a savepoint.
 
-Both compatible shapes passed the 100 ms limit on every run. The incompatible shape found no candidates after 99,000 peer occurrence lookups in each run. Case discovery currently runs synchronously before due discovery. Bound this work before enabling live batching. A compatible result alone cannot establish that timed releases will stay responsive.
+The staging fixture has one interval per synthetic incident. It does not cover repeated intervals on a single flapping incident. The owner lookup uses the real incidents table with only ten rows. These plans use specific parameter values. Cached production statements may switch to generic plans. Planning time is excluded and added 0.94–1.43 ms per case query.
+
+Both compatible shapes passed the 100 ms limit on every run. The 100-case result covers one page of 50 groups. The plan visited 53 cases each time. The incompatible shape found no candidates after 99,000 peer occurrence lookups in each run. Case discovery currently runs synchronously before due discovery. Bound this work before enabling live batching. A compatible result alone cannot establish that timed releases will stay responsive.
 
 #### Immediate health page during staging
 
