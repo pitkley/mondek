@@ -1614,6 +1614,97 @@ defmodule Mondek.NotificationCollectionTest do
   def probe_query(_, _, _, _), do: :ok
 
   @tag :reboot
+  test "an empty wrap does not reset a single case's timeout backoff" do
+    reboot()
+    enable_case(Repo.all(Incident) |> Enum.map(& &1.id))
+    probe = Mondek.NotificationCaseProbe
+
+    Repo.transaction(fn ->
+      Repo.query!("LOCK TABLE occurrences IN ACCESS EXCLUSIVE MODE")
+      next = fn cursor -> Task.async(fn -> probe.tick(cursor) end) |> Task.await() end
+
+      Enum.reduce([2000, 4000, 8000, 8000], struct(probe), fn delay, state ->
+        timed_out = next.(state)
+        assert timed_out.after_case
+        assert %{delay: ^delay, after_case: nil} = wrapped = next.(timed_out)
+        wrapped
+      end)
+    end)
+  end
+
+  @tag :reboot
+  test "the indexed fallback reaches later cases across repeated active page cancellations" do
+    reboot()
+    {left, right} = Repo.all(Incident) |> Enum.map(& &1.id) |> Enum.split(6)
+    enable_case(left)
+    enable_case(right)
+    [[first], [second]] = Repo.query!("SELECT id FROM correlation_cases ORDER BY id").rows
+    probe = Mondek.NotificationCaseProbe
+    observe_page(:timeout)
+
+    # Release the lock between page cancellation and the independent seek.
+    Enum.reduce([first, second], struct(probe), fn expected, cursor ->
+      {:ok, task} =
+        Repo.transaction(fn ->
+          Repo.query!("LOCK TABLE correlation_memberships IN ACCESS EXCLUSIVE MODE")
+          task = Task.async(fn -> probe.tick(%{cursor | limit: 1}) end)
+          assert_receive {:blocked, worker}, 3000
+          assert task.pid == worker
+          task
+        end)
+
+      send(task.pid, :resume)
+      assert %{after_case: ^expected} = Task.await(task)
+    end)
+
+    assert [[2]] =
+             Repo.query!(
+               "SELECT count(*) FROM oban_jobs WHERE worker='Mondek.NotificationCaseProbe'"
+             ).rows
+  end
+
+  test "restarting the scheduler does not overlap an outstanding probe" do
+    observe_page(:success)
+    start_supervised!(NotificationScheduler)
+    assert_receive {:blocked, worker}, 3000
+
+    try do
+      stop_supervised!(NotificationScheduler)
+      replacement = start_supervised!(NotificationScheduler)
+      assert %{running: nil} = :sys.get_state(replacement)
+      assert [^worker] = Task.Supervisor.children(Mondek.NotificationProbeTasks)
+      stop_supervised!(NotificationScheduler)
+    after
+      ref = Process.monitor(worker)
+      send(worker, :resume)
+      assert_receive {:DOWN, ^ref, :process, ^worker, _}, 3000
+    end
+  end
+
+  defp observe_page(outcome) do
+    id = make_ref()
+
+    :ok =
+      :telemetry.attach(id, [:mondek, :repo, :query], &__MODULE__.block_page/4, {self(), outcome})
+
+    on_exit(fn -> :telemetry.detach(id) end)
+  end
+
+  def block_page(_, _, %{query: sql, result: result}, {owner, outcome}) do
+    cancelled = match?({:error, %Postgrex.Error{postgres: %{code: :query_canceled}}}, result)
+
+    if sql == Mondek.NotificationCaseProbe.page_sql() and cancelled == (outcome == :timeout) do
+      send(owner, {:blocked, self()})
+
+      receive do
+        :resume -> :ok
+      after
+        5000 -> :ok
+      end
+    end
+  end
+
+  @tag :reboot
   test "group timeouts isolate slow cases, skip a stuck singleton and cap backoff" do
     reboot()
     {left, right} = Repo.all(Incident) |> Enum.map(& &1.id) |> Enum.split(6)

@@ -86,7 +86,8 @@ defmodule Mondek.NotificationCaseProbe do
         end
 
       [] ->
-        %__MODULE__{}
+        # Wrapping past a timed-out singleton is not a successful retry.
+        if state.after_case, do: %__MODULE__{delay: state.delay}, else: %__MODULE__{}
 
       rows ->
         offer(state, Enum.map(rows, &hd/1))
