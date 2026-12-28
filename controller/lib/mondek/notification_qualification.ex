@@ -93,6 +93,9 @@ defmodule Mondek.NotificationQualification do
     do:
       Mondek.MonitoringQualification.stage_page(event_id, job_id, &transaction/4, &stage_locked/1)
 
+  # The worker already read the immutable kind from decision work.
+  def stage_individual(event_id), do: transaction(event_id, nil, &stage_locked/1)
+
   def stage(event_id),
     do: Mondek.MonitoringQualification.stage(event_id, &transaction/4, &stage_locked/1)
 
@@ -565,7 +568,7 @@ defmodule Mondek.NotificationQualification do
            state = %{
              live:
                not is_nil(current) and NotificationPolicy.live?(revision) and
-                 NotificationPolicy.live?(current.revision),
+                 (revision == current.revision or NotificationPolicy.live?(current.revision)),
              id: event,
              kind: kind,
              owner: owner,
