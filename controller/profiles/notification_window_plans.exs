@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule NotificationWindowPlans do
   @moduledoc "Replay production queries against indexed temporary tables in the disposable profile."
-  alias Mondek.{NotificationBurst, NotificationCollection, Repo}
+  alias Mondek.{NotificationBurst, NotificationCaseProbe, NotificationCollection, Repo}
   alias NotificationWindowsProfile, as: Windows
 
   @tables ~w(occurrences attempts notification_windows notification_window_members oban_jobs
@@ -54,15 +54,39 @@ defmodule NotificationWindowPlans do
       owners: explain(queries, :owners, 10)
     }
 
-    cases =
-      for {label, size} <- [ten: 10, thousand: 1000, incompatible: 100], into: %{} do
-        cases(size)
-        expected = if size == 100, do: 0, else: min(50, div(1000, size))
-        {label, explain(queries, :case_probe, expected)}
+    Repo.query!("SET LOCAL plan_cache_mode = force_generic_plan")
+
+    generic =
+      for kind <- [:history, :reuse, :owners, :settlement], into: %{} do
+        {kind, explain(queries, kind, result[kind].rows, true)}
       end
 
-    issues = for k <- [:ten, :thousand], cases[k].ms >= 100, do: k
-    Map.merge(result, %{cases: cases, compatible_over_limit: issues})
+    Repo.query!("SET LOCAL plan_cache_mode = DEFAULT")
+
+    cases =
+      for {label, size} <- [
+            ten: 10,
+            thousand: 1000,
+            incompatible: 100,
+            incompatible_thousand: 1000
+          ],
+          into: %{} do
+        incompatible = label in [:incompatible, :incompatible_thousand]
+        cases(size, incompatible)
+        expected = min(50, div(1000, size))
+        Repo.query!("SET LOCAL statement_timeout = '100ms'")
+        params = [nil, false, 50]
+        :ets.insert(queries, {:case_page, NotificationCaseProbe.page_sql(), params})
+        page = explain(queries, :case_page, expected)
+        ids = Repo.query!(NotificationCaseProbe.page_sql(), params).rows |> Enum.map(&hd/1)
+        :ets.insert(queries, {:case_probe, NotificationCaseProbe.groups_sql(), [ids, nil, nil]})
+        groups = explain(queries, :case_probe, if(incompatible, do: 0, else: expected))
+        Repo.query!("SET LOCAL statement_timeout = DEFAULT")
+        {label, %{page: page, groups: groups, ms: page.ms + groups.ms}}
+      end
+
+    issues = for {k, v} <- cases, v.ms >= 100, do: k
+    Map.merge(result, %{cases: cases, over_limit: issues, generic: generic})
   end
 
   defp reuse(queries) do
@@ -174,7 +198,7 @@ defmodule NotificationWindowPlans do
     """)
   end
 
-  defp cases(size) do
+  defp cases(size, incompatible) do
     Repo.query!("TRUNCATE correlation_memberships, correlation_cases")
 
     Repo.query!(
@@ -193,7 +217,7 @@ defmodule NotificationWindowPlans do
       [size]
     )
 
-    if size == 100 do
+    if incompatible do
       Repo.query!(
         "UPDATE occurrences SET payload=payload || jsonb_build_object('variant',id) WHERE status='pending'"
       )
@@ -210,8 +234,35 @@ defmodule NotificationWindowPlans do
     Repo.query!("ANALYZE correlation_memberships")
   end
 
-  defp explain(queries, kind, expected) do
+  defp explain(queries, kind, expected), do: explain(queries, kind, expected, false)
+
+  defp explain(queries, kind, expected, generic) do
     [{^kind, sql, params}] = :ets.lookup(queries, kind)
+
+    {sql, params} =
+      if generic do
+        # PREPARE the same production statement. EXPLAIN alone plans with
+        # the supplied values even when plan_cache_mode forces generic plans.
+        Repo.query!("PREPARE history_probe AS " <> sql)
+
+        format =
+          case kind do
+            k when k in [:history, :reuse] ->
+              "SELECT format('EXECUTE history_probe(%L,%L,%L)', $1::uuid,$2::text,$3::text)"
+
+            :owners ->
+              "SELECT format('EXECUTE history_probe(%L)', $1::uuid)"
+
+            :settlement ->
+              "SELECT format('EXECUTE history_probe(%L,%L)', $1::uuid,$2::boolean)"
+          end
+
+        [[execute]] = Repo.query!(format, params).rows
+        {execute, []}
+      else
+        {sql, params}
+      end
+
     Repo.query!("SAVEPOINT plan")
 
     [[[%{"Plan" => root, "Execution Time" => ms} = plan]]] =
@@ -225,7 +276,15 @@ defmodule NotificationWindowPlans do
     end
 
     Repo.query!("ROLLBACK TO plan")
-    IO.puts(Jason.encode!(%{query: kind, plan: plan}))
+
+    if generic do
+      [[1]] =
+        Repo.query!("SELECT generic_plans FROM pg_prepared_statements WHERE name='history_probe'").rows
+
+      Repo.query!("DEALLOCATE history_probe")
+    end
+
+    IO.puts(Jason.encode!(%{query: kind, generic: generic, plan: plan}))
     true = expected == if(kind == :settlement, do: hd(root["Plans"]), else: root)["Actual Rows"]
     nodes = flatten(root)
     verify!(kind, nodes)
@@ -249,7 +308,8 @@ defmodule NotificationWindowPlans do
   defp verify!(:owners, nodes), do: executed!(nodes, ~w(i m))
   defp verify!(:history, nodes), do: executed!(nodes, ~w(m o a))
   defp verify!(:reuse, nodes), do: executed!(nodes, ~w(m))
-  defp verify!(:case_probe, nodes), do: executed!(nodes, ~w(m anchor cm c peer o))
+  defp verify!(:case_page, nodes), do: executed!(nodes, ~w(m cm c))
+  defp verify!(:case_probe, nodes), do: executed!(nodes, ~w(m cm c o))
 
   defp executed!(nodes, aliases) do
     for name <- aliases do
@@ -272,9 +332,6 @@ defmodule NotificationWindowPlans do
 
         String.contains?(sql, "SELECT DISTINCT partition_key FROM") ->
           :due
-
-        String.contains?(sql, "SELECT DISTINCT ON (cm.case_id") ->
-          :case_probe
 
         String.contains?(sql, "SELECT w.id,w.generation FROM notification_windows w") and
             String.contains?(sql, "NOT w.repair_done") ->
