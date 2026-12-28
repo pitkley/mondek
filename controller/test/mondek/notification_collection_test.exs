@@ -1673,12 +1673,28 @@ defmodule Mondek.NotificationCollectionTest do
       replacement = start_supervised!(NotificationScheduler)
       assert %{running: nil} = :sys.get_state(replacement)
       assert [^worker] = Task.Supervisor.children(Mondek.NotificationProbeTasks)
-      stop_supervised!(NotificationScheduler)
     after
       ref = Process.monitor(worker)
       send(worker, :resume)
       assert_receive {:DOWN, ^ref, :process, ^worker, _}, 3000
     end
+
+    assert_receive {:blocked, replacement_worker}, 3000
+    refute replacement_worker == worker
+    send(replacement_worker, :resume)
+  end
+
+  @tag timeout: 20_000
+  test "a crashed probe leaves the scheduler responsive and is retried" do
+    observe_page(:success)
+    scheduler = start_supervised!(NotificationScheduler)
+    assert_receive {:blocked, worker}, 3000
+    Process.exit(worker, :kill)
+    send(scheduler, {:notification, :mondek_due, %{}})
+    assert %{listening: true} = :sys.get_state(scheduler)
+    assert_receive {:blocked, retry}, 10_000
+    refute retry == worker
+    send(retry, :resume)
   end
 
   defp observe_page(outcome) do
@@ -1717,9 +1733,9 @@ defmodule Mondek.NotificationCollectionTest do
       Repo.transaction(fn ->
         Repo.query!("LOCK TABLE occurrences IN ACCESS EXCLUSIVE MODE")
         next = fn cursor -> Task.async(fn -> probe.tick(cursor) end) |> Task.await() end
-        assert %{limit: 1, delay: 2000} = smaller = next.(struct(probe))
-        assert %{after_case: ^first, delay: 4000} = skip = next.(smaller)
-        assert %{after_case: ^second, delay: 8000} = next.(skip)
+        assert %{limit: 1, delay: 1000} = smaller = next.(struct(probe))
+        assert %{after_case: ^first, delay: 2000} = skip = next.(smaller)
+        assert %{after_case: ^second, delay: 4000} = next.(skip)
         assert %{delay: 8000} = next.(%{smaller | delay: 8000})
         skip
       end)
