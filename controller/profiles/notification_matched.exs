@@ -141,6 +141,32 @@ defmodule NotificationMatched do
         if(arriving, do: 0, else: if(mode == "storm", do: 1000, else: length(ids)))
       )
 
+      # The existing join trigger measures the later membership write.
+      # For matched profiles also retain the locked selection time encoded
+      # by collect_locked in the first reconciliation wake (at + 30s).
+      Repo.query!(
+        "ALTER TABLE notification_window_members ADD COLUMN join_written_at timestamptz"
+      )
+
+      Repo.query!("""
+      CREATE FUNCTION stamp_selection() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        NEW.join_written_at := OLD.joined_at;
+        NEW.joined_at := NEW.due_at - interval '30 seconds';
+        IF NEW.joined_at > NEW.join_written_at OR NEW.joined_at < NEW.first_at THEN
+          RAISE EXCEPTION 'inconsistent selection clock';
+        END IF;
+        RETURN NEW;
+      END $$
+      """)
+
+      Repo.query!("""
+      CREATE TRIGGER stamp_selection BEFORE UPDATE OF due_at ON notification_window_members
+      FOR EACH ROW WHEN (OLD.joined_at IS NOT NULL AND OLD.join_written_at IS NULL
+        AND OLD.window_id IS NOT NULL AND NEW.due_at IS NOT NULL)
+      EXECUTE FUNCTION stamp_selection()
+      """)
+
       # Fixture reports use a fixed historical clock. Only the backlog
       # exists when align/2 runs. Timestamp new eligibility at capture too.
       Repo.query!("""
@@ -363,6 +389,16 @@ defmodule NotificationMatched do
   end
 
   defp qualify(r) do
+    [[late_writes, max_write_ms, missing]] =
+      Repo.query!("""
+        SELECT count(*) FILTER (WHERE join_written_at>=deadline),
+          max(extract(epoch from join_written_at-first_at)*1000)::float8,
+          count(*) FILTER (WHERE joined_at IS NOT NULL AND join_written_at IS NULL)
+        FROM notification_window_members
+      """).rows
+
+    0 = missing
+
     [[formed, degraded, invalid]] =
       Repo.query!("""
         SELECT count(*), count(*) FILTER (WHERE degraded),
@@ -405,6 +441,8 @@ defmodule NotificationMatched do
       issues: extra ++ issues,
       added_us: delay,
       restart_gate: restart,
+      late_writes: late_writes,
+      max_write_ms: max_write_ms,
       formed: formed,
       degraded: degraded,
       invalid_members: invalid
