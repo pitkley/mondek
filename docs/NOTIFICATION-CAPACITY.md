@@ -509,7 +509,7 @@ For a shared condition, ten uploads of ten failures grew the support set to 100 
 
 #### Diagnosing admission retries
 
-On a running controller, inspect `Mondek.NotificationTransactions.status().admission` in the release console. The counters are local to this process lifetime. Missing keys mean zero. Track changes over an interval. Repeated `budget` (local deadline) or `server_cancel` (PostgreSQL query cancellation, including statement timeout) with few `frozen` outcomes indicates admission pressure. Check `owner_busy` and `lock_timeout` separately. A `changed` result means the candidate set changed during validation. A `contention_release` records a committed release after contention and can follow a failed attempt. Neither is a delivery count. The profile also reports distinct affected windows using the `[:mondek, :burst, :admission]` telemetry event. Aggregate its count by outcome only. Never use window identifiers as metric labels.
+On a running controller, inspect `Mondek.NotificationTransactions.status().admission` in the release console. The counters are local to this process lifetime. Missing keys mean zero. Track changes over an interval. Repeated `budget` (local deadline) or `server_cancel` (PostgreSQL query cancellation, including statement timeout) with few `frozen` outcomes indicates admission pressure. Check `owner_busy` and `lock_timeout` separately. A `changed` result means the candidate set changed during validation. A `contention_release` records a committed release after contention and can follow a failed attempt. It can cover a single busy member or an entire window. These counters cover initial admission only and exclude second sends and settlement. The profile also reports distinct affected windows using the `[:mondek, :burst, :admission]` telemetry event. Aggregate its count by outcome only. Never use window identifiers as metric labels.
 
 #### Prepared statement comparison
 
@@ -581,4 +581,4 @@ Three initial delayed trials measured 1.386–1.394 ms of added latency. They we
 | One | 108, 91, 90 | 19, 20, 20 | 41.92 s | 400 / 75 s |
 | Two | 320 / 321, 318 / 320, 325 / 323 | 17 / 17, 17 / 18, 17 / 18 | 59.59 s | 1,100 / 105 s |
 
-The accepted restart limits still permit substantial individual traffic. In the repeated first dual trial, the longest observed close-to-admission and receipt-to-settlement times were 20.15 and 13.65 seconds. Retain these observations for recovery and discovery testing. Passing capacity alone does not enable live batching.
+The accepted restart limits still permit substantial individual traffic. Across the delayed dual trials, the longest observed close-to-admission and receipt-to-settlement times were 20.72 and 13.65 seconds. Retain these observations for recovery and discovery testing. Passing capacity alone does not enable live batching.
