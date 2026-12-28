@@ -102,8 +102,8 @@ defmodule Mondek.NotificationStagingWorker do
         Mondek.NotificationPolicyCache.warm!(revision)
         result(NotificationQualification.stage_page(event, job))
 
-      [[revision, version, _]] ->
-        case stage(event, revision) do
+      [[revision, version, kind]] ->
+        case stage(event, revision, kind) do
           :ok ->
             case Repo.cached_query!(
                    "UPDATE notification_decision_work SET staging_job=NULL WHERE event_id=$1 AND staging_job=$2 AND staging_version=$3",
@@ -122,10 +122,15 @@ defmodule Mondek.NotificationStagingWorker do
     end
   end
 
-  defp stage(event, revision) do
+  defp stage(event, revision, kind) do
     if NotificationPolicy.live?(revision) and NotificationPolicy.live?() do
       Mondek.NotificationPolicyCache.warm!(revision)
-      result(NotificationQualification.stage(event))
+
+      if kind == "individual" do
+        result(NotificationQualification.stage_individual(event))
+      else
+        result(NotificationQualification.stage(event))
+      end
     else
       :ok
     end
