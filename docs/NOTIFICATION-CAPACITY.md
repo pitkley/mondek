@@ -539,3 +539,18 @@ An earlier exploratory run with 731 µs added delay had 35 budget failures but s
 The first run still had 25 incomplete Routine staging jobs at inspection. The repeat recorded 54 outstanding at receipt. All 1,262 Routine jobs were complete after 1.58 additional seconds, with no additional calls observed. The first run's final job state remains unknown. Preserve the separate clocks for initial eligibility, delivery and later staging work.
 
 **Decision after review 11.** Admission caching restored batching during the short arrival test. The delayed backlog still exceeds the 30-second allowance and produces hundreds of individual calls. Keep live batching off. Repeat the full arrival, backlog, multiple destination and contention gates before rollout. Assess staging reads and repeat passes separately before considering a change to restart acceptance.
+
+#### Immediate admission contention with two destinations
+
+Direct Immediate jobs retry one rolled-back lock timeout after 3–7 ms outside the connection and transaction permit. Each try selects the newest obligation version and runs all admission checks. Continued contention takes the existing snooze. Routine jobs, monitoring-loss jobs, transport and receipt processing do not use this retry.
+
+One local healthy dual backlog per build (1,000 messages per destination, ten per host) had zero misses and zero direct calls. Latest join changed from 25.94 s on `15088a8` to 23.10 s on `16954c1`. The builds used separate directories and fresh databases. Other local verification overlapped part of the baseline. This pair does not isolate a causal speedup.
+
+For the shorter delayed probe use the [relay procedure](ACCEPTANCE-COVERAGE.md) with `MONDEK_MESSAGES=400 MONDEK_DESTINATIONS=2 MONDEK_RELAY_US=750 MONDEK_WORKLOAD=backlog` and vary `MONDEK_BATCHING`. Timings are milliseconds from committed eligibility to receiver, listed as sink / peer. Each destination received ten probes. The first is included in the 250 ms gate.
+
+| Batching | Prepared SELECT 1 direct → relay | Added delay | First page | Slowest later page | Immediate retries |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| On | 0.244 → 1.368 | 1.124 | 197 / 233 | 176 / 193 | 0 |
+| Off | 0.251 → 1.225 | 0.974 | 173 / 218 | 175 / 184 | 0 |
+
+Both single trials passed. The batched trial had no missed joins. Neither reproduced the lock timeout. The controlled concurrent worker test exercises that path, including a real assignment lock wait, but does not establish a latency bound. Retain the first page in repeated qualification and capture retry counts alongside latency. A first page here is the first probe during backlog processing, not a guarantee about an idle cold start.
