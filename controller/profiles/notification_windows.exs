@@ -606,7 +606,7 @@ defmodule NotificationWindowsProfile do
     end
   end
 
-  defp stage(ids) do
+  def stage(ids) do
     jobs = from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker"
 
     Repo.all(jobs)
