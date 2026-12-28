@@ -248,6 +248,18 @@ defmodule NotificationWindowsProfile do
           [burst]
         ).rows
 
+      openings =
+        Repo.query!(
+          """
+          SELECT m.occurrence_id::text FROM notification_window_members m
+          JOIN incidents i ON i.id=m.incident_id WHERE m.window_id=$1 AND i.assignment_id::text<>$2
+          """,
+          [burst, assignment]
+        ).rows
+        |> List.flatten()
+
+      9 = length(openings)
+
       "current" =
         Fixtures.measurement("OK", 2, %{"assignment_id" => assignment})
         |> Fixtures.ingest()
@@ -280,8 +292,7 @@ defmodule NotificationWindowsProfile do
           end
         end
 
-      true = Enum.count(recovered, &(&1 == closure_id)) == 1
-      true = length(Enum.uniq(recovered)) == 10
+      true = Enum.sort(recovered) == Enum.sort([closure_id | openings])
       await_receipts(20, now() + 8_000_000)
 
       [[elapsed, repair]] =
@@ -295,6 +306,54 @@ defmodule NotificationWindowsProfile do
         ).rows
 
       true = elapsed >= 60 and repair >= 60
+      [[0]] = Repo.query!("SELECT count(*) FROM notification_claims").rows
+
+      for message <- recovered do
+        [[expected]] =
+          Repo.query!("SELECT projection->'body' FROM occurrences WHERE id::text=$1", [message]).rows
+
+        receive do
+          {:payload, ^message, ^expected} -> :ok
+        after
+          1000 -> raise "missing or mismatched recovery payload"
+        end
+      end
+
+      Mondek.NotificationCollection.tick()
+
+      receive do
+        {_, pid, path, _, _} when is_pid(pid) and is_binary(path) ->
+          send(pid, :release)
+          raise "unexpected delivery after repair"
+      after
+        2500 -> :ok
+      end
+
+      30 = Repo.aggregate(Attempt, :count)
+
+      [[2, 2]] =
+        Repo.query!(
+          "SELECT count(*), count(*) FILTER (WHERE repair_done) FROM notification_windows"
+        ).rows
+
+      [[0]] = Repo.query!("SELECT count(*) FROM attempts WHERE status='started'").rows
+
+      [[10, 10]] =
+        Repo.query!(
+          "SELECT count(*),count(*) FILTER (WHERE state='completed') FROM oban_jobs WHERE args->>'occurrence_id'=ANY($1)",
+          [recovered]
+        ).rows
+
+      [[21, 0]] =
+        Repo.query!(
+          """
+          SELECT count(*), count(*) FILTER (WHERE c.spent IS DISTINCT FROM
+            CASE WHEN o.id::text=ANY($1) THEN 2 ELSE 1 END)
+          FROM occurrences o LEFT JOIN correlation_credits c ON c.occurrence_id=o.id
+          """,
+          [openings]
+        ).rows
+
       [[0]] = Repo.query!("SELECT count(*) FROM notification_claims").rows
       %{mode: "fence", closure_seconds: elapsed, abandoned_seconds: repair}
     after
@@ -536,7 +595,7 @@ defmodule NotificationWindowsProfile do
     Repo.query!("UPDATE notification_policy_pointer SET revision=2")
   end
 
-  defp ingest(ids) do
+  def ingest(ids) do
     for chunk <- Enum.chunk_every(ids, 32) do
       reports = Enum.map(chunk, &Fixtures.measurement("WARN", 1, %{"assignment_id" => &1}))
 
