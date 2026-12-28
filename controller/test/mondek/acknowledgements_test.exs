@@ -433,8 +433,9 @@ defmodule Mondek.AcknowledgementsTest do
   test "scheduler startup recovers a missed release and skips a locked job" do
     incident = fire()
     reviewed_acknowledgement_fixture(incident.id, options(incident), "Investigating", at())
-    job = Repo.one!(Oban.Job)
     o = Repo.one!(Occurrence)
+    delivery = from j in Oban.Job, where: fragment("?->>'occurrence_id' = ?", j.args, ^o.id)
+    job = Repo.one!(delivery)
     assert {:ok, {:gated, 86_400}} = NotificationWorker.begin_attempt(o.id, at(), job)
 
     Monitoring.change(Repo.get!(Oban.Job, job.id), %{
@@ -454,7 +455,9 @@ defmodule Mondek.AcknowledgementsTest do
 
     pid = start_supervised!(Mondek.NotificationScheduler)
     :sys.get_state(pid)
-    assert Repo.one!(Oban.Job).state == "available"
+    # Startup also runs comparison, routing health and collection discovery.
+    assert %{id: id, state: "available"} = Repo.one!(delivery)
+    assert id == job.id
     refute Repo.exists?(Attempt)
   end
 
