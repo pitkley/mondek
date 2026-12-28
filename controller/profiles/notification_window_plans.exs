@@ -200,6 +200,19 @@ defmodule NotificationWindowPlans do
 
   defp cases(size, incompatible) do
     Repo.query!("TRUNCATE correlation_memberships, correlation_cases")
+    # Keep every settled case ahead of the live page. Their memberships
+    # still exist, so the query must find work from active windows.
+    Repo.query!("""
+    INSERT INTO correlation_cases(id,title,inserted_at,batching_enabled,terminal_at)
+    SELECT lpad(to_hex(i),32,'0')::uuid,'Settled',now(),true,now()
+    FROM generate_series(1,10000) i
+    """)
+
+    Repo.query!("""
+    INSERT INTO correlation_memberships(id,incident_id,case_id,inserted_at)
+    SELECT gen_random_uuid(),incident,lpad(to_hex((n-991)/10),32,'0')::uuid,now()
+    FROM fixture WHERE settled
+    """)
 
     Repo.query!(
       """
