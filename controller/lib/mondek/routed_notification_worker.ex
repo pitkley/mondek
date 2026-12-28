@@ -127,17 +127,19 @@ defmodule Mondek.RoutedNotificationWorker do
   end
 
   defp direct(job, row, class) do
-    case NotificationTransactions.transaction(class, fn ->
-           current =
-             Repo.one!(
-               from o in Occurrence,
-                 where: o.obligation_id == ^row.obligation_id,
-                 order_by: [desc: o.message_version],
-                 limit: 1
-             )
+    admit = fn ->
+      current =
+        Repo.one!(
+          from o in Occurrence,
+            where: o.obligation_id == ^row.obligation_id,
+            order_by: [desc: o.message_version],
+            limit: 1
+        )
 
-           NotificationQualification.admit_routed(current.id, job)
-         end) do
+      NotificationQualification.admit_routed(current.id, job)
+    end
+
+    case admit_direct(class, admit) do
       {:ok, {:ok, {message, attempt, bytes}}} ->
         result = NotificationDelivery.deliver_projection(message, bytes)
 
@@ -172,6 +174,20 @@ defmodule Mondek.RoutedNotificationWorker do
 
       _ ->
         {:error, :admission_failed}
+    end
+  end
+
+  # Sibling pages can briefly contend for the same assignment. Retry only
+  # after rollback and permit release, before any transport or receipt work.
+  defp admit_direct(class, admit) do
+    case NotificationTransactions.transaction(class, admit) do
+      {:error, :notification_lock_timeout} when class == :immediate ->
+        :telemetry.execute([:mondek, :notification, :immediate_retry], %{count: 1}, %{})
+        Process.sleep(2 + :rand.uniform(5))
+        NotificationTransactions.transaction(class, admit)
+
+      result ->
+        result
     end
   end
 
