@@ -434,9 +434,9 @@ Both compatible shapes passed the 100 ms limit on every run. The 100-case result
 
 #### Bounded case discovery
 
-At `c26ba9f`, the scheduler runs at most one case discovery task per controller independently of timed releases. The first probe starts after the initial scan. Completion schedules the next probe one second later. Native wakes do not start probes. Each discovery statement has a local 100 ms timeout. A cancelled active-case lookup falls back to paging the case ID index. A cancelled group lookup halves the case page until it can skip a single slow case. Timeouts increase the interval up to eight seconds. Waiting members remain discoverable on subsequent passes. Restart loses the cursor and resumes from the beginning.
+At `0b43865`, the scheduler runs at most one case discovery task per controller independently of timed releases. The first probe starts after the initial scan. Completion schedules the next probe one second later. Native wakes do not start probes. Each discovery statement has a local 100 ms timeout. A cancelled active-case lookup falls back to paging the case ID index. A cancelled group lookup halves a multi-case page at the normal cadence. Successful pages double the limit again up to 50. A singleton timeout skips that case. Singleton and fallback timeouts increase the interval up to eight seconds, including across an empty wrap. Other task failures retry the same cursor after eight seconds. Waiting members remain discoverable on subsequent passes. Restart loses the cursor and resumes from the beginning.
 
-A page selects up to 50 active cases. The query groups eligible messages by case, recipient, endpoint, policy revision, destination and payload excluding occurrence ID. A peer can lack a collection row. A group needs two distinct case memberships and a collected leader. Each pass offers up to 50 groups and resumes inside a case if necessary. Refused offers advance the cursor. The exact case worker still checks membership, authorization and credits under lock before transport.
+A page selects up to 50 active cases. The query groups eligible messages by case, recipient, endpoint, policy revision, destination and payload excluding occurrence ID. A peer can lack a collection row. A group needs two distinct case memberships and a collected leader. Each pass offers up to 50 groups and resumes inside a case if necessary. Refused offers advance the cursor. The earliest collected leader stays first within its group until eligibility or membership changes. With one group per case and no timeouts, 500 active cases take ten pages, roughly ten seconds plus processing time. With successful active-case lookup, a deterministic test puts one slow case in each of 100 positions in turn. The scheduled delays before the last healthy case is offered total at most 20 seconds, excluding processing time. This bound applies only to one slow case in that fixture. Multiple slow cases or repeated page lookup timeouts may cost more than a 30-second collection window. Ordinary window delivery remains independent. The exact case worker still checks membership, authorization and credits under lock before transport.
 
 Three fresh [plans runs](ACCEPTANCE-COVERAGE.md) used the same populated history. Each value sums PostgreSQL execution time for case selection and grouping on the first page. The 100-case shape selects 50 cases. The other shapes fit on one page. The 100 ms combined target is a rehearsal gate. It does not bound total task time, which includes round trips, planning, queue lookup and Oban insertion.
 
@@ -448,6 +448,15 @@ Three fresh [plans runs](ACCEPTANCE-COVERAGE.md) used the same populated history
 | One incompatible case of 1,000 | 8.081 | 8.126 | 7.937 |
 
 Both incompatible shapes returned no groups. Forced generic PostgreSQL plans also passed the same row and branch checks for staging history, interval reuse, settlement owner lookup and job updates. Their maximum execution time was 0.218 ms. The scheduling tests separately block discovery with real table locks and verify independent release of due, dirty and closing work.
+
+After review, `0b43865` added 10,000 settled cases with batching enabled and 100,000 retained memberships. All their IDs sort before active cases. Three fresh runs of this larger fixture passed the same first-page target. A separate controller suite was running on the same host with its own PostgreSQL instance.
+
+| Shape with retained cases | Run 1 (ms) | Run 2 (ms) | Run 3 (ms) |
+| --- | ---: | ---: | ---: |
+| 100 compatible cases of ten | 10.358 | 12.307 | 8.922 |
+| One compatible case of 1,000 | 11.549 | 11.145 | 14.695 |
+| Ten incompatible cases of 100 | 15.338 | 15.302 | 12.668 |
+| One incompatible case of 1,000 | 15.433 | 13.966 | 13.181 |
 
 #### Immediate health page during staging
 
