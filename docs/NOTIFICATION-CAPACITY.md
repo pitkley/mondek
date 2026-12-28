@@ -430,7 +430,24 @@ The due query read 500 due members, 100 dirty occurrences joined to active membe
 
 The staging fixture has one interval per synthetic incident. It does not cover repeated intervals on a single flapping incident. The owner lookup uses the real incidents table with only ten rows. These plans use specific parameter values. Cached production statements may switch to generic plans. Planning time is excluded and added 0.94–1.43 ms per case query.
 
-Both compatible shapes passed the 100 ms limit on every run. The 100-case result covers one page of 50 groups. The plan visited 53 cases each time. The incompatible shape found no candidates after 99,000 peer occurrence lookups in each run. Case discovery currently runs synchronously before due discovery. Bound this work before enabling live batching. A compatible result alone cannot establish that timed releases will stay responsive.
+Both compatible shapes passed the 100 ms limit on every run. The 100-case result covers one page of 50 groups. The plan visited 53 cases each time. The incompatible shape found no candidates after 99,000 peer occurrence lookups in each run. At this revision, case discovery ran synchronously before due discovery.
+
+#### Bounded case discovery
+
+At `c26ba9f`, the scheduler runs at most one case discovery task per controller independently of timed releases. The first probe starts after the initial scan. Completion schedules the next probe one second later. Native wakes do not start probes. Each discovery statement has a local 100 ms timeout. A cancelled active-case lookup falls back to paging the case ID index. A cancelled group lookup halves the case page until it can skip a single slow case. Timeouts increase the interval up to eight seconds. Waiting members remain discoverable on subsequent passes. Restart loses the cursor and resumes from the beginning.
+
+A page selects up to 50 active cases. The query groups eligible messages by case, recipient, endpoint, policy revision, destination and payload excluding occurrence ID. A peer can lack a collection row. A group needs two distinct case memberships and a collected leader. Each pass offers up to 50 groups and resumes inside a case if necessary. Refused offers advance the cursor. The exact case worker still checks membership, authorization and credits under lock before transport.
+
+Three fresh [plans runs](ACCEPTANCE-COVERAGE.md) used the same populated history. Each value sums PostgreSQL execution time for case selection and grouping on the first page. The 100-case shape selects 50 cases. The other shapes fit on one page. The 100 ms combined target is a rehearsal gate. It does not bound total task time, which includes round trips, planning, queue lookup and Oban insertion.
+
+| Shape | Run 1 (ms) | Run 2 (ms) | Run 3 (ms) |
+| --- | ---: | ---: | ---: |
+| 100 compatible cases of ten | 11.946 | 12.142 | 11.979 |
+| One compatible case of 1,000 | 6.246 | 6.788 | 6.197 |
+| Ten incompatible cases of 100 | 9.077 | 9.177 | 9.152 |
+| One incompatible case of 1,000 | 8.081 | 8.126 | 7.937 |
+
+Both incompatible shapes returned no groups. Forced generic PostgreSQL plans also passed the same row and branch checks for staging history, interval reuse, settlement owner lookup and job updates. Their maximum execution time was 0.218 ms. The scheduling tests separately block discovery with real table locks and verify independent release of due, dirty and closing work.
 
 #### Immediate health page during staging
 
