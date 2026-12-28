@@ -410,7 +410,25 @@ Three standalone pre-admission runs passed with 600 µs requested per upstream c
 
 A successful restart requires both original closers to complete on their second attempt, one ten-member burst per destination across both VMs, exact payloads, one accepted attempt and credit per occurrence, completion of all original member jobs and no remaining claims. These native tests do not cover packaged upgrades.
 
-The plans mode uses temporary tables with the migrated indexes, 100,000 settled windows and members, and 20 active rows. It captures the actual collector discovery statements and runs `EXPLAIN (ANALYZE, BUFFERS)`. Due discovery took 0.101 ms and used the member due and open-window indexes. Repair took 0.064 ms with the partial repair index. Case discovery took 0.160 ms with no active case population. That last result covers idle discovery only. It does not characterize busy case joins.
+#### Discovery with populated history
+
+Three sequential [plans rehearsals](ACCEPTANCE-COVERAGE.md) at `e0d9d2c` used fresh PostgreSQL databases. Temporary copies retain migrated indexes and checks. They omit foreign keys and triggers. Synthetic history contains 100,000 settled windows, bursts, members, occurrences and attempts each, with 200,000 completed member and closer jobs. Another 1,000 waiting members drive discovery. Ten real staged occurrences supply a separate simulated accepted burst for settlement. These are local database execution times with small synthetic payloads. They do not measure end-to-end scheduler latency.
+
+| Query | Run 1 (ms) | Run 2 (ms) | Run 3 (ms) |
+| --- | ---: | ---: | ---: |
+| Due discovery | 0.428 | 0.423 | 0.471 |
+| Repair | 0.048 | 0.056 | 0.051 |
+| Staging, attempted | 0.054 | 0.078 | 0.059 |
+| Staging, reusable interval | 0.083 | 0.080 | 0.068 |
+| Settlement owner lookup | 0.061 | 0.060 | 0.052 |
+| Settlement job update | 0.231 | 0.192 | 0.204 |
+| 100 compatible cases of ten | 10.906 | 10.622 | 11.268 |
+| One compatible case of 1,000 | 25.952 | 23.503 | 26.671 |
+| Ten incompatible cases of 100 | 411.244 | 410.247 | 439.529 |
+
+The due query read 500 due members, 100 dirty occurrences joined to active members and 100 closing windows before limiting the result to 50 partitions. Repair found ten completed closers needing replacement. Both staging paths consulted the interval index. An existing attempt ruled out reuse in the first. The second returned one interval. The settlement update completed ten scheduled jobs under a savepoint.
+
+Both compatible shapes passed the 100 ms limit on every run. The incompatible shape found no candidates after 99,000 peer occurrence lookups in each run. Case discovery currently runs synchronously before due discovery. Bound this work before enabling live batching. A compatible result alone cannot establish that timed releases will stay responsive.
 
 #### Immediate health page during staging
 
