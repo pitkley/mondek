@@ -45,6 +45,10 @@ defmodule Mondek.NotificationRoutedHoldsTest do
     stage = Repo.one!(from j in Oban.Job, where: j.worker == ^inspect(NotificationStagingWorker))
     :ok = NotificationStagingWorker.perform(stage)
 
+    executing_job(destination)
+  end
+
+  defp executing_job(destination) do
     job =
       Repo.one!(
         from j in Oban.Job,
@@ -60,6 +64,121 @@ defmodule Mondek.NotificationRoutedHoldsTest do
       attempt: 1,
       attempted_at: NotificationScheduler.now()
     })
+  end
+
+  def observe([:mondek, :repo, :query], _, %{query: query}, owner) do
+    if Process.get(:hold_assignment) && String.contains?(query, "assignments") &&
+         String.contains?(query, "FOR UPDATE") do
+      Process.delete(:hold_assignment)
+      send(owner, :locked)
+
+      receive do
+        :resume -> :ok
+      after
+        3000 -> :timeout
+      end
+    end
+  end
+
+  def observe([:mondek, :notification, :immediate_retry], _, _, owner) do
+    send(owner, {:retry, self(), Repo.in_transaction?()})
+
+    receive do
+      :resume -> :ok
+    after
+      3000 -> :timeout
+    end
+  end
+
+  defp watch_retries do
+    ref = make_ref()
+
+    :ok =
+      :telemetry.attach_many(
+        ref,
+        [[:mondek, :repo, :query], [:mondek, :notification, :immediate_retry]],
+        &__MODULE__.observe/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(ref) end)
+  end
+
+  test "sibling Immediate jobs can both send after a real assignment lock timeout" do
+    ingest(measurement("CRIT"))
+    a = start_job("webhook:a")
+    b = executing_job("webhook:b")
+    watch_retries()
+
+    first =
+      Task.async(fn ->
+        Process.put(:hold_assignment, true)
+        RoutedNotificationWorker.perform(b)
+      end)
+
+    assert_receive :locked, 2000
+    second = Task.async(fn -> RoutedNotificationWorker.perform(a) end)
+    assert_receive {:retry, pid, false}, 2000
+    send(first.pid, :resume)
+    # The fixture returns HTTP 503 on /b. Its normal transport backoff still applies.
+    assert Task.await(first) == {:snooze, 30}
+    send(pid, :resume)
+    assert Task.await(second) == :ok
+
+    for {job, path} <- [{a, "/a"}, {b, "/b"}] do
+      id = job.args["occurrence_id"]
+      assert_received {:received, ^path, ^id}
+      assert Repo.get!(CorrelationCredit, id).spent == 1
+    end
+
+    assert Repo.aggregate(Attempt, :count) == 2
+    refute_received {:received, _, _}
+  end
+
+  test "a retry observes an acknowledgement committed after the timeout" do
+    ingest(measurement("CRIT"))
+    job = start_job("webhook:a")
+    incident = Repo.one!(Incident)
+    watch_retries()
+
+    {:ok, task} =
+      Repo.transaction(fn ->
+        Monitoring.lock_assignment(incident.assignment_id)
+        task = Task.async(fn -> RoutedNotificationWorker.perform(job) end)
+        assert_receive {:retry, _, false}, 2000
+        task
+      end)
+
+    {:ok, _} =
+      reviewed_acknowledgement_fixture(incident.id, 3600, "Hold", NotificationScheduler.now())
+
+    send(task.pid, :resume)
+    assert {:snooze, seconds} = Task.await(task)
+    assert seconds > 1
+    refute Repo.exists?(Attempt)
+  end
+
+  for level <- ["CRIT", "WARN"] do
+    test "persistent contention snoozes " <> level do
+      ingest(measurement(unquote(level)))
+      job = start_job("webhook:a")
+      watch_retries()
+
+      Repo.transaction(fn ->
+        Monitoring.lock_assignment(Repo.one!(Incident).assignment_id)
+        task = Task.async(fn -> RoutedNotificationWorker.perform(job) end)
+
+        if unquote(level) == "CRIT" do
+          assert_receive {:retry, pid, false}, 2000
+          send(pid, :resume)
+        end
+
+        assert {:snooze, 1} = Task.await(task)
+        refute_received {:retry, _, _}
+      end)
+
+      refute Repo.exists?(Attempt)
+    end
   end
 
   test "acknowledgement parks still available failures without occupying either receiver" do

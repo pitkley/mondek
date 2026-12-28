@@ -111,9 +111,9 @@ defmodule NotificationMatched do
     :ok = :telemetry.attach(__MODULE__, [:mondek, :repo, :query], &Windows.query/4, table)
 
     :ok =
-      :telemetry.attach(
+      :telemetry.attach_many(
         {__MODULE__, :admission},
-        [:mondek, :burst, :admission],
+        [[:mondek, :burst, :admission], [:mondek, :notification, :immediate_retry]],
         &__MODULE__.observe/4,
         table
       )
@@ -182,6 +182,7 @@ defmodule NotificationMatched do
             group_size: group_size,
             routine_messages: length(ids),
             admission: admission(table),
+            immediate_retries: length(:ets.lookup(table, :immediate_retry)),
             preparation_ms: (ready - start) / 1000,
             submit_ms: (traffic_done - ready) / 1000,
             delivered_per_second: total * 1000 / elapsed,
@@ -356,6 +357,10 @@ defmodule NotificationMatched do
     end)
   end
 
+  def observe([:mondek, :notification, :immediate_retry], _, _, table) do
+    :ets.insert(table, {:immediate_retry, 1})
+  end
+
   def observe([:mondek, :burst, :admission], _, meta, table) do
     :ets.insert(table, {:admission, meta.outcome, meta.window})
   end
@@ -506,6 +511,8 @@ defmodule NotificationMatched do
       """).rows
       |> Map.new(fn [id | data] -> {id, data} end)
 
+    first = probes |> Map.values() |> Enum.map(&elem(&1, 0)) |> Enum.min()
+
     for {id, "/" <> target, doc, time} <- calls do
       [assignment, ^doc, "webhook:" <> ^target, wait, stage, attempt, receipt] =
         Map.fetch!(rows, id)
@@ -513,6 +520,7 @@ defmodule NotificationMatched do
       {eligible, pending} = Map.fetch!(probes, assignment)
 
       %{
+        first: eligible == first,
         call_ms: (time - eligible) / 1000,
         pending: pending,
         wait_ms: wait,
