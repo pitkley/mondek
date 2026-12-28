@@ -192,7 +192,6 @@ defmodule Mondek.NotificationCollection do
 
   def tick do
     Mondek.NotificationBurstWorker.repair()
-    Mondek.NotificationCaseProbe.tick()
 
     if Repo.query!("SELECT FROM notification_collection_changes LIMIT 1").num_rows > 0,
       do: Oban.insert!(new(%{expand: true}))

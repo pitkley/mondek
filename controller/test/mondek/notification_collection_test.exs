@@ -1553,12 +1553,100 @@ defmodule Mondek.NotificationCollectionTest do
              Repo.query!("SELECT count(*) FROM notification_window_members WHERE state='direct'").rows
   end
 
+  @tag :reboot
+  test "a blocked case page cannot starve due, dirty or closing work or rerun on each wake" do
+    reboot()
+    enable_case(Repo.all(Incident) |> Enum.take(3) |> Enum.map(& &1.id))
+    Repo.query!("UPDATE notification_window_members SET partition_key='due'")
+
+    Repo.query!(
+      "UPDATE notification_window_members SET partition_key='dirty',due_at=now()+interval '1 hour' WHERE occurrence_id=(SELECT occurrence_id FROM notification_window_members LIMIT 1)"
+    )
+
+    Repo.query!(
+      "UPDATE occurrences SET collection_dirty=true WHERE id IN (SELECT occurrence_id FROM notification_window_members WHERE partition_key='dirty')"
+    )
+
+    Repo.query!(
+      "INSERT INTO notification_windows(id,partition_key,definition,closes_at,state) VALUES(gen_random_uuid(),'closing','{}',now(),'open')"
+    )
+
+    :ok =
+      :telemetry.attach(__MODULE__, [:mondek, :repo, :query], &__MODULE__.probe_query/4, self())
+
+    try do
+      Repo.transaction(fn ->
+        Repo.query!("LOCK TABLE correlation_memberships IN ACCESS EXCLUSIVE MODE")
+        pid = start_supervised!(NotificationScheduler)
+        assert_receive :page_timeout, 3000
+        assert_receive {:group_timeout, worker}, 3000
+        ref = Process.monitor(worker)
+        assert_receive {:DOWN, ^ref, :process, ^worker, _}, 3000
+        for _ <- 1..8, do: send(pid, {:notification, :mondek_due, %{}})
+        assert %{probe: %{delay: 2000}, running: nil} = :sys.get_state(pid)
+        refute_received :page_timeout
+
+        assert [["closing"], ["dirty"], ["due"]] =
+                 Task.async(fn ->
+                   Repo.query!(
+                     "SELECT args->>'partition' FROM oban_jobs WHERE worker='Mondek.NotificationCollection' AND args ? 'partition' ORDER BY 1"
+                   ).rows
+                 end)
+                 |> Task.await()
+
+        stop_supervised!(NotificationScheduler)
+      end)
+    after
+      :telemetry.detach(__MODULE__)
+    end
+  end
+
+  def probe_query(
+        _,
+        _,
+        %{query: sql, result: {:error, %Postgrex.Error{postgres: %{code: :query_canceled}}}},
+        owner
+      ) do
+    if sql == Mondek.NotificationCaseProbe.page_sql(), do: send(owner, :page_timeout)
+    if sql == Mondek.NotificationCaseProbe.groups_sql(), do: send(owner, {:group_timeout, self()})
+  end
+
+  def probe_query(_, _, _, _), do: :ok
+
+  @tag :reboot
+  test "group timeouts isolate slow cases, skip a stuck singleton and cap backoff" do
+    reboot()
+    {left, right} = Repo.all(Incident) |> Enum.map(& &1.id) |> Enum.split(6)
+    enable_case(left)
+    enable_case(right)
+    [[first], [second]] = Repo.query!("SELECT id FROM correlation_cases ORDER BY id").rows
+    probe = Mondek.NotificationCaseProbe
+
+    {:ok, cursor} =
+      Repo.transaction(fn ->
+        Repo.query!("LOCK TABLE occurrences IN ACCESS EXCLUSIVE MODE")
+        next = fn cursor -> Task.async(fn -> probe.tick(cursor) end) |> Task.await() end
+        assert %{limit: 1, delay: 2000} = smaller = next.(struct(probe))
+        assert %{after_case: ^first, delay: 4000} = skip = next.(smaller)
+        assert %{after_case: ^second, delay: 8000} = next.(skip)
+        assert %{delay: 8000} = next.(%{smaller | delay: 8000})
+        skip
+      end)
+
+    assert %{delay: 1000} = probe.tick(cursor)
+
+    assert [[^second]] =
+             Repo.query!(
+               "SELECT cm.case_id FROM oban_jobs j JOIN occurrences o ON o.id=(j.args->>'occurrence_id')::uuid JOIN correlation_memberships cm ON cm.incident_id=o.incident_id WHERE j.worker='Mondek.NotificationCaseProbe'"
+             ).rows
+  end
+
   @tag reboot: true, loopback: true
   test "an enabled exact case takes parked members before freeze" do
     {job, _} = sealed()
 
     enable_case(Repo.all(Incident) |> Enum.take(3) |> Enum.map(& &1.id))
-    NotificationCollection.tick()
+    Mondek.NotificationCaseProbe.tick()
     probe = Repo.one!(from j in Oban.Job, where: j.worker == "Mondek.NotificationCaseProbe")
     assert :ok = Mondek.NotificationCaseProbe.perform(probe)
     assert_receive {:received, _, bytes}, 1000
