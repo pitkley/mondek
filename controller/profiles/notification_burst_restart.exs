@@ -31,6 +31,14 @@ defmodule NotificationBurstRestart do
             stderr_to_stdout: true
           )
 
+        if mode == "recover" do
+          IO.puts(
+            Jason.encode!(%{phase: phase, calibration: calibration, recovery_status: status})
+          )
+
+          for "recovery " <> json <- String.split(output, "\n"), do: IO.puts(json)
+        end
+
         unless status == if(mode == "recover", do: 0, else: 137),
           do: raise("child failed: #{output}")
       end
@@ -155,9 +163,14 @@ defmodule NotificationBurstRestart do
     {:ok, _} = NotificationScheduler.start_link([])
 
     if phase == "recover" do
-      await_repair(System.monotonic_time(:second) + 230)
-      Mondek.NotificationCollection.tick()
-      Process.sleep(2500)
+      try do
+        await_repair(System.monotonic_time(:second) + 230)
+        Mondek.NotificationCollection.tick()
+        Process.sleep(2500)
+      after
+        report_recovery()
+      end
+
       Application.stop(:mondek)
     else
       workers =
@@ -191,6 +204,22 @@ defmodule NotificationBurstRestart do
   defp pause(owner) do
     send(owner, {:paused, self()})
     Process.sleep(:infinity)
+  end
+
+  defp report_recovery do
+    evidence = %{
+      admission: Mondek.NotificationTransactions.status().admission,
+      windows: closers(),
+      members:
+        Repo.query!(
+          "SELECT state, frozen, count(*) FROM notification_window_members GROUP BY 1,2"
+        ).rows,
+      attempts: Repo.query!("SELECT status, count(*) FROM attempts GROUP BY 1").rows,
+      occurrences: Repo.query!("SELECT status, count(*) FROM occurrences GROUP BY 1").rows,
+      claims: Repo.query!("SELECT count(*) FROM notification_claims").rows
+    }
+
+    IO.puts("recovery " <> Jason.encode!(evidence))
   end
 
   defp await_repair(deadline) do
