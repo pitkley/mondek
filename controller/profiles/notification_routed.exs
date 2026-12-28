@@ -211,6 +211,7 @@ defmodule NotificationRoutedProfile do
         end
 
       IO.puts(Jason.encode!(result))
+      if match?(%{over_limit: [_ | _]}, result), do: raise("case discovery exceeded 100 ms")
     after
       Application.stop(:mondek)
       File.rm(path)
