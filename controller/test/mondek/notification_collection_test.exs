@@ -815,7 +815,7 @@ defmodule Mondek.NotificationCollectionTest do
       Repo.checkout(fn ->
         assert {:ok, {:send, _}} = admit_setup(job)
         assert {:complete, queries} = Process.get(:freeze_sql)
-        assert length(queries) <= 23
+        assert length(queries) == 22
 
         plans =
           Repo.query!("SELECT statement,custom_plans+generic_plans FROM pg_prepared_statements").rows
