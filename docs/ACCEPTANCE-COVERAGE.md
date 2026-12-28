@@ -141,3 +141,19 @@ Exact batch tests use real PostgreSQL, native worker gates and a local HTTP rece
 For the repeated two-destination comparison use `arrival` and `backlog` with 1,000 Routine messages, ten per host. Vary one and two destinations, batching on and off, and direct versus relayed PostgreSQL. Run each combination three times serially, rotating order. The matched profile flags relay measurements outside 750–1,250 µs added median prepared-query latency as calibration issues. This is a local measurement tolerance around the 1 ms target. Retain the actual calibration and all slow results.
 
 Only a calibrated delayed simultaneous backlog with batching on may use the restart allowance. Require delivery within 75 s with at most 400 individual calls for one destination or 105 s with at most 1,100 for two. Timing starts conservatively before alignment. Each eligible formed window must freeze exactly once with no contention releases. Individual deliveries must match missed joins. Check `direct_by_target` for counts and maximum calls in any half-open one-second interval. Keep the 250 ms page target including the first probe. Other batched workloads retain the zero-miss requirement.
+
+For controller death during Routine delivery, run each checkpoint from `controller/` in devenv with isolated test PostgreSQL and no `DATABASE_URL` or `MONDEK_NOTIFICATION_CONFIG_FILE`.
+
+```sh
+MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs --restart sealed
+MIX_ENV=test PGPORT=55433 mix run --no-start profiles/notification_routed.exs --restart accepted
+```
+
+The parent owns a fresh database and the loopback sink throughout. Each run starts a separate controller VM with production Oban queues and plugins. The child kills itself with SIGKILL only after both destination workers reach the checkpoint. The parent verifies durable state before starting another VM on the same database. Allow several minutes for normal Lifeline rescue. The production two-minute rescue threshold and scan interval are unchanged. These are native process tests with the notification scheduler enabled and unrelated sweepers off. Repeat against packaged upgrade data before rollout.
+
+For the delayed two-destination rehearsal, run each checkpoint separately from the repository root with the same isolated PostgreSQL service on port 55433. The relay covers both controller VMs. Subtract the direct cached median from the relay cached median in the result to check the added delay.
+
+```sh
+MONDEK_RESTART=sealed MONDEK_RELAY_US=750 devenv shell -- python3 tests/performance/notification_latency.py
+MONDEK_RESTART=accepted MONDEK_RELAY_US=750 devenv shell -- python3 tests/performance/notification_latency.py
+```

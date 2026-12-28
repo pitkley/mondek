@@ -352,7 +352,7 @@ defmodule NotificationMatched do
   end
 
   # Validate against the fixture, independent of stored routing choices.
-  defp verify_coverage!(ids, pages, targets) do
+  def verify_coverage!(ids, pages, targets) do
     expected =
       for {urgency, keys} <- [{"immediate", pages}, {"routine", ids}],
           key <- keys,
@@ -455,7 +455,7 @@ defmodule NotificationMatched do
     value
   end
 
-  defp calibrate do
+  def calibrate do
     if delay = System.get_env("MONDEK_RELAY_US") do
       %{
         requested_us: String.to_integer(delay),
@@ -613,7 +613,7 @@ defmodule NotificationMatched do
     end
   end
 
-  defp verify_receivers!(calls) do
+  def verify_receivers!(calls) do
     expected =
       Repo.query!("""
         SELECT (CASE WHEN m.frozen THEN m.window_id ELSE o.id END)::text, o.destination
