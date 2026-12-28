@@ -31,6 +31,19 @@ async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
 
 
 async def main() -> int:
+    checkpoint = os.environ.get("MONDEK_RESTART")
+    if checkpoint is None:
+        args = [
+            "--windows",
+            "matched",
+            os.environ.get("MONDEK_WORKLOAD", "backlog"),
+            os.environ.get("MONDEK_BATCHING", "on"),
+        ]
+    elif checkpoint in ("sealed", "accepted"):
+        args = ["--restart", checkpoint]
+    else:
+        raise ValueError("MONDEK_RESTART must be sealed or accepted")
+
     async with await asyncio.start_server(relay, "127.0.0.1", 0) as listener:
         port = listener.sockets[0].getsockname()[1]
         child = await asyncio.create_subprocess_exec(
@@ -38,10 +51,7 @@ async def main() -> int:
             "run",
             "--no-start",
             "profiles/notification_routed.exs",
-            "--windows",
-            "matched",
-            os.environ.get("MONDEK_WORKLOAD", "backlog"),
-            os.environ.get("MONDEK_BATCHING", "on"),
+            *args,
             cwd=Path(__file__).resolve().parents[2] / "controller",
             env={
                 **os.environ,

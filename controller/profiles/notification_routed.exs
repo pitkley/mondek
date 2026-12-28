@@ -13,6 +13,7 @@ Code.require_file("notification_ingestion.exs", __DIR__)
 Code.require_file("notification_windows.exs", __DIR__)
 Code.require_file("notification_window_plans.exs", __DIR__)
 Code.require_file("notification_matched.exs", __DIR__)
+Code.require_file("notification_burst_restart.exs", __DIR__)
 
 defmodule NotificationRoutedProfile do
   @moduledoc """
@@ -103,7 +104,10 @@ defmodule NotificationRoutedProfile do
     end
   end
 
-  defp matched?, do: match?(["--windows", "matched" | _], System.argv())
+  defp matched?,
+    do:
+      match?(["--windows", "matched" | _], System.argv()) or
+        match?(["--restart", _], System.argv())
 
   def run do
     :test = Mix.env()
@@ -151,6 +155,9 @@ defmodule NotificationRoutedProfile do
 
       result =
         case System.argv() do
+          ["--restart", phase] when phase in ["sealed", "accepted"] ->
+            NotificationBurstRestart.run(phase, database, port)
+
           ["--windows", "matched", workload, batching] ->
             NotificationMatched.run(workload, batching, &workers/2)
 
@@ -212,7 +219,7 @@ defmodule NotificationRoutedProfile do
     end
   end
 
-  defp configure(path, port) do
+  def configure(path, port) do
     ids = ~w(sink peer)
 
     entries =
@@ -1314,4 +1321,15 @@ defmodule NotificationRoutedProfile do
   defp now, do: System.monotonic_time(:microsecond)
 end
 
-NotificationRoutedProfile.run()
+case System.argv() do
+  ["--restart-child", phase, database, port] ->
+    NotificationBurstRestart.child(
+      phase,
+      database,
+      String.to_integer(port),
+      &NotificationRoutedProfile.configure/2
+    )
+
+  _ ->
+    NotificationRoutedProfile.run()
+end
