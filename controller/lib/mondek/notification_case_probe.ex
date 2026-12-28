@@ -97,34 +97,45 @@ defmodule Mondek.NotificationCaseProbe do
   defp offer(state, ids) do
     resume = if state.after_anchor, do: state.after_case
 
-    case bounded(@groups, [ids, resume, state.after_anchor]) do
-      :timeout when length(ids) == 1 ->
-        # A pathological case must not pin the cursor forever.
-        backoff(%{state | after_case: hd(ids), after_anchor: nil, limit: 50})
+    result = bounded(@groups, [ids, resume, state.after_anchor])
 
-      :timeout ->
-        # Isolate a slow case without skipping its healthy neighbours.
-        backoff(%{state | limit: div(length(ids), 2)})
+    for [_, id] <- offers(result) do
+      args = %{"occurrence_id" => Ecto.UUID.load!(id)}
+      Oban.insert!(new(args, queue: NotificationQueues.queue(args), priority: 3))
+    end
 
-      rows ->
-        {page, rest} = Enum.split(rows, 50)
+    advance(state, ids, result)
+  end
 
-        for [_, id] <- page do
-          args = %{"occurrence_id" => Ecto.UUID.load!(id)}
-          Oban.insert!(new(args, queue: NotificationQueues.queue(args), priority: 3))
-        end
+  defp offers(:timeout), do: []
+  defp offers(rows), do: Enum.take(rows, 50)
 
-        cond do
-          rest != [] ->
-            [key, anchor] = List.last(page)
-            %__MODULE__{after_case: key, after_anchor: anchor}
+  @doc false
+  def advance(state, [id], :timeout) do
+    # A pathological case must not pin the cursor forever.
+    backoff(%{state | after_case: id, after_anchor: nil, limit: 50})
+  end
 
-          length(ids) < state.limit ->
-            %__MODULE__{}
+  def advance(state, ids, :timeout) do
+    # Narrow the page at the usual cadence until the slow case is isolated.
+    %{state | limit: div(length(ids), 2)}
+  end
 
-          true ->
-            %__MODULE__{after_case: List.last(ids)}
-        end
+  def advance(state, ids, rows) do
+    # Grow a successful page gradually to avoid repeatedly rediscovering
+    # the same slow case at the end of a full page.
+    next = %__MODULE__{limit: min(50, state.limit * 2)}
+
+    cond do
+      length(rows) > 50 ->
+        [key, anchor] = Enum.at(rows, 49)
+        %{next | after_case: key, after_anchor: anchor}
+
+      length(ids) < state.limit ->
+        %__MODULE__{}
+
+      true ->
+        %{next | after_case: List.last(ids)}
     end
   end
 

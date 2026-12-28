@@ -92,6 +92,29 @@ defmodule Mondek.NotificationCaseProbeTest do
     end
   end
 
+  test "one slow case does not consume the window in scheduled retry delays" do
+    for slow <- 1..100 do
+      # Hold the slow case fixed and refuse every offered group. Account
+      # for the full delay the scheduler would use between successive pages.
+      offers =
+        Enum.reduce_while(1..30, {%Probe{}, 0, []}, fn _, {state, ms, seen} ->
+          ids = Enum.take(Enum.to_list(((state.after_case || 0) + 1)..100//1), state.limit)
+          result = if slow in ids, do: :timeout, else: Enum.map(ids, &[&1, &1])
+          next = Probe.advance(state, ids, result)
+          seen = if result == :timeout, do: seen, else: seen ++ ids
+
+          if length(seen) == 99 do
+            assert ms <= 20_000
+            {:halt, seen}
+          else
+            {:cont, {next, ms + next.delay, seen}}
+          end
+        end)
+
+      assert offers == Enum.to_list(1..100) -- [slow]
+    end
+  end
+
   defp jobs do
     Repo.query!(
       "SELECT args->>'occurrence_id' FROM oban_jobs WHERE worker='Mondek.NotificationCaseProbe' AND state='available'"
