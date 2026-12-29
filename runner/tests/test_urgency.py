@@ -279,6 +279,26 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         runner.inventory_ready.set()
         return runner
 
+    def test_startup_and_publication_diagnostics(self):
+        runner = self.runner(None, Urgency(crit="routine"))
+        runner.active = {"probe": {"source_revision": REV}}
+        runner.blocked_revisions[REV] = "verification pending"
+        self.assertNotIn("Collection stopped", runner.status().get("diagnostic", ""))
+        runner.blocked_revisions[REV] = "SDK mismatch"
+        self.assertIn(
+            "Collection stopped for 1 check blocked", runner.status()["diagnostic"]
+        )
+        self.assertIn(
+            "/inventory/urgency-v1",
+            runner._inventory_failure(ControllerHTTPError(PATH, 403, {}), True),
+        )
+        self.assertIn(
+            "4 MiB",
+            runner._inventory_failure(
+                ValueError("outgoing request exceeds payload cap"), True
+            ),
+        )
+
     async def test_first_post_before_control_and_legacy_compatibility(self):
         def controller(url, payload, timeout):
             self.calls.append(url)

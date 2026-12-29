@@ -87,6 +87,8 @@ mondek-runner doctor --controller https://monitoring.example.test \
 
 The defaults are `MONDEK_CONTROLLER_URL` and `MONDEK_CONTROLLER_HEADERS_FILE`. This performs GET requests to the five POST-only runner routes. It neither registers a runner nor writes inventory, observations or journal state. Each request has an eight-second total deadline including DNS and body reads (`--timeout` accepts 1–30 seconds). Redirects are refused. Output includes only safe error categories, HTTP status, supported gateway request identifiers and bounded error codes when available; it never prints authentication headers, file contents, response bodies or redirect locations.
 
+A hosted 0.0.20 controller can reject the new urgency probe with 403, causing the updated doctor to exit 1 even when ordinary publication works. Upgrade the controller first, then verify the new route through the gateway.
+
 A 404/405 is reported as `reachable_unverified`: a server responded to the GET probe, but neither controller identity nor successful POST registration is established. Even an intermediary can generate that response. Exit 0 means all five probes reached this limited result; exit 1 means at least one endpoint needs investigation; exit 2 means the command/settings could not be used. Confirm actual `controller_ready` events and visible runner coverage afterwards.
 
 | Evidence | Next step |
