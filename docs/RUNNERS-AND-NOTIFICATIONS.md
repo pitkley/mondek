@@ -20,6 +20,12 @@ Open a notification to inspect its original receiver, incident or result, contro
 
 Manual retry requires a reason and reuses the original immutable notification and destination through the existing delivery policy. Failure delivery still respects acknowledgement and maintenance. Receiver acceptance is transport evidence: SMTP acceptance does not prove inbox delivery or that a person read the message; webhook HTTP acceptance does not establish that a downstream workflow posted a card. Configure [email](EMAIL-NOTIFICATIONS.md) or [webhooks and Teams](WEBHOOK-NOTIFICATIONS.md) on the controller. Lost replies can cause duplicate delivery. These views change inspection, not notification ownership, retry budgets or execution semantics.
 
+### Routine summary delivery
+
+During the batching preview, open the notification panel or full page to inspect each attempt. **Routine summary** means the attempt was included in a shared call. Event history identifies these attempts with `via: "burst"`. A later individual retry has its own result. An accepted response without a recorded HTTP status is shown as **Accepted**.
+
+A **Batching warning** means that even a summary containing only this message exceeded a size limit. Mondek selected individual delivery using the original job. Check the delivery status for the outcome. Ordinary single messages and successful splits do not trigger this warning. The warning stays on the message and sends no separate operator alert. Live batching remains disabled.
+
 ## Flapping settings
 
 Open **Notifications → Flapping settings** to choose one policy for individual results across the installation. Changes apply to subsequent notification decisions. Existing jobs retain their immutable message and destination. The controller tracks stability for every result, including contributors to shared conditions. A single contributor cannot silence a shared condition or a monitoring-loss notification. Those retain their independent delivery rules.

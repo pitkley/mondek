@@ -479,7 +479,9 @@ defmodule Mondek.NotificationEventInspection do
         SELECT src.id::text AS message,a.id::text,a.status,a.started_at,a.finished_at,a.via
         FROM unnest($1::uuid[]) AS src(id)
         CROSS JOIN LATERAL (
-          SELECT t.id,t.status,t.started_at,t.finished_at,'native' AS via
+          SELECT t.id,t.status,t.started_at,t.finished_at,
+            CASE WHEN EXISTS(SELECT FROM notification_burst_links b WHERE b.attempt_id=t.id)
+              THEN 'burst' ELSE 'native' END AS via
             FROM attempts t WHERE t.occurrence_id=src.id
           UNION ALL
           SELECT t.id,t.status,t.started_at,t.finished_at,'case' AS via

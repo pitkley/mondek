@@ -23,6 +23,10 @@ defmodule MondekWeb.DeliveryEvidence do
     """
   end
 
+  defp via("case"), do: "Case batch"
+  defp via("burst"), do: "Routine summary"
+  defp via(_), do: "Direct"
+
   attr :notice, :map, required: true
   attr :level, :integer, required: true
   attr :notification_path, :any, required: true
@@ -85,9 +89,7 @@ defmodule MondekWeb.DeliveryEvidence do
                   <time datetime={attempt["started_at"]}>{EvidencePresentation.time(
                     attempt["started_at"]
                   )}</time>
-                  · {if attempt["via"] == "case", do: "Case batch", else: "Direct"} · {EvidencePresentation.badge_text(
-                    attempt["status"]
-                  )}
+                  · {via(attempt["via"])} · {EvidencePresentation.badge_text(attempt["status"])}
                 </li>
               </ul>
               <p :if={message["more_attempts"]} class="preview-caption">
