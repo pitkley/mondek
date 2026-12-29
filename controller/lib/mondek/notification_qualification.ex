@@ -819,7 +819,10 @@ defmodule Mondek.NotificationQualification do
               available: available
           }
 
-          routed(original)
+          # Only the qualifying observation supplies a sustained severity
+          # and its source timing. Resolve both under the boundary policy,
+          # discarding any actions cached for today's material failure.
+          routed(Map.delete(original, :actions))
 
         [] ->
           []
