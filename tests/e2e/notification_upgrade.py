@@ -160,6 +160,18 @@ class Upgrade(Acceptance):
             (ROOT / "scripts/notification_upgrade_check.sql").read_text()
         )
         assert not findings, findings
+        self.select_controller()
+        self.compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "--entrypoint",
+            "/app/bin/mondek",
+            "controller",
+            "eval",
+            "Mondek.Release.check_group_receipts()",
+        )
+        assert self.versions() == self.old and self.evidence() == self.before
         self.backup = self.postgres("pg_dump", "-Fc", DATABASE)
         return {
             "release": RELEASE,

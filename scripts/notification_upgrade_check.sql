@@ -8,6 +8,16 @@ WITH pending AS (
   WHERE state IN ('available','scheduled','executing','retryable')
     AND worker IN ('Mondek.RoutedNotificationWorker','Mondek.NotificationCaseProbe')
     AND args ? 'receipt'
+), incomplete AS (
+  SELECT p.id FROM pending p
+  JOIN notification_envelope_members m ON m.envelope_id=(p.receipt->>'group')::uuid
+  JOIN attempts a ON a.id=m.attempt_id JOIN occurrences o ON o.id=a.occurrence_id
+  WHERE p.receipt ? 'group'
+  GROUP BY p.id
+  HAVING count(*) NOT BETWEEN 2 AND 100 OR min(m.position)<>0 OR max(m.position)<>count(*)-1
+    OR count(DISTINCT m.digest)<>1 OR bool_or(m.leader_job_id IS DISTINCT FROM p.id)
+    OR bool_or(jsonb_typeof(o.projection->'body') IS DISTINCT FROM 'object')
+    OR count(DISTINCT (o.monitoring_incident_id IS NULL))<>1
 ), receipts AS (
   SELECT id, (receipt->>'attempt')::uuid AS attempt_id FROM pending WHERE receipt ? 'attempt'
   UNION ALL
@@ -33,6 +43,8 @@ WITH pending AS (
 SELECT CASE WHEN a.id IS NULL THEN 'missing receipt evidence' ELSE 'pending receipt' END AS finding,
        r.id AS job_id, r.attempt_id, o.obligation_id
 FROM receipts r LEFT JOIN attempts a ON a.id=r.attempt_id LEFT JOIN occurrences o ON o.id=a.occurrence_id
+UNION ALL
+SELECT 'incomplete group evidence', id, NULL, NULL FROM incomplete
 UNION ALL
 SELECT 'conflicting claims', NULL, NULL, obligation_id FROM owners GROUP BY obligation_id HAVING count(*)>1
 UNION ALL
