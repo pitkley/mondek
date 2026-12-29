@@ -27,7 +27,7 @@ Put the complete version 1 proposal under `manifest`. Start with [urgency defaul
 
 ## Read the result
 
-Check `valid` even on HTTP 200. Compare `file_active` with `proposed_selection` (routes, fallbacks and operator destination). Actions use the running file. Compare `mounted_active`, `mounted_status` and `changed_destinations` before restarting. A changed URL or missing selected ID invalidates review. A label change preserves identity. File mode is required for a valid proposal. Delivery pause is reported independently.
+Check `valid` even on HTTP 200. Compare `file_active` with `proposed_selection` (routes, fallbacks and operator destination). Actions use the running file. Compare `mounted_active`, `mounted_status` and `changed_destinations` before restarting. A changed URL or missing selected ID invalidates review. For a destination on a batch route, a change between raw JSON, Teams and custom rendering also invalidates review, even at the same URL. Align the running and mounted files before re-reviewing. A label change preserves identity. File mode is required for a valid proposal. Delivery pause is reported independently.
 
 Each row covers one output or loss scope. Compare WARN and CRIT, the scenario without impact evidence and any observed or hypothetical impact keys separately. These are alternatives. `missed_immediate` counts blocked Immediate scenarios outside hypothetical impacts and intentional exclusions. It is not a historical page count. A warning highlights escalations that would drop Immediate urgency.
 
@@ -50,11 +50,11 @@ Malformed proposals and excessive evaluations return HTTP 422. Review supports u
 
 Check the running and mounted selections, operator availability and the proposed capacity changes. A mixed edit can require a separate denial before granting an interrupting route. Preview never commits those changes. The [routing cutover](NOTIFICATION-CUTOVER.md) covers the write protocol and its review boundary.
 
-## Preview Routine batching
+## Routine batching
 
-**Batching is available for preview and isolated comparison only.** An otherwise valid proposal containing batch rules or host mappings reports `batching.live_apply: false`. Live apply rejects it. Existing installations and queued messages keep their delivery behavior. Exact case delivery is independent.
+**Routine batching is opt-in.** Preview and comparison send nothing. A review containing batch rules or host mappings reports `batching.live_apply: true` to indicate support. Check `valid`, review the actions and follow [reviewed apply](NOTIFICATION-CUTOVER.md#apply-a-preview) to activate the project. Upgrading alone leaves the current policy in place. Exact case delivery is independent.
 
-To try the preview, add a route like this to a project where `ops` owns `ops-mail` and has a grant for the target. Include the host mapping at the top level of the manifest. Retain the other required project fields.
+To preview a change, add a route like this to a project where `ops` owns `ops-mail` and has a grant for the target. Include the host mapping at the top level of the manifest. Retain the other required project fields.
 
 ```json
 {
@@ -77,4 +77,4 @@ To try the preview, add a route like this to a project where `ops` owns `ops-mai
 
 Omit `batch` to skip timed grouping. An empty object selects 30 seconds. Set an integer from 1 to 300 for an explicit duration. Only unprotected health rules matching Routine urgency can opt in. Each of up to 5,000 host entries maps an exact environment, target kind and target key to a host alias. Duplicate triples are invalid. The same triple across different installations or sources shares the alias, including future publishers. Leave ambiguous targets unmapped. Host mappings grant no visibility and never enter receiver content.
 
-Read each inventory page for matching runner and source IDs, shared targets, intervals, host, per-destination bypass reasons and timeout warnings. Missing host mappings, shared conditions and custom webhook templates bypass collection. Compare each interval with the proposed window. Staggered observations, sustain and receiver capacity can produce multiple summaries even when all checks share a host. Changes to the proposal invalidate the review token. Batched reviews also bind the published intervals and receiver renderer types and timeouts.
+Read each inventory page for matching runner and source IDs, shared targets, intervals, host, per-destination bypass reasons and timeout warnings. Missing host mappings, shared conditions, custom webhook templates and a configured attempt limit below two bypass collection. Compare each interval with the proposed window. Staggered observations, sustain and receiver capacity can produce multiple summaries even when all checks share a host. Changes to the proposal invalidate the review token. Batched reviews also bind the published intervals and receiver renderer types, timeouts and whether the attempt budget allows batching. Preview again after upgrading. Tokens issued for comparison-only batching cannot authorize live apply.

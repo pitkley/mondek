@@ -75,6 +75,14 @@ The automatic worker can combine 2–32 eligible Routine messages from one enabl
 
 A multi-page Immediate loss can send up to two opening messages per unchanged audience and destination. The first eligible page carries `initial: true`. The follow-up includes `active_count` for the whole event under current permissions and eligibility. Its `count` and excerpt cover only the newly included members. A single-page event needs only one message. The two groups never charge the same member for both openings. A single recovery can cover both sets of attempted members.
 
-A failed group stays together through backoff, including a receiver’s Retry-After delay. Each attempt charges one credit per included member. Admission rechecks current controls and authorization. Ended members drop out and newly held or blocked members can wait separately. The remaining set can shrink to one. An unrecorded receiver response can still cause duplicate delivery after the in-flight timeout. Routine time-window batching is later work.
+A failed group stays together through backoff, including a receiver’s Retry-After delay. Each attempt charges one credit per included member. Admission rechecks current controls and authorization. Ended members drop out and newly held or blocked members can wait separately. The remaining set can shrink to one. An unrecorded receiver response can still cause duplicate delivery after the in-flight timeout.
+
+## Turn Routine batching on or off
+
+Start with a [Routine rule and host mappings](NOTIFICATION-PROJECT.md#routine-batching) for one receiver. Check that the receiver understands [summary messages](WEBHOOK-NOTIFICATIONS.md#routine-burst-qualification), then preview and apply the revised manifest. Check [notification history](RUNNERS-AND-NOTIFICATIONS.md#routine-summary-delivery) for collection delays and individual fallbacks. Immediate messages bypass timed collection.
+
+To stop collecting, remove `batch` from the affected routes, remove unused `batch_hosts` entries and preview and apply the revised project. Keep the routes, grants and original destinations available for outstanding deliveries. Removing the entire project has separate checks for open coverage and outstanding work.
+
+Already staged members keep their original grouping rules and deadlines. Current denials, holds and endpoint checks still apply before dispatch. A policy revision change, even an unrelated edit, makes previously captured work that is first staged afterward bypass timed collection. Recoveries for older openings also bypass timed collection and keep the original destination and ordering checks. New failures use the new policy. Use a denial to stop disclosure to a recipient.
 
 Review [capacity measurements](NOTIFICATION-CAPACITY.md#routed-delivery-rehearsal), disclosure and credit ownership, contention, populated upgrades and receiver evidence before cutover. The [manual admission path](NOTIFICATION-COMPARISON.md#isolated-receiver-qualification) remains available for isolated qualification.

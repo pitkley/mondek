@@ -30,6 +30,8 @@ Every occurrence freezes the recipient, sender, public URL, content and `Message
 
 [Recipient routing](NOTIFICATION-CUTOVER.md) uses a separate plain-text message. The subject identifies the event, visible health and check or group. The message includes the authorized contributor count, a bounded list of check and output keys or monitoring scopes, and a link to the controller’s Notifications page. An exact group uses the group delivery ID and lists up to 20 authorized alerts. No incident ID, private URL parameters or installation-wide incident summary enter the message. The final MIME message is limited to 256 KiB.
 
+With [Routine batching](NOTIFICATION-PROJECT.md#routine-batching), a summary lists all 2–100 included services with check, output, source and runner identifiers. Failures, measured recoveries, monitoring withdrawals and closures without confirmed recovery use separate messages. A summary splits when the encoded message would exceed 256 KiB. An individual fallback has its own delivery identity. A late acceptance of the original summary can therefore cause duplicate mail.
+
 ## Delivery and failure
 
 An attempt is committed before any SMTP I/O. Database transactions are closed while the controller talks to the relay. The relay's final acceptance response marks the attempt accepted; this does not prove inbox delivery or that a person read the message. The Runners & delivery page and incident notification history expose this distinction.
