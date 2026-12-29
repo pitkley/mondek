@@ -66,7 +66,8 @@ class Matrix(Upgrade):
                 }
             )
         )
-        self.boot()
+        image_id = self.boot()
+        self.steps.append(dict(controller=image_id, database=database))
         print("ready", image, database, flush=True)
 
     def observe(self, name, mode="plain", gateway=False):
@@ -131,6 +132,7 @@ class Matrix(Upgrade):
             return
         subprocess.run(args, cwd=self.output, env=env, check=True, timeout=65)
         result = json.loads((self.output / "receipt.json").read_text())
+        self.steps.append(dict(observer=name, mode=mode, wheel=self.version, **result))
         print(name, mode, self.version, result, flush=True)
         return result
 
@@ -167,6 +169,9 @@ class Matrix(Upgrade):
         ]
         assert len(calls) == after[3] + int(database == RESTORED)
         assert all(body == calls[0] for body in calls)
+        self.steps.append(
+            dict(database=database, before=before, after=after, calls=len(calls))
+        )
         print("Receiver replay", database, before, after, flush=True)
 
     def run(self, image, wheel):
@@ -202,6 +207,7 @@ class Matrix(Upgrade):
         )
         subprocess.run(["uv", "venv", self.output / "venv"], check=True)
         self.python = self.output / "venv/bin/python"
+        success = False
         try:
             self.compose("build", "target")
             self.start(OLD)
@@ -224,7 +230,13 @@ class Matrix(Upgrade):
                 == "1"
             )
             cold = self.observe("cold", "refused")
+            cached = self.observe("cold", "refused")
+            assert (cached["installation"], cached["revision"]) == (
+                cold["installation"],
+                cold["revision"],
+            )
             self.observe("plain")
+            self.observe("across", "queue")
             self.compose("stop", "controller")
             runner_id = replay["installation"]
             before = self.delivery(runner_id)
@@ -246,9 +258,11 @@ class Matrix(Upgrade):
                 )
                 == "1"
             )
+            across = self.observe("across", "declared")
+            assert across["queued"]
             admitted = self.observe("upgrade", "declared")
             assert admitted["installation"] == runner_id
-            for key in replay["queued"]:
+            for key in replay["queued"] + across["queued"]:
                 assert (
                     self.query(
                         f"SELECT generation, disposition FROM observations WHERE id='{key}'"
@@ -273,10 +287,19 @@ class Matrix(Upgrade):
             self.observe("plain")
             restored = self.observe("matching")
             assert restored["installation"] == runner_id
+            success = True
             print("Upgrade and matched restore passed", flush=True)
         finally:
-            self.compose("down", "--volumes")
-            self.log.close()
+            try:
+                (self.output / "results.json").write_text(
+                    json.dumps({"success": success, "steps": self.steps}, indent=2)
+                )
+                self.compose("logs", "--no-color", "--tail", "100")
+            finally:
+                try:
+                    self.compose("down", "--volumes", "--rmi", "local")
+                finally:
+                    self.log.close()
 
 
 if __name__ == "__main__":
