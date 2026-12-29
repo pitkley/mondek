@@ -27,6 +27,7 @@ defmodule MondekWeb.NotificationDetail do
     assigns =
       assign(assigns,
         notice: notice,
+        history: (assigns.inspection || %{})["collection"],
         attempts: attempts,
         initial_attempts: if(assigns.full_page, do: 100, else: 5)
       )
@@ -58,7 +59,7 @@ defmodule MondekWeb.NotificationDetail do
                 {NotificationComponents.notification_explanation(@notice)}
               </td>
             </tr>
-            <tr :if={@inspection["oversized"]} data-batch-size-warning>
+            <tr :if={@history && @history.oversized} data-batch-size-warning>
               <th scope="row">Batching warning</th>
               <td>
                 This message exceeded the destination’s size limit for Routine summaries.
@@ -156,6 +157,22 @@ defmodule MondekWeb.NotificationDetail do
           level={if @full_page, do: 2, else: 3}
         />
         <PreviewDetail.card
+          :if={@history}
+          level={if @full_page, do: 2, else: 3}
+          id={@id_prefix <> "notification-collection"}
+          title="Routine batching history"
+        >
+          <PreviewDetail.facts label="Routine batching history">
+            <tr :for={{label, at, note} <- history_rows(@history)} data-batch-history>
+              <th scope="row">{label}</th>
+              <td>
+                <time :if={at} datetime={DateTime.to_iso8601(at)}>{EvidencePresentation.time(at)}</time>
+                <span :if={at && note}> · </span>{note}
+              </td>
+            </tr>
+          </PreviewDetail.facts>
+        </PreviewDetail.card>
+        <PreviewDetail.card
           level={if @full_page, do: 2, else: 3}
           id={@id_prefix <> "notification-attempts"}
           title="Delivery attempts"
@@ -248,6 +265,88 @@ defmodule MondekWeb.NotificationDetail do
       @value
     )}</span></span>
     """
+  end
+
+  defp history_rows(h) do
+    [
+      {"First eligible", h.eligible, nil},
+      {"Collection deadline", h.deadline, nil},
+      {"First joined", h.joined, nil},
+      {"Window sealed", h.sealed, seal_reason(h.seal_reason)},
+      {"Job scheduled for", h.queued, nil},
+      {"Job picked up", h.picked_up, queue_wait(h)},
+      {"Summary admitted", h.admitted, nil},
+      {"Summary retry scheduled for", if(!h.retried && !h.settled, do: h.retry_due), nil},
+      {"Summary retried", h.retried, nil},
+      {"Summary settled", h.settled, receipt(h)},
+      {"Collection outcome", h.released, outcome(h)},
+      {"Individual retry backoff until", backoff(h), nil},
+      {"Duplicate risk", nil,
+       if(h.duplicate,
+         do: "Late acceptance may have duplicated one or more messages in this summary."
+       )},
+      {"Incident closed", h.closed, if(h.closure, do: EvidencePresentation.humanize(h.closure))}
+    ]
+    |> Enum.reject(fn {_, at, note} -> is_nil(at) and is_nil(note) end)
+  end
+
+  defp backoff(%{
+         reason: "burst_fallback",
+         fallback_due: %DateTime{} = due,
+         settled: %DateTime{} = settled
+       }) do
+    if DateTime.after?(due, settled), do: due
+  end
+
+  defp backoff(_), do: nil
+
+  defp queue_wait(%{queued: %DateTime{} = queued, picked_up: %DateTime{} = picked}) do
+    case DateTime.diff(picked, queued, :millisecond) do
+      ms when ms >= 0 -> "#{ms} ms after scheduled time"
+      _ -> nil
+    end
+  end
+
+  defp queue_wait(_), do: nil
+
+  defp receipt(%{settled: nil}), do: nil
+
+  defp receipt(%{receipt: "accepted", reason: "burst_fallback"}),
+    do: "Acceptance arrived after fallback"
+
+  defp receipt(%{receipt: nil}), do: "No confirmed receipt"
+  defp receipt(h), do: EvidencePresentation.humanize(h.receipt)
+
+  defp seal_reason("deadline"), do: "Collection deadline reached"
+  defp seal_reason("capacity"), do: "Window full"
+  defp seal_reason("split"), do: "Split to fit the size limit"
+  defp seal_reason(_), do: nil
+
+  defp outcome(%{pending: true}), do: "Waiting for release after contention"
+  defp outcome(%{reason: nil, admitted: at}) when not is_nil(at), do: nil
+  defp outcome(%{reason: nil, state: state}), do: EvidencePresentation.humanize(state)
+
+  defp outcome(h) do
+    Map.get(
+      %{
+        "size_split" => "Individual delivery · two messages could not fit",
+        "singleton" => "Individual delivery · only one message",
+        "oversized" => "Individual delivery · size limit exceeded",
+        "template" => "Individual delivery · summary could not be rendered",
+        "contention" => "Released after contention",
+        "case" => "Taken over by a case",
+        "deadline" => "Collection deadline reached",
+        "held" => "Delivery held",
+        "blocked" => "Delivery blocked",
+        "ended" => "No longer eligible",
+        "projection_changed" => "Routing changed",
+        "credit_exhausted" => "Batch credit unavailable",
+        "burst_accepted" => "Summary accepted",
+        "burst_fallback" => "Returned to individual delivery"
+      },
+      h.reason,
+      "Released"
+    )
   end
 
   attr :attempts, :list, required: true
