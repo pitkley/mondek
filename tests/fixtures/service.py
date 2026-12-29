@@ -192,6 +192,9 @@ def grouped_sample(path: str, at: datetime | None = None) -> dict[str, Any] | No
     }
 
 
+INVENTORY_PATHS = {"/api/v1/runner/inventory", "/api/v1/runner/inventory/urgency-v1"}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "MondekLocalFixture/1"
 
@@ -212,9 +215,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def read_body(self) -> Any:
         size = int(self.headers.get("Content-Length", "0"))
-        limit = (
-            MAX_INVENTORY_BODY if self.path == "/api/v1/runner/inventory" else MAX_BODY
-        )
+        limit = MAX_INVENTORY_BODY if self.path in INVENTORY_PATHS else MAX_BODY
         if size < 0 or size > limit:
             raise ValueError(f"request exceeds {limit} bytes")
         return json.loads(self.rfile.read(size))
@@ -314,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path in {
                 "/api/v1/runner/control",
                 "/api/v1/runner/observations",
-                "/api/v1/runner/inventory",
+                *INVENTORY_PATHS,
                 "/api/v1/runner/state",
             }:
                 self.proxy(body)
@@ -358,7 +359,7 @@ class Handler(BaseHTTPRequestHandler):
             body = body | {"prepared": {}}
         request = urllib.request.Request(
             "http://controller:4000" + self.path,
-            json.dumps(body).encode(),
+            json.dumps(body, separators=(",", ":")).encode(),
             {"Content-Type": "application/json"},
         )
         response_limit = (

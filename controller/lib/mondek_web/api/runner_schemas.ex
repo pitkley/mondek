@@ -91,6 +91,16 @@ defmodule MondekWeb.API.RunnerSchemas do
 
     %{
       "InventoryOutput" => output,
+      "SourceUrgency" => S.record(S.fields("warn crit", S.enum(~w(routine immediate)))),
+      "UrgencyInventoryOutput" => put_in(output.properties[:urgency], S.ref("SourceUrgency")),
+      "UrgencyInventoryCheck" => %{
+        check
+        | properties:
+            Map.merge(check.properties, %{
+              urgency: S.ref("SourceUrgency"),
+              outputs: %{check.properties.outputs | items: S.ref("UrgencyInventoryOutput")}
+            })
+      },
       "CorrelationHint" =>
         S.record(
           %{

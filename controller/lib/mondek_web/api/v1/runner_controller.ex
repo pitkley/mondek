@@ -2,12 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule MondekWeb.API.V1.RunnerController do
   use MondekWeb.API.Controller
-  alias Mondek.Monitoring
+  alias Mondek.{Inventory, Monitoring}
+
+  def open_api_operation(:urgency_inventory),
+    do: MondekWeb.API.Contract.operation(:urgency_inventory)
+
   def open_api_operation(:inventory), do: MondekWeb.API.Contract.operation(:inventory)
   def open_api_operation(:observations), do: MondekWeb.API.Contract.operation(:observations)
   def open_api_operation(:control), do: MondekWeb.API.Contract.operation(:control)
 
   def inventory(conn, params), do: respond(conn, Monitoring.inventory(params))
+
+  def urgency_inventory(conn, params) do
+    if Inventory.urgency_enabled?() do
+      respond(conn, Monitoring.inventory(params, :urgency_v1))
+    else
+      error(
+        conn,
+        409,
+        "urgency_unavailable",
+        "This controller cannot admit urgency declarations."
+      )
+    end
+  end
 
   def observations(conn, params) do
     result =
@@ -54,9 +71,9 @@ defmodule MondekWeb.API.V1.RunnerController do
               wait * 1000 -> :ok
             end
 
-            respond(conn, Monitoring.control(Map.put(params, "wait_seconds", 0)))
+            control_reply(conn, Monitoring.control(Map.put(params, "wait_seconds", 0)))
           else
-            respond(conn, result)
+            control_reply(conn, result)
           end
         after
           for topic <- topics, do: Phoenix.PubSub.unsubscribe(Mondek.PubSub, topic)
@@ -66,6 +83,16 @@ defmodule MondekWeb.API.V1.RunnerController do
         respond(conn, error)
     end
   end
+
+  defp control_reply(conn, {:ok, receipt}) do
+    if Inventory.urgency_enabled?() do
+      reply(conn, Map.put(receipt, "features", ["notification_urgency_v1"]))
+    else
+      reply(conn, receipt)
+    end
+  end
+
+  defp control_reply(conn, error), do: respond(conn, error)
 
   defp control_wait_seconds(params, {:ok, response}) do
     desired = Map.new(response["assignments"], &{&1["id"], &1["generation"]})

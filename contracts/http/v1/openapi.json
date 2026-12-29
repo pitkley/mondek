@@ -2588,6 +2588,72 @@
         },
         "type": "object"
       },
+      "UrgencyInventoryRequest": {
+        "additionalProperties": true,
+        "properties": {
+          "boot": {
+            "type": "integer"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/UrgencyInventoryCheck"
+            },
+            "maxItems": 512,
+            "type": "array"
+          },
+          "complete": {
+            "enum": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/CoverageCatalogue"
+          },
+          "installation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "inventory_revision": {
+            "type": "integer"
+          },
+          "restoration_revision": {
+            "type": "integer"
+          },
+          "runner_label": {
+            "nullable": true,
+            "type": "string"
+          },
+          "session_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "source_revision": {
+            "type": "string"
+          },
+          "version": {
+            "enum": [
+              1
+            ],
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "installation_id",
+          "session_id",
+          "boot",
+          "source_id",
+          "inventory_revision",
+          "source_revision",
+          "complete",
+          "checks"
+        ],
+        "type": "object"
+      },
       "MaintenanceWindow": {
         "additionalProperties": false,
         "properties": {
@@ -3948,6 +4014,95 @@
           "reason",
           "inserted_at",
           "change"
+        ],
+        "type": "object"
+      },
+      "UrgencyInventoryOutput": {
+        "additionalProperties": true,
+        "properties": {
+          "condition": {
+            "additionalProperties": false,
+            "nullable": true,
+            "properties": {
+              "key": {
+                "description": "UTF-8 byte budget also enforced by domain validation.",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "label": {
+                "description": "UTF-8 byte budget also enforced by domain validation.",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "namespace": {
+                "description": "UTF-8 byte budget also enforced by domain validation.",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "label"
+            ],
+            "type": "object"
+          },
+          "correlation_hints": {
+            "items": {
+              "$ref": "#/components/schemas/CorrelationHint"
+            },
+            "maxItems": 16,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "group": {
+            "additionalProperties": false,
+            "nullable": true,
+            "properties": {
+              "key": {
+                "description": "UTF-8 byte budget also enforced by domain validation.",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "label": {
+                "description": "UTF-8 byte budget also enforced by domain validation.",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "label"
+            ],
+            "type": "object"
+          },
+          "key": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "label": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/Target"
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/SourceUrgency"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "target"
         ],
         "type": "object"
       },
@@ -5913,6 +6068,26 @@
         ],
         "type": "object"
       },
+      "SourceUrgency": {
+        "additionalProperties": false,
+        "properties": {
+          "crit": {
+            "enum": [
+              "routine",
+              "immediate"
+            ],
+            "type": "string"
+          },
+          "warn": {
+            "enum": [
+              "routine",
+              "immediate"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "CorrelationAutomationOverride": {
         "additionalProperties": false,
         "properties": {
@@ -6343,6 +6518,42 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "UrgencyInventoryReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted_checks": {
+            "type": "integer"
+          },
+          "admitted_features": {
+            "items": {
+              "enum": [
+                "notification_urgency_v1"
+              ],
+              "type": "string"
+            },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          },
+          "inventory_revision": {
+            "type": "integer"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "source_id",
+          "inventory_revision",
+          "accepted_checks",
+          "admitted_features"
+        ],
         "type": "object"
       },
       "PolicyManifest": {
@@ -7157,6 +7368,101 @@
         ],
         "type": "object"
       },
+      "UrgencyInventoryCheck": {
+        "additionalProperties": true,
+        "properties": {
+          "definition_revision": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "environment": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 128,
+            "minLength": 1,
+            "nullable": true,
+            "type": "string"
+          },
+          "environment_label": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 200,
+            "minLength": 1,
+            "nullable": true,
+            "type": "string"
+          },
+          "freshness_seconds": {
+            "maximum": 691200,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "interval_seconds": {
+            "maximum": 86400,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "key": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "label": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "outputs": {
+            "items": {
+              "$ref": "#/components/schemas/UrgencyInventoryOutput"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "parameter_contract": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "parameter_schema": {
+            "$ref": "#/components/schemas/ParameterSchema"
+          },
+          "params": {
+            "$ref": "#/components/schemas/ParameterValues"
+          },
+          "params_owner": {
+            "enum": [
+              "source",
+              "ui"
+            ],
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "maximum": 300,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/SourceUrgency"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "definition_revision",
+          "params_owner",
+          "parameter_schema",
+          "params",
+          "interval_seconds",
+          "timeout_seconds",
+          "freshness_seconds",
+          "outputs"
+        ],
+        "type": "object"
+      },
       "SharedIncidentSummary": {
         "additionalProperties": false,
         "properties": {
@@ -7429,6 +7735,12 @@
               "type": "integer"
             },
             "type": "object"
+          },
+          "features": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "inventory_refresh": {
             "additionalProperties": true,
@@ -18668,7 +18980,7 @@
       "post": {
         "callbacks": {},
         "deprecated": false,
-        "description": "Complete source-owned inventory. Admission is atomic; stale, conflicting and fenced publications cannot remove accepted membership. Request budget is 4 MiB.",
+        "description": "Complete source-owned inventory without urgency declarations. Admission is atomic; stale, conflicting and fenced publications cannot remove accepted membership. Request budget is 4 MiB.",
         "operationId": "publishRunnerInventory",
         "parameters": [],
         "requestBody": {
@@ -29601,6 +29913,132 @@
         "summary": "Publisher event",
         "tags": [
           "Publishers"
+        ]
+      }
+    },
+    "/api/v1/runner/inventory/urgency-v1": {
+      "post": {
+        "callbacks": {},
+        "deprecated": false,
+        "description": "Atomic complete inventory with at least one nonempty check or output urgency preference. Requires explicit admission in the receipt. Never retry via ordinary inventory. Request budget is 4 MiB.",
+        "operationId": "publishRunnerUrgencyInventory",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UrgencyInventoryRequest"
+              }
+            }
+          },
+          "description": "Operation input. Reviewed and runner semantics are enforced by the domain context.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UrgencyInventoryReceipt"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Urgency inventory",
+        "tags": [
+          "Runner"
         ]
       }
     },
