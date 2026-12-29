@@ -2094,6 +2094,34 @@ defmodule Mondek.NotificationCollectionTest do
     refute Repo.exists?(Attempt)
   end
 
+  test "a reopened incident shares its predecessor's assignment permit" do
+    [_, original, _, _] = stage()
+
+    assert disposition(capture_report(measurement("OK", 2), NotificationScheduler.now())) ==
+             "current"
+
+    run_staging()
+
+    assert disposition(capture_report(measurement("CRIT", 3), NotificationScheduler.now())) ==
+             "current"
+
+    run_staging()
+
+    [[later]] =
+      Repo.query!(
+        """
+          SELECT m.occurrence_id::text FROM notification_window_members m
+          JOIN notification_window_members original ON original.occurrence_id=$1
+          WHERE m.incident_id<>original.incident_id AND m.endpoint=original.endpoint AND m.recipient=original.recipient
+        """,
+        [Ecto.UUID.dump!(original)]
+      ).rows
+
+    owners = NotificationCollectionChecks.prepare([original]).owners
+    assert MapSet.size(owners) == 1
+    assert NotificationCollectionChecks.prepare([later]).owners == owners
+  end
+
   test "a genuine end cancels the unsent failure and owes no recovery" do
     [key, id, _, deadline] = stage()
     assert {:ok, 1} = collect(key)

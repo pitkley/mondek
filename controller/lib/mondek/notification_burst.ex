@@ -91,7 +91,7 @@ defmodule Mondek.NotificationBurst do
     # Queue overlapping retries before checkout, never over transport.
     class =
       if job.attempt > 1,
-        do: {:rescue, MapSet.new(prepared.rows, &elem(&1, 1))},
+        do: {:rescue, prepared.owners},
         else: :routine
 
     result = transact(fun, :server_cancel, class)

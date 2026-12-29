@@ -129,9 +129,9 @@ defmodule Mondek.NotificationTransactions do
         _ when reserved ->
           false
 
-        {_, _, {kind, incidents}} ->
+        {_, _, {kind, owners}} ->
           Enum.all?(state.active, fn
-            {_, {other, held}} when :rescue in [kind, other] -> MapSet.disjoint?(held, incidents)
+            {_, {other, held}} when :rescue in [kind, other] -> MapSet.disjoint?(held, owners)
             _ -> true
           end)
 

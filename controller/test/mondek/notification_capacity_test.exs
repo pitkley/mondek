@@ -554,7 +554,7 @@ defmodule Mondek.NotificationCapacityTest do
     end
   end
 
-  test "rescued closers serialize overlapping incidents without blocking unrelated work or pages" do
+  test "rescued closers serialize overlapping assignments without blocking unrelated work or pages" do
     NotificationTransactions.reserve(true)
     parent = self()
 

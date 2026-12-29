@@ -26,17 +26,24 @@ defmodule Mondek.NotificationCollectionChecks do
   def prepare(ids) do
     active = NotificationPolicy.active_revision!()
 
-    rows =
+    # The permit is only a local scheduling hint. Re-read the current
+    # assignments under the existing gates in lock_subset! before dispatch.
+    {rows, owners} =
       Repo.all(
-        from o in Occurrence, where: o.id in ^ids, select: {o.id, o.incident_id, o.projection}
+        from o in Occurrence,
+          join: i in Incident,
+          on: i.id == o.incident_id,
+          where: o.id in ^ids,
+          select: {{o.id, o.incident_id, o.projection}, i.assignment_id}
       )
+      |> Enum.unzip()
 
     revisions = Enum.uniq([active | Enum.map(rows, fn {_, _, p} -> p["revision"] end)])
 
     projects =
       Map.new(revisions, &{&1, NotificationPolicy.compiled!(&1)})
 
-    %{active: active, projects: projects, rows: rows}
+    %{active: active, projects: projects, rows: rows, owners: MapSet.new(owners)}
   end
 
   # Project the common unheld case before taking any owner locks. Re-read

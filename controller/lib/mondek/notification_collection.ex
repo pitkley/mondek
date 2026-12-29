@@ -287,9 +287,8 @@ defmodule Mondek.NotificationCollection do
 
     # Lifeline can rescue the collector alongside the sealed closers. Do
     # not let this local recheck consume their three busy-owner retries.
-    incidents = MapSet.new(prepared.rows, &elem(&1, 1))
 
-    NotificationTransactions.transaction({:collect, incidents}, fn ->
+    NotificationTransactions.transaction({:collect, prepared.owners}, fn ->
       {selected, owners, deadline} = NotificationCollectionChecks.lock_subset!(prepared)
 
       if selected.rows == [] do
