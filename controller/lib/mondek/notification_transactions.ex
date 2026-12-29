@@ -34,8 +34,10 @@ defmodule Mondek.NotificationTransactions do
   # Legacy receipts have no timeout replay protocol.
   def transaction(fun), do: run(:routine, fun)
 
-  def transaction(class, fun)
-      when class in [:routine, :immediate] or (is_tuple(class) and elem(class, 0) == :rescue) do
+  def transaction(class, fun) when class in [:routine, :immediate], do: timed(class, fun)
+  def transaction({:rescue, %MapSet{}} = class, fun), do: timed(class, fun)
+
+  defp timed(class, fun) do
     run(class, fn ->
       Repo.query!("SET LOCAL lock_timeout = '60ms'")
       fun.()
