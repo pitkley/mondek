@@ -133,9 +133,11 @@ defmodule NotificationRoutedProfile do
     :ok = Repo.__adapter__().storage_up(config)
 
     try do
+      configure(path, port)
+
       history =
         if match?(["--restart", _], System.argv()) and System.get_env("MONDEK_UPGRADE") == "1" do
-          NotificationBurstRestart.upgrade!()
+          NotificationBurstRestart.upgrade!(manifest(nil, nil))
         else
           {:ok, _, _} =
             Ecto.Migrator.with_repo(Repo, fn _ ->
@@ -146,7 +148,6 @@ defmodule NotificationRoutedProfile do
           nil
         end
 
-      configure(path, port)
       {:ok, _} = Application.ensure_all_started(:mondek)
       {:ok, _} = Fixtures.connect()
 
@@ -158,7 +159,7 @@ defmodule NotificationRoutedProfile do
       second =
         if match?(["--outage", "double", _], System.argv()), do: NotificationIngestion.seed!()
 
-      install(loss, second)
+      unless history, do: install(loss, second)
       %{limit: 4, reserved: true} = NotificationTransactions.status()
 
       result =
@@ -249,7 +250,7 @@ defmodule NotificationRoutedProfile do
     Application.put_env(:mondek, :webhook, file.webhook)
   end
 
-  defp install(probe, second) do
+  defp manifest(probe, second) do
     runner = Fixtures.control()["installation_id"]
 
     health = %{
@@ -350,6 +351,12 @@ defmodule NotificationRoutedProfile do
       else
         manifest
       end
+
+    manifest
+  end
+
+  defp install(probe, second) do
+    manifest = manifest(probe, second)
 
     {:ok, %{valid: true, review_token: token}} =
       NotificationProjectPreview.review(%{"manifest" => manifest})
