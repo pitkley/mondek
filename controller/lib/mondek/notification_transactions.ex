@@ -116,6 +116,15 @@ defmodule Mondek.NotificationTransactions do
 
   defp routine(state), do: Enum.count(state.active, fn {_, class} -> class != :immediate end)
 
+  # An overlapping collector must not overtake a retry that is already
+  # waiting for an active collector. Unrelated work can use spare slots.
+  defp queued_rescue?([{ref, _, _} | _], ref, _), do: false
+
+  defp queued_rescue?([{_, _, {:rescue, other}} | rest], ref, owners),
+    do: not MapSet.disjoint?(other, owners) or queued_rescue?(rest, ref, owners)
+
+  defp queued_rescue?([_ | rest], ref, owners), do: queued_rescue?(rest, ref, owners)
+
   defp grant(state) when map_size(state.active) >= state.limit, do: state
 
   defp grant(state) do
@@ -129,11 +138,12 @@ defmodule Mondek.NotificationTransactions do
         _ when reserved ->
           false
 
-        {_, _, {kind, owners}} ->
-          Enum.all?(state.active, fn
-            {_, {other, held}} when :rescue in [kind, other] -> MapSet.disjoint?(held, owners)
-            _ -> true
-          end)
+        {ref, _, {kind, owners}} ->
+          not queued_rescue?(state.waiting, ref, owners) and
+            Enum.all?(state.active, fn
+              {_, {other, held}} when :rescue in [kind, other] -> MapSet.disjoint?(held, owners)
+              _ -> true
+            end)
 
         _ ->
           true

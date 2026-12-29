@@ -591,6 +591,27 @@ defmodule Mondek.NotificationCapacityTest do
       for t <- [blocked | others], do: send(t.pid, :release)
       assert [{:ok, :ok}, {:ok, :ok}, {:ok, :ok}] = Task.await_many([blocked | others])
     end
+
+    active = hold.(:collect, [1])
+    assert_receive {:admitted, _}, 1000
+    retry = hold.(:rescue, [1, 2])
+    wait_for(fn -> length(:sys.get_state(NotificationTransactions).waiting) == 1 end)
+    later = hold.(:collect, [2])
+    wait_for(fn -> length(:sys.get_state(NotificationTransactions).waiting) == 2 end)
+
+    assert {:ok, :other} =
+             NotificationTransactions.transaction({:collect, MapSet.new([3])}, fn -> :other end)
+
+    assert {:ok, :page} = NotificationTransactions.transaction(:immediate, fn -> :page end)
+
+    for {task, next} <- [{active, retry}, {retry, later}] do
+      send(task.pid, :release)
+      assert_receive {:admitted, pid}, 1000
+      assert pid == next.pid
+    end
+
+    send(later.pid, :release)
+    assert [{:ok, :ok}, {:ok, :ok}, {:ok, :ok}] = Task.await_many([active, retry, later])
   end
 
   test "reserved admission and receipt bypass four Routine callers, and lock timeouts roll back" do
