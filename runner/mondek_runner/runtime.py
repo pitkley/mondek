@@ -32,7 +32,11 @@ from .api import (
 from .authoring import label
 from .bundle import snapshot
 from .config import MAX_ASSIGNMENTS, assignment_id, validate
-from .connection_diagnostics import ConnectionEvents
+from .connection_diagnostics import (
+    ConnectionEvents,
+    ControllerHTTPError,
+    failure_details,
+)
 from .consumer_state_cache import prepare_cache
 from .discovery import validate_discovery
 from .state import State, inventory_summary
@@ -370,6 +374,13 @@ async def capture_worker(
     }
 
 
+URGENCY_FEATURE = "notification_urgency_v1"
+
+
+def supports_urgency(features: Any) -> bool:
+    return isinstance(features, list) and URGENCY_FEATURE in features
+
+
 def declares_urgency(inventory: dict[str, Any]) -> bool:
     return any(
         row.get("urgency")
@@ -437,6 +448,7 @@ class Runner:
         self.inventory_error: str | None = None
         self.inventory_publish_error: str | None = None
         self.inventory_retry_at = 0.0
+        self.urgency_supported: bool | None = None
         self.inventory_sent_session: tuple[str, int] | None = None
         self.running_revisions: dict[str, str] = {}
 
@@ -485,7 +497,8 @@ class Runner:
         if blocked:
             diagnostic = status.get("diagnostic")
             message = (
-                f"{len(blocked)} checks blocked by saved snapshot verification: "
+                f"Collection stopped for {len(blocked)} checks "
+                "blocked by saved snapshot verification: "
                 f"{blocked[0]}"
             )
             status["diagnostic"] = diagnostic_text(
@@ -845,62 +858,105 @@ class Runner:
             return 2
         return 5
 
+    def _inventory_failure(self, error: Exception, urgency: bool) -> str:
+        if not urgency:
+            return diagnostic_text(
+                "inventory not accepted; controller membership unchanged: "
+                f"{type(error).__name__}: {error}"
+            )
+        status = error.code if isinstance(error, ControllerHTTPError) else None
+        if status in (403, 404) and self.urgency_supported:
+            message = (
+                f"HTTP {status}. Check gateway grants for "
+                "/api/v1/runner/inventory/urgency-v1."
+            )
+        elif status in (404, 405, 413):
+            message = (
+                f"HTTP {status}. Endpoint unsupported or unreachable. "
+                "Check controller version and gateway limits."
+            )
+        elif status == 409 or isinstance(error, ValueError):
+            message = "Verify controller support and inventory revision."
+        else:
+            message = failure_details(error)["message"]
+        return diagnostic_text(f"Inventory with urgency not confirmed. {message}")
+
+    def _observe_urgency_support(self, response: dict[str, Any]) -> None:
+        previous = self.urgency_supported
+        self.urgency_supported = supports_urgency(response.get("features"))
+        if (
+            previous == self.urgency_supported
+            or not self.inventory
+            or not declares_urgency(self.inventory)
+        ):
+            return
+        if previous is not None:
+            self.inventory_sent_session = None
+            self.inventory_retry_at = 0.0
+        elif not self.urgency_supported and self.inventory_publish_error:
+            self.inventory_retry_at = self.monotonic() + 60
+
+    async def _publish_inventory(self, submitted: dict[str, Any]) -> None:
+        identity = (self.state.session_id, submitted["inventory_revision"])
+        if (
+            self.inventory_sent_session == identity
+            or self.monotonic() < self.inventory_retry_at
+        ):
+            return
+
+        # The dedicated path is the probe. A restored controller can require
+        # inventory before it will return even the first control response.
+        urgency = declares_urgency(submitted)
+        support = self.urgency_supported
+        path = "/api/v1/runner/inventory" + ("/urgency-v1" if urgency else "")
+
+        def current() -> bool:
+            return (
+                self.inventory is not None
+                and identity
+                == (self.state.session_id, self.inventory["inventory_revision"])
+                and (not urgency or support == self.urgency_supported)
+            )
+
+        try:
+            reply = await asyncio.to_thread(
+                self.transport,
+                self.controller_url + path,
+                {
+                    "version": 1,
+                    "installation_id": self.state.installation_id,
+                    "session_id": self.state.session_id,
+                    "boot": self.state.boot,
+                    "complete": True,
+                    **submitted,
+                },
+                15,
+            )
+            if not current():
+                return
+            revision = reply.get("inventory_revision")
+            if type(revision) is not int or revision != submitted["inventory_revision"]:
+                raise ValueError("controller did not accept the inventory revision")
+            if urgency and not supports_urgency(reply.get("admitted_features")):
+                raise ValueError("controller did not confirm urgency admission")
+            self.connection_ready("inventory")
+            self.inventory_sent_session = identity
+            self.inventory_publish_error = None
+        except Exception as error:
+            if not current():
+                return
+            self.inventory_publish_error = self._inventory_failure(error, urgency)
+            self.connection_failed("inventory", error, self.inventory_publish_error)
+            self.inventory_retry_at = self.monotonic() + (
+                60 if urgency and support is False else 5
+            )
+
     async def control(self) -> None:
         await self.inventory_ready.wait()
         while not self.stopped.is_set():
             try:
                 if self.inventory:
-                    submitted = self.inventory
-                    identity = (
-                        self.state.session_id,
-                        submitted["inventory_revision"],
-                    )
-                    due = (
-                        self.inventory_sent_session != identity
-                        and self.monotonic() >= self.inventory_retry_at
-                    )
-                    # Old controllers can silently ignore urgency.
-                    if due and declares_urgency(submitted):
-                        self.inventory_publish_error = (
-                            "Inventory held locally. Remove urgency declarations "
-                            "until controller admission is supported."
-                        )
-                        self.inventory_retry_at = self.monotonic() + 5
-                    elif due:
-                        try:
-                            reply = await asyncio.to_thread(
-                                self.transport,
-                                self.controller_url + "/api/v1/runner/inventory",
-                                {
-                                    "version": 1,
-                                    "installation_id": self.state.installation_id,
-                                    "session_id": self.state.session_id,
-                                    "boot": self.state.boot,
-                                    "complete": True,
-                                    **submitted,
-                                },
-                                15,
-                            )
-                            if (
-                                reply.get("inventory_revision")
-                                != submitted["inventory_revision"]
-                            ):
-                                raise ValueError(
-                                    "controller did not accept the inventory revision"
-                                )
-                            self.connection_ready("inventory")
-                            self.inventory_sent_session = identity
-                            self.inventory_publish_error = None
-                        except Exception as error:
-                            self.inventory_publish_error = diagnostic_text(
-                                "inventory not accepted; "
-                                "controller membership unchanged: "
-                                f"{type(error).__name__}: {error}"
-                            )
-                            self.connection_failed(
-                                "inventory", error, self.inventory_publish_error
-                            )
-                            self.inventory_retry_at = self.monotonic() + 5
+                    await self._publish_inventory(self.inventory)
                 response = await asyncio.to_thread(
                     self.transport,
                     self.controller_url + "/api/v1/runner/control",
@@ -923,9 +979,16 @@ class Runner:
                     8,
                 )
                 self.reconcile(response)
+                self._observe_urgency_support(response)
                 self.registered.set()
                 self.connection_ready("control")
             except Exception as error:
+                if (
+                    self.registered.is_set()
+                    and self.inventory
+                    and declares_urgency(self.inventory)
+                ):
+                    self.inventory_sent_session = None
                 self.registered.clear()
                 diagnostic = f"control unavailable: {type(error).__name__}: {error}"
                 self.state.diagnostic(diagnostic)
@@ -984,6 +1047,7 @@ class Runner:
                     candidate["runner_label"] = label(
                         environment.require("MONDEK_RUNNER_LABEL")
                     )
+                previous = self.inventory
                 self.inventory = self.state.record_inventory(
                     candidate,
                     minimum_revision=minimum_revision,
@@ -1004,7 +1068,14 @@ class Runner:
                             "DELETE FROM metadata WHERE key='diagnostic' AND value=?",
                             (previous_error,),
                         )
-                self.inventory_retry_at = 0.0
+                if (
+                    not previous
+                    or previous["inventory_revision"]
+                    != self.inventory["inventory_revision"]
+                ):
+                    self.inventory_retry_at = 0.0
+                    self.inventory_sent_session = None
+                    self.inventory_publish_error = None
                 if progress and self.inventory_refresh_status is progress:
                     progress["state"] = "publishing"
             except Exception as error:
