@@ -526,11 +526,6 @@ defmodule Mondek.Monitoring do
       "authorized" => Map.new(assignments, &{&1.id, &1.desired_generation})
     }
 
-    control =
-      if Mondek.Inventory.urgency_enabled?(),
-        do: Map.put(control, "features", ["notification_urgency_v1"]),
-        else: control
-
     if byte_size(Jason.encode!(control)) > 4_194_304,
       do:
         Repo.rollback(

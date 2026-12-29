@@ -68,13 +68,15 @@ defmodule MondekWeb.UrgencyInventoryAPITest do
   end
 
   test "optional feature discovery never pushes a legacy control response over 4 MiB" do
-    alias MondekWeb.API.V1.RunnerController
-    empty = %{"padding" => ""}
-    budget = 4_194_304 - byte_size(Jason.encode!(RunnerController.with_urgency_hint(empty)))
-    full = %{"padding" => :binary.copy("x", budget)}
-    assert RunnerController.with_urgency_hint(full)["features"] == [@feature]
+    alias MondekWeb.API.Response
+    empty = %{"padding" => "", "features" => [@feature]}
+    budget = 4_194_304 - byte_size(Jason.encode!(empty))
+    full = %{"padding" => :binary.copy("x", budget), "features" => [@feature]}
+    assert Response.encode_reply("/api/v1/runner/control", full) == Jason.encode!(full)
     larger = Map.update!(full, "padding", &(&1 <> "x"))
-    assert RunnerController.with_urgency_hint(larger) == larger
+
+    assert Response.encode_reply("/api/v1/runner/control", larger) ==
+             Jason.encode!(Map.delete(larger, "features"))
   end
 
   defp request(path, payload, status) do
