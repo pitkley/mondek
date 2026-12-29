@@ -458,6 +458,44 @@ def validate_correlation_hints(value: Any) -> None:
     validate_hint_collection(tuple(hints))
 
 
+def validate_urgency(values: Any) -> None:
+    if (
+        not isinstance(values, dict)
+        or values.keys() - {"warn", "crit"}
+        or any(
+            type(v) is not str or v not in ("routine", "immediate")
+            for v in values.values()
+        )
+    ):
+        raise ValueError("urgency requires warn or crit with routine or immediate")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Urgency:
+    """Optional response preferences. Omitted severities inherit independently."""
+
+    warn: Literal["routine", "immediate"] | None = None
+    crit: Literal["routine", "immediate"] | None = None
+
+    def __post_init__(self) -> None:
+        validate_urgency(self.to_dict())
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            k: v for k, v in (("warn", self.warn), ("crit", self.crit)) if v is not None
+        }
+
+
+def urgency_metadata(value: Urgency | None) -> dict[str, dict[str, str]]:
+    if value is None:
+        return {}
+    if not isinstance(value, Urgency):
+        raise ValueError("urgency requires an Urgency declaration")
+    values = value.to_dict()
+    validate_urgency(values)
+    return {"urgency": values} if values else {}
+
+
 @dataclass(frozen=True)
 class Output:
     key: str
@@ -467,6 +505,7 @@ class Output:
     group: CheckGroup | None = None
     sustain_seconds: int = 0
     correlation_hints: tuple[CorrelationHint, ...] = ()
+    urgency: Urgency | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.correlation_hints, (list, tuple)) or not all(
@@ -478,6 +517,7 @@ class Output:
         object.__setattr__(self, "correlation_hints", tuple(self.correlation_hints))
         validate_hint_collection(self.correlation_hints)
         validate_sustain_seconds(self.sustain_seconds)
+        urgency_metadata(self.urgency)
         if self.condition is not None and not isinstance(self.condition, Condition):
             raise ValueError("output condition requires a Condition declaration")
         if self.group is not None and not isinstance(self.group, CheckGroup):
@@ -1350,8 +1390,10 @@ class App:
                 "params_owner": "ui" if definition["parameters"] else "source",
                 "parameter_schema": schema,
                 "params": params,
+                **urgency_metadata(definition.get("urgency")),
                 "outputs": [
                     {
+                        **urgency_metadata(output.urgency),
                         "key": stable_key(output.key, "output key"),
                         "label": label(output.label or output.key),
                         "target": (output.target or target).to_dict()
@@ -1519,6 +1561,7 @@ class App:
                     "parameter_contract",
                     "params",
                     "outputs",
+                    "urgency",
                     "interval_seconds",
                     "timeout_seconds",
                     "freshness_seconds",

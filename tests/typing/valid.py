@@ -14,6 +14,7 @@ from mondek_runner import (
     StateConflict,
     StateWriteIndeterminate,
     Target,
+    Urgency,
 )
 from mondek_runner.packs.linux import Interface, LinuxHost, Selection, linux_checks
 
@@ -29,7 +30,8 @@ from mondek_runner import App, Environment, Output, Parameter, Result, check, ok
 
 @check(
     id="synchronous",
-    outputs=(Output("value"),),
+    urgency=Urgency(warn="routine"),
+    outputs=(Output("value", urgency=Urgency(crit="immediate")),),
     params={"limit": 2},
     parameters={"limit": Parameter("integer", "Limit")},
 )

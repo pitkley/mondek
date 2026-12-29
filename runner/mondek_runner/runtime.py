@@ -852,6 +852,15 @@ class Runner:
                         and self.monotonic() >= self.inventory_retry_at
                     ):
                         try:
+                            # Old controllers can silently ignore urgency.
+                            if any(
+                                "urgency" in row
+                                for check in submitted.get("checks", [])
+                                for row in (check, *check["outputs"])
+                            ):
+                                raise ValueError(
+                                    "urgency requires controller admission"
+                                )
                             reply = await asyncio.to_thread(
                                 self.transport,
                                 self.controller_url + "/api/v1/runner/inventory",

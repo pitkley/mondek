@@ -53,7 +53,7 @@ class PublicApiTests(unittest.TestCase):
                 'Datasource', 'DatasourceFactory', 'Environment', 'FromFactory',
                 'Discovery', 'DiscoveryCandidate', 'DiscoveryChoice',
                 'DeferredOwner', 'Impact', 'ManagedResource', 'Output', 'Parameter',
-                'Placement', 'PlacementContext',
+                'Placement', 'PlacementContext', 'Urgency',
                 'Result', 'ResultBuilder', 'RunnerContext', 'Target', 'TargetRef',
                 'bounded_details', 'build_result', 'check', 'crit', 'defer',
                 'discover_checks',

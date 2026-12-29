@@ -34,6 +34,7 @@ from .authoring import (
     validate_construction_environment,
     validate_correlation_hints,
     validate_sustain_seconds,
+    validate_urgency,
 )
 from .catalogs import materialize as materialize_catalogs
 from .catalogs import prepare as prepare_catalogs
@@ -48,6 +49,9 @@ MANIFEST_MAC_DOMAIN = b"mondek snapshot manifest v2\0"
 
 def validate_output_scopes(checks: list[dict[str, Any]]) -> None:
     for check in checks:
+        for row in (check, *check["outputs"]):
+            if "urgency" in row:
+                validate_urgency(row["urgency"])
         for output in check["outputs"]:
             validate_invocation_scope(output)
             if "correlation_hints" in output:
@@ -66,6 +70,11 @@ def canonical_check_metadata(
     canonical_checks: list[dict[str, Any]] = normalize_json_numbers(checks)
     for index, check in enumerate(canonical_checks):
         declared = False
+        for row in (check, *check["outputs"]):
+            if "urgency" in row:
+                declared = True
+                if not row["urgency"]:
+                    del row["urgency"]
         for output in check["outputs"]:
             if "correlation_hints" in output:
                 declared = True
