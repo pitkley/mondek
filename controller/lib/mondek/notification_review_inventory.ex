@@ -86,19 +86,26 @@ defmodule Mondek.NotificationReviewInventory do
           select:
             {s.id, a.runner_id, a.source_id, a.source_key, s.result_key, s.environment, s.target,
              s.condition, i.id, i.condition_incident_id, i.health, i.impacts, m.case_id,
-             a.interval_seconds, a.authorized_generation, a.desired_generation,
+             a.interval_seconds, s.admission_generation, a.authorized_generation,
+             a.desired_generation,
              Mondek.NotificationUrgency.declarations(c.definition, s.result_key),
              Mondek.NotificationUrgency.declarations(d.definition, s.result_key)}
       )
 
     for {stream, runner, source, check, output, environment, target, condition, incident, group,
-         health, impacts, case_id, interval, authorized, desired, current, proposed} <- rows do
+         health, impacts, case_id, interval, admitted, assignment_generation, desired, current,
+         proposed} <- rows do
+      # A new or rebound output has no authorized configuration of its own yet.
+      authorized =
+        if assignment_generation && assignment_generation >= admitted, do: assignment_generation
+
       selector = health_selector(runner, source, check, output, environment, target, condition)
 
       %{
         id: "output:" <> stream,
         interval_seconds: interval,
         selector: selector,
+        assignment_generation: assignment_generation,
         source_urgency: %{
           authorized_generation: authorized,
           desired_generation: desired,
