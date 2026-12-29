@@ -34,10 +34,37 @@ defmodule MondekWeb.NotificationsLiveTest do
       end
 
       assert has_element?(view, surface <> " [data-notification-body]")
+      refute has_element?(view, surface <> " [data-batch-size-warning]")
       assert has_element?(view, surface <> " #retry-notification-#{occurrence.id}")
       assert has_element?(view, surface <> " a", "View health incident")
       assert has_element?(view, surface <> " a", "View current result")
       assert has_element?(view, surface <> " td", "Webhook receiver · address hidden")
+    end
+  end
+
+  test "oversized Routine messages explain individual delivery in both detail surfaces" do
+    occurrence = notice()
+
+    Repo.query!(
+      """
+      INSERT INTO notification_window_members
+        (occurrence_id,obligation_id,incident_id,recipient,endpoint,attention_revision,version,
+         epoch,partition_key,definition,job_id,first_at,deadline,estimated_bytes,state,oversized)
+      SELECT id,obligation_id,incident_id,'ops','sink',attention_revision,message_version,
+             1,'key','{}',1,now(),now(),262145,'direct',true
+      FROM occurrences WHERE id=$1
+      """,
+      [Ecto.UUID.dump!(occurrence.id)]
+    )
+
+    for {suffix, surface} <- [{"", "#overview-panel"}, {"/full", "#notification-page"}] do
+      {:ok, view, _} = live(build_conn(), "/notifications/#{occurrence.id}#{suffix}")
+      body = surface <> " [data-notification-body]"
+      warning = body <> " [data-batch-size-warning]"
+      assert has_element?(view, warning, "destination’s size limit for Routine summaries")
+      assert has_element?(view, warning, "Mondek selected individual delivery.")
+      assert has_element?(view, body <> " #retry-notification-#{occurrence.id}")
+      assert has_element?(view, body <> " a", "View health incident")
     end
   end
 

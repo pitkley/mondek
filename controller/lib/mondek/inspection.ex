@@ -2071,6 +2071,18 @@ defmodule Mondek.Inspection do
   end
 
   @doc "Inspect an exact retained notification independently of list filters and page boundaries."
+  def preview_notification(id, at) do
+    if detail = notification_detail(id, at) do
+      oversized =
+        Repo.exists?(
+          from m in "notification_window_members",
+            where: m.occurrence_id == ^Ecto.UUID.dump!(id) and m.oversized == true
+        )
+
+      Map.put(detail, "oversized", oversized)
+    end
+  end
+
   def notification_detail(id, at) do
     with true <- uuid?(id),
          %Occurrence{} = occurrence <- Repo.get(Occurrence, id),
