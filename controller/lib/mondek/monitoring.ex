@@ -526,6 +526,11 @@ defmodule Mondek.Monitoring do
       "authorized" => Map.new(assignments, &{&1.id, &1.desired_generation})
     }
 
+    control =
+      if Mondek.Inventory.urgency_enabled?(),
+        do: Map.put(control, "features", ["notification_urgency_v1"]),
+        else: control
+
     if byte_size(Jason.encode!(control)) > 4_194_304,
       do:
         Repo.rollback(
@@ -539,7 +544,9 @@ defmodule Mondek.Monitoring do
   defp same_params?(saved, proposed),
     do: Mondek.Parameters.same_json?(saved, proposed)
 
-  def inventory(params, at \\ now()), do: Mondek.Inventory.reconcile(params, at)
+  def inventory(params, at \\ now())
+  def inventory(params, :urgency_v1), do: Mondek.Inventory.reconcile(params, now(), :urgency_v1)
+  def inventory(params, at), do: Mondek.Inventory.reconcile(params, at)
 
   def register_runner(params, at) do
     # Registration serializes only identity creation; the row fences this runner's
@@ -1359,8 +1366,14 @@ defmodule Mondek.Monitoring do
       |> Enum.map(fn {params, definition} ->
         definition =
           definition
-          |> Map.drop(~w(environment environment_label configuration_origin))
-          |> Map.replace_lazy("outputs", &Mondek.Inventory.canonical_output_sustain/1)
+          |> Map.drop(
+            ~w(environment environment_label configuration_origin urgency_admitted urgency)
+          )
+          |> Map.replace_lazy("outputs", fn outputs ->
+            outputs
+            |> Mondek.Inventory.canonical_output_sustain()
+            |> Enum.map(&Map.delete(&1, "urgency"))
+          end)
 
         {params, definition}
       end)
@@ -2408,7 +2421,10 @@ defmodule Mondek.Monitoring do
     do: Map.drop(public_record(occurrence), ~w(projection collection_revision))
 
   def public(%Assignment{} = assignment),
-    do: public_record(assignment) |> Map.put("retired", not is_nil(assignment.retired_at))
+    do:
+      public_record(assignment)
+      |> Map.drop(~w(urgency_admitted check_urgency))
+      |> Map.put("retired", not is_nil(assignment.retired_at))
 
   def public(%ResultStream{} = stream),
     do: stream |> public_record() |> Map.drop(~w(sustain flapping flap_delivery))

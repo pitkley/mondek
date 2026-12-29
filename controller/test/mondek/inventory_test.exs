@@ -924,6 +924,184 @@ defmodule Mondek.InventoryTest do
     assert source_assignment().desired_generation == incident.opening_generation + 1
   end
 
+  defp admit(p), do: Inventory.reconcile(p, at(), :urgency_v1)
+
+  defp definition(a) do
+    Repo.get_by!(Mondek.Configuration, assignment_id: a.id, generation: a.desired_generation).definition
+  end
+
+  test "urgency is explicit, sparse and versioned through operator changes and removal" do
+    declared =
+      check("disk")
+      |> Map.put("urgency", %{"warn" => "routine"})
+      |> put_in(["outputs", Access.at(0), "urgency"], %{"crit" => "immediate"})
+
+    p = inventory([declared])
+    assert {:error, {:invalid, message}} = Monitoring.inventory(p, at())
+    assert message =~ "reserved"
+    assert {:error, {:invalid, _}} = admit(inventory([check("disk")]))
+
+    for raw <- [
+          nil,
+          [],
+          1,
+          true,
+          "routine",
+          %{"loss" => "routine"},
+          %{"warn" => nil},
+          %{"crit" => "unspecified"},
+          %{"warn" => "Immediate"}
+        ],
+        path <- [["urgency"], ["outputs", Access.at(0), "urgency"]] do
+      assert {:error, {:invalid, _}} = admit(inventory([put_in(declared, path, raw)]))
+    end
+
+    assert Repo.aggregate(SourceInventory, :count) == 0
+    assert {:ok, %{"admitted_features" => ["notification_urgency_v1"]}} = admit(p)
+    a = source_assignment()
+    assert a.urgency_admitted
+    assert a.check_urgency == %{"warn" => "routine"}
+    assert definition(a)["urgency_admitted"]
+    assert definition(a)["urgency"] == a.check_urgency
+    assert hd(definition(a)["outputs"])["urgency"] == %{"crit" => "immediate"}
+
+    assert {:ok, updated} =
+             Repo.transaction(fn ->
+               Monitoring.update_configuration!(a, %{"limit" => 40}, at())
+             end)
+
+    assert updated.desired_generation == 2
+    assert definition(updated)["urgency_admitted"]
+    assert definition(updated)["urgency"] == a.check_urgency
+    assert {:ok, _} = admit(p)
+    assert source_assignment().desired_generation == 2
+
+    assert {:ok, _} =
+             Monitoring.inventory(inventory([check("disk")], %{"inventory_revision" => 2}), at())
+
+    removed = source_assignment()
+    refute removed.urgency_admitted
+    refute Map.has_key?(definition(removed), "urgency_admitted")
+    refute Map.has_key?(definition(removed), "urgency")
+    refute Map.has_key?(hd(removed.outputs), "urgency")
+    assert definition(a)["urgency_admitted"]
+    assert {:error, :stale_inventory} = admit(p)
+  end
+
+  test "a pre-upgrade identical inventory admits declaring checks once across concurrent retries" do
+    plain = inventory([check("disk"), check("peer")])
+    assert {:ok, _} = Monitoring.inventory(plain, at())
+    a = Repo.get_by!(Assignment, source_key: "disk")
+    p = put_in(plain, ["checks", Access.at(0), "urgency"], %{"crit" => "routine"})
+    # 0.0.20 persisted unknown check fields on the source but not the assignment.
+    source = Repo.one!(SourceInventory)
+    Monitoring.change(source, %{payload: Inventory.semantic_payload(p)})
+
+    assert {:error, :inventory_conflict} =
+             admit(put_in(p, ["checks", Access.at(0), "urgency", "crit"], "immediate"))
+
+    assert {:error, :invalid_generation} = connect(%{"active" => %{a.id => 2}})
+    replies = for _ <- 1..3, do: Task.async(fn -> admit(p) end)
+
+    for result <- Task.await_many(replies) do
+      assert {:ok,
+              %{"inventory_revision" => 1, "admitted_features" => ["notification_urgency_v1"]}} =
+               result
+    end
+
+    assert {:ok, _} = connect(%{"active" => %{a.id => 2}, "prepared" => %{a.id => 2}})
+    assert Repo.get!(Assignment, a.id).authorized_generation == 2
+    assert Repo.get_by!(Assignment, source_key: "peer").desired_generation == 1
+    assert Monitoring.same_recovery_contract?(a.id, 1, 2)
+
+    assert {:ok, _} =
+             admit(%{
+               p
+               | "inventory_revision" => 2,
+                 "source_revision" => String.duplicate("c", 64)
+             })
+
+    refute Monitoring.same_recovery_contract?(a.id, 2, 3)
+  end
+
+  test "a missing desired admission marker is repaired exactly once without rewriting history" do
+    p = inventory([Map.put(check("disk"), "urgency", %{"crit" => "routine"})])
+    assert {:ok, _} = admit(p)
+    a = source_assignment()
+    old = Repo.get_by!(Mondek.Configuration, assignment_id: a.id, generation: 1)
+
+    old
+    |> Ecto.Changeset.change(definition: Map.delete(old.definition, "urgency_admitted"))
+    |> Repo.update!()
+
+    assert {:ok, preview} = Mondek.SchemaMigrationPreview.preview(p)
+    assert preview["candidate"]["publication_status"] == "candidate"
+    assert {:ok, _} = admit(p)
+    assert {:ok, _} = admit(p)
+    assert source_assignment().desired_generation == 2
+    assert definition(source_assignment())["urgency_admitted"]
+    refute definition(a)["urgency_admitted"]
+    assert {:ok, preview} = Mondek.SchemaMigrationPreview.preview(p)
+    assert preview["candidate"]["publication_status"] == "accepted_replay"
+  end
+
+  test "empty preferences on a sibling agree with schema preview after admission" do
+    p =
+      inventory([
+        Map.put(check("disk"), "urgency", %{"warn" => "routine"}),
+        Map.put(check("peer"), "urgency", %{})
+      ])
+
+    assert {:ok, _} = admit(p)
+    assert {:ok, preview} = Mondek.SchemaMigrationPreview.preview(p)
+    assert preview["candidate"]["publication_status"] == "accepted_replay"
+    refute Repo.get_by!(Assignment, source_key: "peer").urgency_admitted
+  end
+
+  test "publisher lifecycle guards precede urgency admission" do
+    p = inventory([Map.put(check("disk"), "urgency", %{"crit" => "immediate"})])
+    assert {:ok, _} = admit(p)
+    source = Repo.one!(SourceInventory)
+
+    transition = fn action ->
+      proposal = %{
+        "publisher_id" => source.id,
+        "action" => action,
+        "reason" => "Operator reviewed lifecycle change"
+      }
+
+      assert {:ok, review} = Mondek.PublisherLifecycle.preview(proposal, 1, at())
+      assert {:ok, _} = Mondek.PublisherLifecycle.apply(review["review_token"], proposal, at())
+    end
+
+    transition.("retire")
+    assert {:error, :publisher_retired} = admit(p)
+    transition.("restore")
+    restored = Repo.get!(SourceInventory, source.id)
+    assert {:error, :publication_refresh_required} = admit(p)
+    next = Map.put(p, "inventory_revision", 2)
+
+    assert {:error, :publication_refresh_required} =
+             admit(Map.put(next, "restoration_revision", 2))
+
+    assert {:ok, _} = admit(Map.put(next, "restoration_revision", restored.lifecycle_revision))
+  end
+
+  test "output-only declarations require admission and empty check preferences disappear" do
+    declared =
+      put_in(check("disk"), ["outputs", Access.at(0), "urgency"], %{"warn" => "immediate"})
+
+    p = inventory([declared])
+    assert {:error, {:invalid, _}} = Monitoring.inventory(p, at())
+    assert {:ok, _} = admit(put_in(p, ["checks", Access.at(0), "urgency"], %{}))
+    assert {:ok, _} = admit(p)
+    a = source_assignment()
+    assert a.desired_generation == 1
+    assert definition(a)["urgency_admitted"]
+    refute Map.has_key?(definition(a), "urgency")
+    assert hd(definition(a)["outputs"])["urgency"] == %{"warn" => "immediate"}
+  end
+
   defp source_assignment, do: Repo.one!(from a in Assignment, where: a.source_id == "source")
   defp activate(a), do: connect(%{"prepared" => %{a.id => a.desired_generation}, "active" => %{}})
 

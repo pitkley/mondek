@@ -14,8 +14,12 @@ defmodule Mondek.Inventory do
     ResultStream
   }
 
-  def reconcile(p, at) do
-    with :ok <- validate(p) do
+  # Enable only once preview and delivery consume the same admitted preferences.
+  def urgency_enabled?, do: Application.get_env(:mondek, :notification_urgency_v1, false)
+
+  def reconcile(p, at, mode \\ :ordinary) do
+    with :ok <- validate_shape(p),
+         {:ok, p} <- prepare_urgency(p, mode) do
       p = canonical_sustain_inventory(p)
 
       result =
@@ -34,133 +38,151 @@ defmodule Mondek.Inventory do
 
           semantic = persisted_payload(p)
 
+          equal? = not is_nil(source) and source.revision == p["inventory_revision"]
+
+          cond do
+            source && source.retired_at ->
+              Repo.rollback(:publisher_retired)
+
+            source && source.resume_after_revision &&
+                (p["inventory_revision"] <= source.resume_after_revision or
+                   p["restoration_revision"] != source.lifecycle_revision) ->
+              Repo.rollback(:publication_refresh_required)
+
+            source && source.revision > p["inventory_revision"] ->
+              Repo.rollback(:stale_inventory)
+
+            equal? and not Parameters.same_json?(semantic_payload(source.payload), semantic) ->
+              Repo.rollback(:inventory_conflict)
+
+            true ->
+              :ok
+          end
+
+          missing = missing_admissions(p)
+
           reply =
-            cond do
-              source && source.retired_at ->
-                Repo.rollback(:publisher_retired)
-
-              source && source.resume_after_revision &&
-                  (p["inventory_revision"] <= source.resume_after_revision or
-                     p["restoration_revision"] != source.lifecycle_revision) ->
-                Repo.rollback(:publication_refresh_required)
-
-              source && source.revision > p["inventory_revision"] ->
-                Repo.rollback(:stale_inventory)
-
-              source && source.revision == p["inventory_revision"] &&
-                  not Parameters.same_json?(canonical_sustain_inventory(source.payload), semantic) ->
-                Repo.rollback(:inventory_conflict)
-
-              source && source.revision == p["inventory_revision"] ->
-                response(runner.id, p["source_id"], source.revision)
-
-              true ->
-                # The runner row serializes all its sources and their joint capacity.
-                existing =
-                  Repo.all(
-                    from a in Assignment,
-                      where:
-                        a.runner_id == ^runner.id and a.source_id == ^p["source_id"] and
-                          is_nil(a.retired_at),
-                      order_by: a.id,
-                      lock: "FOR UPDATE"
-                  )
-
-                Mondek.DiscoveryConfiguration.validate_retention!(p, existing)
-                incoming = Map.new(p["checks"], &{&1["key"], &1})
-
-                # Reconcile the complete inventory under all affected condition
-                # locks before retiring any contribution. A multi-output edit is
-                # one lifecycle change, independent of check declaration order.
-                incoming_conditions =
-                  for check <- p["checks"],
-                      output <- check["outputs"],
-                      output["condition"],
-                      do: Map.put(output["condition"], "environment", check["environment"])
-
-                Monitoring.lock_condition_streams!(
-                  Enum.map(existing, & &1.id),
-                  incoming_conditions
+            if equal? and MapSet.size(missing) == 0 do
+              response(runner.id, p["source_id"], source.revision)
+            else
+              # The runner row serializes all its sources and their joint capacity.
+              existing =
+                Repo.all(
+                  from a in Assignment,
+                    where:
+                      a.runner_id == ^runner.id and a.source_id == ^p["source_id"] and
+                        is_nil(a.retired_at),
+                    order_by: a.id,
+                    lock: "FOR UPDATE"
                 )
 
-                group_ids =
-                  Repo.all(
-                    from i in Mondek.Incident,
-                      where:
-                        i.assignment_id in ^Enum.map(existing, & &1.id) and i.status == "open" and
-                          not is_nil(i.condition_incident_id),
-                      select: i.condition_incident_id,
-                      distinct: true
-                  )
+              Mondek.DiscoveryConfiguration.validate_retention!(p, existing)
+              incoming = Map.new(p["checks"], &{&1["key"], &1})
 
-                for a <- existing, not Map.has_key?(incoming, a.source_key) do
-                  Monitoring.retire_source_assignment!(
-                    a,
-                    "Source removed this check from its complete inventory.",
-                    at,
-                    reduce: false
-                  )
-                end
+              # Reconcile the complete inventory under all affected condition
+              # locks before retiring any contribution. A multi-output edit is
+              # one lifecycle change, independent of check declaration order.
+              incoming_conditions =
+                for check <- p["checks"],
+                    output <- check["outputs"],
+                    output["condition"],
+                    do: Map.put(output["condition"], "environment", check["environment"])
 
-                by_key = Map.new(existing, &{&1.source_key, &1})
+              Monitoring.lock_condition_streams!(
+                Enum.map(existing, & &1.id),
+                incoming_conditions
+              )
 
-                for check <- p["checks"] do
-                  reconcile_check(Map.get(by_key, check["key"]), check, p, runner, at, rules)
-                end
+              group_ids =
+                Repo.all(
+                  from i in Mondek.Incident,
+                    where:
+                      i.assignment_id in ^Enum.map(existing, & &1.id) and i.status == "open" and
+                        not is_nil(i.condition_incident_id),
+                    select: i.condition_incident_id,
+                    distinct: true
+                )
 
-                Mondek.Conditions.reduce!(group_ids, at)
+              for a <- existing, not Map.has_key?(incoming, a.source_key) do
+                Monitoring.retire_source_assignment!(
+                  a,
+                  "Source removed this check from its complete inventory.",
+                  at,
+                  reduce: false
+                )
+              end
 
-                if Repo.aggregate(
-                     from(a in Assignment,
-                       where: a.runner_id == ^runner.id and is_nil(a.retired_at)
-                     ),
-                     :count
-                   ) > 512,
-                   do:
-                     Repo.rollback(
-                       {:invalid,
-                        "A runner can provide at most 512 active checks across its sources."}
-                     )
+              by_key = Map.new(existing, &{&1.source_key, &1})
 
-                Monitoring.ensure_control_bound!(runner.id)
-                Mondek.ConfigurationRules.ensure_inventory_capacity!(p, rules)
+              for check <- p["checks"] do
+                reconcile_check(
+                  Map.get(by_key, check["key"]),
+                  check,
+                  p,
+                  runner,
+                  at,
+                  rules,
+                  MapSet.member?(missing, check["key"])
+                )
+              end
 
-                attrs = %{
-                  revision: p["inventory_revision"],
-                  source_revision: p["source_revision"],
-                  payload: semantic,
-                  received_at: at,
-                  coverage_confirmed: false,
-                  resume_after_revision: nil
-                }
+              Mondek.Conditions.reduce!(group_ids, at)
 
-                source =
-                  if source,
-                    do: Monitoring.change(source, attrs),
-                    else:
-                      Repo.insert!(
-                        struct(
-                          SourceInventory,
-                          Map.merge(attrs, %{runner_id: runner.id, source_id: p["source_id"]})
-                        )
+              if Repo.aggregate(
+                   from(a in Assignment,
+                     where: a.runner_id == ^runner.id and is_nil(a.retired_at)
+                   ),
+                   :count
+                 ) > 512,
+                 do:
+                   Repo.rollback(
+                     {:invalid,
+                      "A runner can provide at most 512 active checks across its sources."}
+                   )
+
+              Monitoring.ensure_control_bound!(runner.id)
+              Mondek.ConfigurationRules.ensure_inventory_capacity!(p, rules)
+
+              attrs = %{
+                revision: p["inventory_revision"],
+                source_revision: p["source_revision"],
+                payload: semantic,
+                received_at: at,
+                coverage_confirmed: false,
+                resume_after_revision: nil
+              }
+
+              source =
+                if source,
+                  do: Monitoring.change(source, attrs),
+                  else:
+                    Repo.insert!(
+                      struct(
+                        SourceInventory,
+                        Map.merge(attrs, %{runner_id: runner.id, source_id: p["source_id"]})
                       )
+                    )
 
-                Mondek.DiscoveryConfiguration.reconcile!(p, at)
-                Mondek.Coverage.reconcile!(source, p)
+              Mondek.DiscoveryConfiguration.reconcile!(p, at)
+              Mondek.Coverage.reconcile!(source, p)
 
-                Mondek.ConfigurationRules.clear_diagnostics!(
-                  p["source_id"],
-                  runner.id,
-                  p["inventory_revision"]
-                )
+              Mondek.ConfigurationRules.clear_diagnostics!(
+                p["source_id"],
+                runner.id,
+                p["inventory_revision"]
+              )
 
-                response(runner.id, p["source_id"], p["inventory_revision"])
+              response(runner.id, p["source_id"], p["inventory_revision"])
             end
 
           # Dispatch serializes against membership and contact changes after
           # all assignment/condition locks, before this transaction commits.
           Mondek.MonitoringLoss.lock!()
-          reply
+
+          case mode do
+            :ordinary -> reply
+            :urgency_v1 -> Map.put(reply, "admitted_features", ["notification_urgency_v1"])
+          end
         end)
 
       Monitoring.notify()
@@ -174,6 +196,74 @@ defmodule Mondek.Inventory do
         other ->
           other
       end
+    end
+  end
+
+  # Raw keys can predate protocol support. Only a dedicated submission
+  # authorizes interpreting them, even on an identical inventory replay.
+  defp prepare_urgency(p, mode) do
+    rows = Enum.flat_map(p["checks"], &[&1 | &1["outputs"]])
+    declarations = for %{"urgency" => values} <- rows, do: values
+
+    cond do
+      mode == :ordinary and declarations != [] ->
+        {:error, {:invalid, "The urgency key is reserved. Use the urgency inventory endpoint."}}
+
+      mode == :ordinary ->
+        {:ok, p}
+
+      mode == :preview and declarations == [] ->
+        {:ok, p}
+
+      not Enum.all?(declarations, &valid_urgency?/1) ->
+        {:error, {:invalid, "Urgency accepts only warn and crit with routine or immediate."}}
+
+      not Enum.any?(declarations, &(map_size(&1) > 0)) ->
+        {:error, {:invalid, "Supply at least one nonempty urgency declaration."}}
+
+      true ->
+        {:ok, omit_empty_urgency(p)}
+    end
+  end
+
+  defp valid_urgency?(values) do
+    is_map(values) and
+      Enum.all?(values, fn {key, value} ->
+        key in ~w(warn crit) and value in ~w(routine immediate)
+      end)
+  end
+
+  defp omit_empty_urgency(p) do
+    update_in(p, ["checks", Access.all()], fn check ->
+      check |> drop_empty() |> update_in(["outputs", Access.all()], &drop_empty/1)
+    end)
+  end
+
+  defp drop_empty(row), do: if(row["urgency"] == %{}, do: Map.delete(row, "urgency"), else: row)
+
+  defp declaring?(check),
+    do: Enum.any?([check | check["outputs"]], &(Map.get(&1, "urgency", %{}) != %{}))
+
+  @doc false
+  def missing_admissions(p) do
+    keys = for check <- p["checks"], declaring?(check), do: check["key"]
+
+    if keys == [] do
+      MapSet.new()
+    else
+      admitted =
+        Repo.all(
+          from a in Assignment,
+            join: c in Configuration,
+            on: c.assignment_id == a.id and c.generation == a.desired_generation,
+            where:
+              a.runner_id == ^p["installation_id"] and a.source_id == ^p["source_id"] and
+                is_nil(a.retired_at) and a.source_key in ^keys and a.urgency_admitted and
+                fragment("?->'urgency_admitted' = 'true'::jsonb", c.definition),
+            select: a.source_key
+        )
+
+      MapSet.difference(MapSet.new(keys), MapSet.new(admitted))
     end
   end
 
@@ -194,7 +284,7 @@ defmodule Mondek.Inventory do
     }
   end
 
-  defp reconcile_check(old, check, p, runner, at, rules) do
+  defp reconcile_check(old, check, p, runner, at, rules, admit?) do
     preserved = old
 
     if old && old.params_owner == "ui" && check["params_owner"] != "ui",
@@ -255,6 +345,8 @@ defmodule Mondek.Inventory do
       params: params,
       source_defaults: source_defaults(old, check),
       instance_exception: if(preserved && is_map(preserved.instance_exception), do: params),
+      urgency_admitted: declaring?(check),
+      check_urgency: check["urgency"] || %{},
       outputs: Parameters.normalized_json(check["outputs"]),
       expected_keys: Enum.map(check["outputs"], & &1["key"]),
       interval_seconds: check["interval_seconds"] * 1.0,
@@ -284,11 +376,15 @@ defmodule Mondek.Inventory do
     assignment =
       if old do
         changed? =
-          Enum.any?(attrs, fn {key, value} ->
-            previous = Map.get(old, key)
-            previous = if key == :outputs, do: canonical_output_sustain(previous), else: previous
-            not Parameters.same_json?(previous, value)
-          end) or
+          admit? or
+            Enum.any?(attrs, fn {key, value} ->
+              previous = Map.get(old, key)
+
+              previous =
+                if key == :outputs, do: canonical_output_sustain(previous), else: previous
+
+              not Parameters.same_json?(previous, value)
+            end) or
             (sustaining?(attrs.outputs) and not sustain_enabled?(old))
 
         if changed?,
@@ -444,6 +540,17 @@ defmodule Mondek.Inventory do
     definition =
       if a.parameter_contract, do: definition, else: Map.delete(definition, "parameter_contract")
 
+    definition =
+      if a.urgency_admitted do
+        definition = Map.put(definition, "urgency_admitted", true)
+
+        if a.check_urgency == %{},
+          do: definition,
+          else: Map.put(definition, "urgency", a.check_urgency)
+      else
+        definition
+      end
+
     if sustain_allowed? and sustaining?(a.outputs),
       do: Map.put(definition, "sustain_freshness_seconds", a.freshness_seconds),
       else: definition
@@ -483,7 +590,11 @@ defmodule Mondek.Inventory do
 
   def canonical_output_sustain(outputs), do: outputs
 
-  def validate(p) when is_map(p) do
+  def validate(p) do
+    with :ok <- validate_shape(p), {:ok, _} <- prepare_urgency(p, :preview), do: :ok
+  end
+
+  defp validate_shape(p) when is_map(p) do
     bounded = Mondek.Protocol.json_text?(p) and byte_size(Jason.encode!(p)) <= 4_194_304
 
     valid =
@@ -516,11 +627,11 @@ defmodule Mondek.Inventory do
     end
   end
 
-  def validate(_), do: {:error, {:invalid, "Supply a complete source inventory."}}
+  defp validate_shape(_), do: {:error, {:invalid, "Supply a complete source inventory."}}
 
   @doc false
   def semantic_payload(inventory),
-    do: inventory |> canonical_sustain_inventory() |> persisted_payload()
+    do: inventory |> canonical_sustain_inventory() |> omit_empty_urgency() |> persisted_payload()
 
   defp persisted_payload(inventory) do
     inventory
