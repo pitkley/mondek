@@ -71,21 +71,58 @@ defmodule Mix.Tasks.Mondek.Openapi do
   defp previous_path(action, current) do
     path =
       case action do
-        :control -> "/api/v1/control"
-        :inventory -> "/api/v1/inventory"
-        :observations -> "/api/v1/observations"
-        :checks -> "/api/v1/checks"
-        :check -> "/api/v1/checks/:id"
-        :configuration -> "/api/v1/configuration"
-        :assignment_inspection -> "/api/v1/assignments/:id/inspection"
-        :save -> "/api/v1/assignments/:id"
-        :incidents -> "/api/v1/incidents"
-        :incident -> "/api/v1/incidents/:id"
-        :acknowledge -> "/api/v1/incidents/:id/acknowledge"
-        :monitoring_incidents -> "/api/v1/monitoring-incidents"
-        :monitoring_incident -> "/api/v1/monitoring-incidents/:id"
-        a when a in [:evidence, :observation, :result_inspection, :urgency_inventory] -> nil
-        _ -> current
+        :control ->
+          "/api/v1/control"
+
+        :inventory ->
+          "/api/v1/inventory"
+
+        :observations ->
+          "/api/v1/observations"
+
+        :checks ->
+          "/api/v1/checks"
+
+        :check ->
+          "/api/v1/checks/:id"
+
+        :configuration ->
+          "/api/v1/configuration"
+
+        :assignment_inspection ->
+          "/api/v1/assignments/:id/inspection"
+
+        :save ->
+          "/api/v1/assignments/:id"
+
+        :incidents ->
+          "/api/v1/incidents"
+
+        :incident ->
+          "/api/v1/incidents/:id"
+
+        :acknowledge ->
+          "/api/v1/incidents/:id/acknowledge"
+
+        :monitoring_incidents ->
+          "/api/v1/monitoring-incidents"
+
+        :monitoring_incident ->
+          "/api/v1/monitoring-incidents/:id"
+
+        a
+        when a in [
+               :evidence,
+               :observation,
+               :result_inspection,
+               :urgency_inventory,
+               :context_inventory,
+               :context_observations
+             ] ->
+          nil
+
+        _ ->
+          current
       end
 
     cond do

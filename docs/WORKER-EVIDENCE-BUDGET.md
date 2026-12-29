@@ -1,6 +1,6 @@
 # Worker evidence budget
 
-The check worker has a 65,536-byte combined capture limit. Within that limit, a large list or diff should consume optional detail space while leaving room for each declared output's actual verdict. Required result facts are the key, health, summary, value, source timestamp, impacts, and discovery. Keep these verbatim. Details remain optional text with a 16,384-byte UTF-8 limit per result.
+The check worker has a 65,536-byte combined retained evidence limit. Within that limit, a large list or diff should consume optional detail space while leaving room for each declared output's actual verdict. Required result facts are the key, health, summary, value, source timestamp, impacts, and discovery. Keep these verbatim. Details remain optional text with a 16,384-byte UTF-8 limit per result.
 
 ## Authoring and emission
 
@@ -12,9 +12,15 @@ A replacement is an internal stdout record keyed to a preceding result with prov
 
 ## Fixed facts and diagnostics
 
-Reserve 4,096 bytes for collection stderr and 2,048 encoded bytes for the terminal record inside the 65,536-byte cap. The terminal diagnostic can be shortened at a valid Unicode boundary to fit its actual encoded line. The original decoded diagnostic limit still applies. The supervisor enforces the collection stderr allowance directly, including raw descriptor writes, and reserves the remaining 61,440 bytes for stdout. The capture limit still totals 65,536 bytes, and an overflow on either pipe aborts collection. Preparation retains the existing combined output limit. Overbudget collection diagnostics are an explicit incomplete collection rather than additional result evidence.
+Reserve 4,096 bytes for collection stderr and 2,048 encoded bytes for the terminal record inside the 65,536-byte cap. The terminal diagnostic can be shortened at a valid Unicode boundary to fit its actual encoded line. The original decoded diagnostic limit still applies. The supervisor enforces the collection stderr allowance directly, including raw descriptor writes, and reserves the remaining 61,440 bytes for stdout. Without context the capture limit totals 65,536 bytes. An overflow on either pipe aborts collection. Preparation retains the existing combined output limit. Overbudget collection diagnostics are an explicit incomplete collection rather than additional result evidence.
 
 If fixed result records exhaust their budget, stop collecting and emit an explicit fixed-data overflow diagnostic. Keep previously emitted facts as partial evidence. This case can occur with required summaries, impacts or discovery even when there are no authored details. The worker does not discard these fields or turn an incomplete report into complete coverage.
+
+## Output context
+
+A context-enabled collection temporarily allows 1,035 additional stdout bytes per expected output, up to 16,560 additional bytes. That space covers the 1 KiB context map plus its JSON key and separator. It allows context to flush with each measurement so a timeout after one result preserves its evidence. Preparation, stderr, fixed facts and the final retained budget keep their original bounds.
+
+The worker validates declaration membership and source-relative validity before accounting. The runner checks again after evaluation, including null source times that use the final evaluation timestamp. Fixed measurements have priority across the entire run. The supervisor fits whole valid context maps in emission order within the remaining budget. The worker spends only surplus space on optional details. A bounded diagnostic indicates omitted context without changing measurement health or marking otherwise complete coverage incomplete.
 
 ## Verification
 

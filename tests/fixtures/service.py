@@ -192,7 +192,15 @@ def grouped_sample(path: str, at: datetime | None = None) -> dict[str, Any] | No
     }
 
 
-INVENTORY_PATHS = {"/api/v1/runner/inventory", "/api/v1/runner/inventory/urgency-v1"}
+OBSERVATION_PATHS = {
+    "/api/v1/runner/observations",
+    "/api/v1/runner/observations/context-v1",
+}
+INVENTORY_PATHS = {
+    "/api/v1/runner/inventory/context-v1",
+    "/api/v1/runner/inventory",
+    "/api/v1/runner/inventory/urgency-v1",
+}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -314,7 +322,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, update_mode(body))
             elif self.path in {
                 "/api/v1/runner/control",
-                "/api/v1/runner/observations",
+                *OBSERVATION_PATHS,
                 *INVENTORY_PATHS,
                 "/api/v1/runner/state",
             }:
@@ -381,7 +389,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(502, {"error": "local controller unavailable"})
             return
         drop = False
-        if self.path == "/api/v1/runner/observations":
+        if self.path in OBSERVATION_PATHS:
             with closing(database()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 current = read_mode(db)

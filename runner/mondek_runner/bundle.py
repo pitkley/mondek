@@ -38,6 +38,7 @@ from .authoring import (
 )
 from .catalogs import materialize as materialize_catalogs
 from .catalogs import prepare as prepare_catalogs
+from .output_context import validate_output_context
 
 MAX_INVENTORY = 4 * 1024 * 1024
 MAX_SOURCE = 32 * 1024 * 1024
@@ -49,6 +50,11 @@ MANIFEST_MAC_DOMAIN = b"mondek snapshot manifest v2\0"
 
 def validate_output_scopes(checks: list[dict[str, Any]]) -> None:
     for check in checks:
+        if "context" in check:
+            raise ValueError("context must be declared per output")
+        validate_output_context(
+            {o["key"]: o["context"] for o in check["outputs"] if "context" in o}
+        )
         for row in (check, *check["outputs"]):
             if "urgency" in row:
                 validate_urgency(row["urgency"])
@@ -69,7 +75,7 @@ def canonical_check_metadata(
     validate_output_scopes(checks)
     canonical_checks: list[dict[str, Any]] = normalize_json_numbers(checks)
     for index, check in enumerate(canonical_checks):
-        declared = False
+        declared = any("context" in output for output in check["outputs"])
         for row in (check, *check["outputs"]):
             if "urgency" in row:
                 declared = True

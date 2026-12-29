@@ -171,6 +171,8 @@ class ControllerAuthenticationTests(unittest.TestCase):
         for endpoint in (
             "inventory",
             "inventory/urgency-v1",
+            "inventory/context-v1",
+            "observations/context-v1",
             "control",
             "observations",
             "state",
@@ -369,6 +371,8 @@ class ControllerAuthenticationTests(unittest.TestCase):
                 for name in (
                     "inventory",
                     "inventory/urgency-v1",
+                    "inventory/context-v1",
+                    "observations/context-v1",
                     "control",
                     "observations",
                     "state",
@@ -378,7 +382,7 @@ class ControllerAuthenticationTests(unittest.TestCase):
         self.assertTrue(
             all(item["outcome"] == "reachable_unverified" for item in report["results"])
         )
-        self.assertEqual(self.methods, ["GET"] * 5)
+        self.assertEqual(self.methods, ["GET"] * 7)
         self.assertNotIn(self.expected, completed.stdout + completed.stderr)
 
     def test_doctor_gateway_evidence_redirects_and_private_file_errors(self):

@@ -88,6 +88,32 @@ class LocalCommandTests(unittest.TestCase):
             timeout=20,
         )
 
+    def test_context_is_checked_per_output_in_a_partial_worker_run(self):
+        self.source.write_text("""
+from mondek_runner import App, ContextField, ContextValue, Environment
+from mondek_runner import Output, check, crit
+
+schema = {"copy": ContextField(("verified",), 60)}
+
+@check(id="backup", outputs=(Output("one", context=schema),
+                              Output("two", context=schema), Output("missing")))
+def backup():
+    for key, code in (("one", "verified"), ("two", "undeclared")):
+        yield crit(key, "Backup failed", source_at="2025-01-01T00:00:00.000000Z",
+                   context={"copy": ContextValue(code, "2025-01-01T00:01:00Z")})
+
+app = App(source_id="context", environment=Environment("local"), checks=[backup])
+""")
+        process = self.cli("run", "--check", "backup")
+        self.assertEqual(process.returncode, 1, process.stderr)
+        outcome = json.loads(process.stdout)
+        self.assertFalse(outcome["complete"])
+        good, bad = outcome["results"]
+        self.assertEqual(good["context"]["copy"]["value"], "verified")
+        self.assertNotIn("context", bad)
+        self.assertEqual(bad["health"], "CRIT")
+        self.assertNotIn("undeclared", process.stdout)
+
     def test_whole_consumer_distinguishes_health_from_incomplete_collection(self):
         process = self.cli("run", "--all", "--concurrency", "2")
         self.assertEqual(process.returncode, 1, process.stderr)

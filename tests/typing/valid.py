@@ -15,6 +15,8 @@ from mondek_runner import (
     StateWriteIndeterminate,
     Target,
     Urgency,
+    ContextField,
+    ContextValue,
 )
 from mondek_runner.packs.linux import Interface, LinuxHost, Selection, linux_checks
 
@@ -26,6 +28,17 @@ from mondek_runner import (
     DiscoveryChoice,
 )
 from mondek_runner import App, Environment, Output, Parameter, Result, check, ok
+
+
+Output("backup", context={"copy": ContextField(("verified",), 300)})
+assert_type(
+    ok(
+        "backup",
+        "OK",
+        context={"copy": ContextValue("verified", "2030-01-01T00:00:00Z")},
+    ),
+    Result,
+)
 
 
 @check(

@@ -64,6 +64,26 @@ defmodule Mondek.ConfigurationBoundsTest do
     assert byte_size(Jason.encode!(unicode, escape: :unicode_safe)) > 16_384
   end
 
+  test "admission reserves every byte of the control reply including refresh requests" do
+    assert {:ok, _} = Monitoring.inventory(inventory([check("edit", "ui", 1)]), at())
+    row = Repo.one!(Assignment)
+    budget = 4_194_304 - control_size([row])
+
+    sized = fn n ->
+      padded = %{row | params: %{"p1" => String.duplicate("x", n)}}
+
+      Repo.transaction(fn ->
+        Monitoring.ensure_control_bound!(row.runner_id, %{row.id => padded})
+      end)
+    end
+
+    assert {:ok, :ok} = sized.(budget)
+    assert {:error, {:invalid, _}} = sized.(budget + 1)
+    source = Repo.one!(Mondek.SourceInventory)
+    Monitoring.change(source, %{resume_after_revision: 1})
+    assert {:error, {:invalid, _}} = sized.(budget)
+  end
+
   test "disjoint saves serialize their shared runner budget and roll back the losing configuration" do
     definitions =
       for n <- 1..290, do: check("check-#{n}", if(n <= 2, do: "ui", else: "source"), 7)
@@ -154,6 +174,7 @@ defmodule Mondek.ConfigurationBoundsTest do
     %{
       "version" => 1,
       "assignments_authoritative" => true,
+      "inventory_refresh" => %{},
       "assignments" => Enum.map(rows, &Monitoring.wire/1),
       "authorized" => Map.new(rows, &{&1.id, &1.desired_generation})
     }

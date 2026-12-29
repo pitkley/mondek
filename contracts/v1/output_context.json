@@ -1,0 +1,27 @@
+{
+  "source_at": "2026-12-29T10:00:00.000000Z",
+  "schema": {
+    "restore_point": {
+      "values": ["verified", "unavailable"],
+      "max_age_seconds": 900,
+      "transitions": [["verified", "unavailable"]]
+    }
+  },
+  "context": {
+    "restore_point": {"value": "verified", "valid_until": "2026-12-29T10:15:00Z"}
+  },
+  "invalid_schemas": [
+    {"restore_point": {"values": ["verified", "verified"], "max_age_seconds": 900, "transitions": []}},
+    {"restore_point": {"values": ["unknown"], "max_age_seconds": 900, "transitions": []}},
+    {"restore_point": {"values": ["verified"], "max_age_seconds": true, "transitions": []}},
+    {"restore_point": {"values": ["verified"], "max_age_seconds": 900, "transitions": [["verified", "missing"]]}},
+    {"bad/key": {"values": ["verified"], "max_age_seconds": 900, "transitions": []}}
+  ],
+  "invalid_contexts": [
+    {"restore_point": {"value": "verified", "valid_until": "2026-12-29T10:15:00.000001Z"}},
+    {"restore_point": {"value": "verified", "valid_until": "2026-12-29T10:00:00Z"}},
+    {"restore_point": {"value": "unknown", "valid_until": "2026-12-29T10:15:00Z"}},
+    {"other": {"value": "verified", "valid_until": "2026-12-29T10:15:00Z"}},
+    {"restore_point": {"value": "verified", "valid_until": "2026-12-29T10:15:00Z", "label": "extra"}}
+  ]
+}

@@ -52,7 +52,12 @@ defmodule MondekWeb.IngressTest do
   test "machine traffic is scoped by path, method and credential", %{port: port} do
     invalid_json = ["Content-Type: application/json", "Content-Length: 1"]
 
-    for path <- ["/api/v1/runner/control", "/api/v1/runner/inventory/urgency-v1"] do
+    for path <- [
+          "/api/v1/runner/control",
+          "/api/v1/runner/inventory/urgency-v1",
+          "/api/v1/runner/inventory/context-v1",
+          "/api/v1/runner/observations/context-v1"
+        ] do
       assert request(port, "POST", path, hop(:runner) ++ invalid_json, "{") =~ "HTTP/1.1 400"
       assert request(port, "GET", path, hop(:runner)) =~ "HTTP/1.1 405"
       assert request(port, "POST", path, hop(:policy) ++ invalid_json, "{") =~ "HTTP/1.1 403"

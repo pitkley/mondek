@@ -64,6 +64,57 @@ defmodule MondekWeb.API.RunnerSchemas do
       additionalProperties: true
     }
 
+    code = %Schema{type: :string, pattern: "^(?!unknown$)[a-z][a-z0-9_]{0,31}$"}
+
+    field =
+      S.record(
+        %{
+          values: %Schema{type: :array, minItems: 1, maxItems: 16, uniqueItems: true, items: code},
+          max_age_seconds: %Schema{type: :integer, minimum: 1, maximum: 86_400},
+          transitions: %Schema{
+            type: :array,
+            maxItems: 240,
+            uniqueItems: true,
+            items: %Schema{type: :array, minItems: 2, maxItems: 2, uniqueItems: true, items: code}
+          }
+        },
+        [:values, :max_age_seconds, :transitions]
+      )
+
+    value =
+      S.record(
+        %{
+          value: code,
+          valid_until: %Schema{
+            type: :string,
+            format: :"date-time",
+            description:
+              "UTC Z, up to six fractional digits, strictly after source time within max_age_seconds."
+          }
+        },
+        [:value, :valid_until]
+      )
+
+    context = %Schema{
+      type: :object,
+      minProperties: 1,
+      maxProperties: 8,
+      description:
+        "Keys follow the same identifier rules as codes. Only declared keys and values are permitted.",
+      additionalProperties: field
+    }
+
+    context_output = %{
+      output
+      | properties:
+          Map.merge(output.properties, %{
+            urgency: S.ref("SourceUrgency"),
+            context: S.ref("OutputContext")
+          })
+    }
+
+    context_outputs = %{check.properties.outputs | items: S.ref("ContextInventoryOutput")}
+
     assignment = %Schema{
       type: :object,
       required: [
@@ -78,6 +129,7 @@ defmodule MondekWeb.API.RunnerSchemas do
       ],
       properties:
         Map.merge(Map.delete(check.properties, :key), %{
+          context_admitted: %Schema{type: :boolean, enum: [true]},
           id: S.uuid(),
           kind: S.string(),
           generation: %Schema{type: :integer, minimum: 1, maximum: 2_147_483_647},
@@ -90,6 +142,17 @@ defmodule MondekWeb.API.RunnerSchemas do
     }
 
     %{
+      "OutputContext" => context,
+      "ResultContext" => %{context | additionalProperties: value},
+      "ContextInventoryOutput" => context_output,
+      "ContextInventoryCheck" => %{
+        check
+        | properties:
+            Map.merge(check.properties, %{
+              urgency: S.ref("SourceUrgency"),
+              outputs: context_outputs
+            })
+      },
       "InventoryOutput" => output,
       "SourceUrgency" => S.record(S.fields("warn crit", S.enum(~w(routine immediate)))),
       "UrgencyInventoryOutput" => put_in(output.properties[:urgency], S.ref("SourceUrgency")),
@@ -147,6 +210,7 @@ defmodule MondekWeb.API.RunnerSchemas do
             maxItems: 16,
             items: S.record(%{key: text(128), label: text(200)}, [:key, :label])
           },
+          context: S.ref("ResultContext"),
           discovery: S.object()
         },
         additionalProperties: true,

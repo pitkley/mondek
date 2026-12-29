@@ -16,6 +16,7 @@ defmodule Mondek.Inventory do
 
   def reconcile(p, at, mode \\ :ordinary) do
     with :ok <- validate_shape(p),
+         :ok <- Mondek.OutputContext.inventory(p["checks"], mode),
          {:ok, p} <- prepare_urgency(p, mode) do
       p = canonical_sustain_inventory(p)
 
@@ -137,7 +138,6 @@ defmodule Mondek.Inventory do
                       "A runner can provide at most 512 active checks across its sources."}
                    )
 
-              Monitoring.ensure_control_bound!(runner.id)
               Mondek.ConfigurationRules.ensure_inventory_capacity!(p, rules)
 
               attrs = %{
@@ -160,6 +160,8 @@ defmodule Mondek.Inventory do
                       )
                     )
 
+              # Measure the final snapshot after clearing this source’s pending refresh.
+              Monitoring.ensure_control_bound!(runner.id)
               Mondek.DiscoveryConfiguration.reconcile!(p, at)
               Mondek.Coverage.reconcile!(source, p)
 
@@ -177,8 +179,19 @@ defmodule Mondek.Inventory do
           Mondek.MonitoringLoss.lock!()
 
           case mode do
-            :ordinary -> reply
-            :urgency_v1 -> Map.put(reply, "admitted_features", ["notification_urgency_v1"])
+            :ordinary ->
+              reply
+
+            :context_v1 ->
+              features =
+                if Enum.any?(p["checks"], &declaring?/1),
+                  do: ["notification_urgency_v1"],
+                  else: []
+
+              Map.put(reply, "admitted_features", [Mondek.OutputContext.feature() | features])
+
+            :urgency_v1 ->
+              Map.put(reply, "admitted_features", ["notification_urgency_v1"])
           end
         end)
 
@@ -209,8 +222,8 @@ defmodule Mondek.Inventory do
       mode == :ordinary ->
         {:ok, p}
 
-      mode == :preview and declarations == [] ->
-        {:ok, p}
+      mode in [:preview, :context_v1] and Enum.all?(declarations, &(&1 == %{})) ->
+        {:ok, omit_empty_urgency(p)}
 
       not Enum.all?(declarations, &valid_urgency?/1) ->
         {:error, {:invalid, "Urgency accepts only warn and crit with routine or immediate."}}
@@ -243,7 +256,9 @@ defmodule Mondek.Inventory do
 
   @doc false
   def missing_admissions(p) do
-    keys = for check <- p["checks"], declaring?(check), do: check["key"]
+    urgency = for check <- p["checks"], declaring?(check), do: check["key"]
+    context = for check <- p["checks"], Mondek.OutputContext.declared?(check), do: check["key"]
+    keys = Enum.uniq(urgency ++ context)
 
     if keys == [] do
       MapSet.new()
@@ -255,8 +270,13 @@ defmodule Mondek.Inventory do
             on: c.assignment_id == a.id and c.generation == a.desired_generation,
             where:
               a.runner_id == ^p["installation_id"] and a.source_id == ^p["source_id"] and
-                is_nil(a.retired_at) and a.source_key in ^keys and a.urgency_admitted and
-                fragment("?->'urgency_admitted' = 'true'::jsonb", c.definition),
+                is_nil(a.retired_at) and a.source_key in ^keys and
+                (a.source_key not in ^urgency or
+                   (a.urgency_admitted and
+                      fragment("?->'urgency_admitted' = 'true'::jsonb", c.definition))) and
+                (a.source_key not in ^context or
+                   (a.context_admitted and
+                      fragment("?->'context_admitted' = 'true'::jsonb", c.definition))),
             select: a.source_key
         )
 
@@ -342,6 +362,7 @@ defmodule Mondek.Inventory do
       params: params,
       source_defaults: source_defaults(old, check),
       instance_exception: if(preserved && is_map(preserved.instance_exception), do: params),
+      context_admitted: Mondek.OutputContext.declared?(check),
       urgency_admitted: declaring?(check),
       check_urgency: check["urgency"] || %{},
       outputs: Parameters.normalized_json(check["outputs"]),
@@ -548,6 +569,9 @@ defmodule Mondek.Inventory do
         definition
       end
 
+    definition =
+      if a.context_admitted, do: Map.put(definition, "context_admitted", true), else: definition
+
     if sustain_allowed? and sustaining?(a.outputs),
       do: Map.put(definition, "sustain_freshness_seconds", a.freshness_seconds),
       else: definition
@@ -588,7 +612,10 @@ defmodule Mondek.Inventory do
   def canonical_output_sustain(outputs), do: outputs
 
   def validate(p) do
-    with :ok <- validate_shape(p), {:ok, _} <- prepare_urgency(p, :preview), do: :ok
+    with :ok <- validate_shape(p),
+         :ok <- Mondek.OutputContext.inventory(p["checks"], :preview),
+         {:ok, _} <- prepare_urgency(p, :preview),
+         do: :ok
   end
 
   defp validate_shape(p) when is_map(p) do

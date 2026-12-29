@@ -8,6 +8,7 @@ defmodule MondekWeb.BodyReader do
         when path in [
                "/api/v1/runner/inventory",
                "/api/v1/runner/inventory/urgency-v1",
+               "/api/v1/runner/inventory/context-v1",
                "/api/v1/configuration/schema-migration/preview"
              ] ->
           4_194_304

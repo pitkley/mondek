@@ -2,6 +2,10 @@
 
 Controller and SDK versions are both `0.0.21`, with Git tag `v0.0.21` and controller image tag `0.0.21`.
 
+## Upcoming upgrade after 0.0.21
+
+Back up every stopped runner journal before upgrading, including runners without output context. The new journal format prevents older runners from consuming queued reports on the wrong path. See the [rollback instructions](UPGRADING.md#output-context-after-0021).
+
 ## Choose how quickly a check needs attention
 
 A backup failure can be Critical and still wait for email. A warning about the last available failover node can need an immediate page. [Declare urgency in Python](SDK.md#a-first-check) with `@check(..., urgency=Urgency(warn="routine", crit="immediate"))`. Individual outputs can override either level. Omitted levels inherit existing policy.

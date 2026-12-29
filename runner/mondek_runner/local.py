@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from ._text import diagnostic_text
+from .api import timestamp
 from .authoring import MAX_CHECKS
 from .bundle import snapshot
+from .output_context import strip_invalid_context
 from .runtime import execute
 
 HEALTH = ("OK", "WARN", "CRIT", "UNKNOWN")
@@ -90,6 +92,11 @@ def assignment(
 ) -> dict[str, Any]:
     return {
         **entry,
+        **(
+            {"context_admitted": True}
+            if any("context" in row for row in entry["outputs"])
+            else {}
+        ),
         "kind": "python",
         "id": str(uuid.uuid4()),
         "generation": 1,
@@ -120,8 +127,19 @@ async def run_selected(
             "--params requires one --check; batch runs use source defaults"
         )
     assignments = [assignment(entry, inventory, params) for entry in selected]
+
+    async def collect(config: dict[str, Any]) -> dict[str, Any]:
+        outcome = await execute(config, bundle_dir=bundles)
+        if strip_invalid_context(
+            {"evaluated_at": timestamp(), **outcome}, config["outputs"]
+        ):
+            outcome["diagnostic"] = (
+                outcome.get("diagnostic") or "invalid output context omitted"
+            )
+        return outcome
+
     if not batch:
-        return await execute(assignments[0], bundle_dir=bundles)
+        return await collect(assignments[0])
 
     pending = iter(assignments)
     summaries: dict[str, dict[str, Any]] = {}
@@ -130,7 +148,7 @@ async def run_selected(
     async def worker() -> None:
         for config in pending:
             try:
-                outcome = await execute(config, bundle_dir=bundles)
+                outcome = await collect(config)
             except Exception as error:
                 outcome = {
                     "complete": False,

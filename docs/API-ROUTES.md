@@ -107,8 +107,10 @@ Runner communication and operator workflows use the same experimental same-relea
 | GET | `/api/v1/results/:id/inspection` | New | `ResultsController.result_inspection` |
 | POST | `/api/v1/runner/control` | `/api/v1/control` | `RunnerController.control` |
 | POST | `/api/v1/runner/inventory` | `/api/v1/inventory` | `RunnerController.inventory` |
+| POST | `/api/v1/runner/inventory/context-v1` | New | `RunnerController.context_inventory` |
 | POST | `/api/v1/runner/inventory/urgency-v1` | New | `RunnerController.urgency_inventory` |
 | POST | `/api/v1/runner/observations` | `/api/v1/observations` | `RunnerController.observations` |
+| POST | `/api/v1/runner/observations/context-v1` | New | `RunnerController.context_observations` |
 | POST | `/api/v1/runner/state` | Retained; explicit DTO | `ConsumerStateController.runner_state` |
 | GET | `/api/v1/runners` | Retained; explicit DTO | `RunnersController.runners` |
 | GET | `/api/v1/runners/:id` | Retained; explicit DTO | `RunnersController.runner` |

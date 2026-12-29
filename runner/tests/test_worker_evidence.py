@@ -20,6 +20,7 @@ MARKER = "[Detail evidence omitted]"
 SOURCE = r"""import os
 from mondek_runner import (
     App, Environment, Impact, bounded_details, check, crit, ok, warn,
+    ContextField, ContextValue, Output,
 )
 
 SOURCE_AT = "2026-11-21T00:00:00.000000Z"
@@ -71,8 +72,27 @@ def fixed():
     for i in range(16):
         yield crit(f"group-{i}", "\x01" * 2048, value=i, source_at=SOURCE_AT)
 
+CODES = tuple(f"key{i:029}" for i in range(7))
+VALUE = "v" * 32
+SCHEMA = {k: ContextField((VALUE,), 60) for k in CODES}
+
+@check(id="context", outputs=tuple(Output(f"group-{i}", context=SCHEMA)
+                                   for i in range(16)))
+def with_context():
+    mode = os.environ["EVIDENCE_CONTEXT"]
+    code = "x" * 32 if mode == "undeclared" else VALUE
+    end = "2026-11-21T00:01:01Z" if mode == "late" else "2026-11-21T00:01:00Z"
+    values = {key: ContextValue(code, end) for key in CODES}
+    impacts = tuple(Impact(f"impact-{i}", "i" * 200) for i in range(5))
+    for i in range(16):
+        source = None if mode == "mixed" and i < 15 else SOURCE_AT
+        yield crit(f"group-{i}", "s" * 2048, impacts=impacts, source_at=source,
+                   context=values)
+        if mode == "crash":
+            os._exit(17)
+
 app = App(source_id="test-queues", environment=Environment("test"),
-          checks=[queues, fault, fixed, skewed])
+          checks=[queues, fault, fixed, skewed, with_context])
 """
 
 
@@ -185,6 +205,36 @@ class WorkerEvidenceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(first["details"], "Short evidence")
                 elif mode == "crash":
                     self.assertEqual(first["details"], MARKER)
+
+    async def test_optional_context_cannot_displace_later_fixed_measurements(self):
+        for mode in ("undeclared", "late", "valid", "crash", "mixed"):
+            with (
+                self.subTest(mode=mode),
+                patch.dict(os.environ, {"EVIDENCE_CONTEXT": mode}),
+            ):
+                report = await execute(self.config["context"], bundle_dir=self.bundles)
+                results = report["results"]
+                if mode == "crash":
+                    self.assertFalse(report["complete"])
+                    self.assertEqual(len(results), 1)
+                    self.assertIn("context", results[0])
+                    continue
+                self.assertTrue(report["complete"], report["diagnostic"])
+                self.assertIn("context", report["diagnostic"])
+                self.assertEqual(len(results), 16)
+                for i, row in enumerate(results):
+                    self.assertEqual(row["key"], f"group-{i}")
+                    self.assertEqual(row["health"], "CRIT")
+                    self.assertEqual(row["summary"], "s" * 2048)
+                    self.assertEqual(len(row["impacts"]), 5)
+                kept = [row for row in results if "context" in row]
+                if mode == "valid":
+                    self.assertGreater(len(kept), 0)
+                    self.assertLess(len(kept), 16)
+                elif mode == "mixed":
+                    self.assertEqual(kept, [results[-1]])
+                else:
+                    self.assertFalse(kept)
 
     async def test_fixed_data_overflow_retains_complete_facts(self):
         report = await execute(self.config["fixed"], bundle_dir=self.bundles)

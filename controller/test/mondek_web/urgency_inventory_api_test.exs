@@ -43,7 +43,11 @@ defmodule MondekWeb.UrgencyInventoryAPITest do
 
     assert receipt["inventory_revision"] == ctx.declared["inventory_revision"]
     assert request(@path, ctx.declared, 200) == receipt
-    assert request("/api/v1/runner/control", ctx.control, 200)["features"] == [@feature]
+
+    assert request("/api/v1/runner/control", ctx.control, 200)["features"] == [
+             @feature,
+             "notification_context_v1"
+           ]
   end
 
   test "the dedicated inventory path accepts through 4 MiB", ctx do
@@ -59,6 +63,13 @@ defmodule MondekWeb.UrgencyInventoryAPITest do
     budget = 4_194_304 - byte_size(Jason.encode!(empty))
     full = %{"padding" => :binary.copy("x", budget), "features" => [@feature]}
     assert Response.encode_reply("/api/v1/runner/control", full) == Jason.encode!(full)
+
+    legacy = %{
+      "padding" => :binary.copy("x", 4_194_304 - byte_size(Jason.encode!(%{"padding" => ""})))
+    }
+
+    oversized = Map.merge(legacy, %{"features" => [@feature], "inventory_refresh" => %{}})
+    assert Response.encode_reply("/api/v1/runner/control", oversized) == Jason.encode!(legacy)
     larger = Map.update!(full, "padding", &(&1 <> "x"))
 
     assert Response.encode_reply("/api/v1/runner/control", larger) ==

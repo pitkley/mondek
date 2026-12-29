@@ -10,6 +10,7 @@ from copy import deepcopy
 from typing import Any
 
 from .authoring import MAX_FRESHNESS_SECONDS, canonical, stable_key
+from .output_context import validate_output_context
 
 MAX_ASSIGNMENTS = 512
 
@@ -64,6 +65,22 @@ def validate(assignment: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("expected membership requires 1–16 unique output keys")
     for key in keys:
         stable_key(key, "output key")
+    if "context_admitted" in assignment:
+        outputs = assignment.get("outputs")
+        if (
+            assignment["context_admitted"] is not True
+            or not isinstance(outputs, list)
+            or len(outputs) != len(keys)
+            or not all(
+                isinstance(row, dict) and row.get("key") in keys for row in outputs
+            )
+            or {row["key"] for row in outputs} != set(keys)
+        ):
+            raise ValueError("invalid admitted context membership")
+        schemas = {row["key"]: row["context"] for row in outputs if "context" in row}
+        if not schemas:
+            raise ValueError("missing admitted context schema")
+        validate_output_context(schemas)
     if len(canonical(params)) > 16384:
         raise ValueError("parameters exceed 16 KiB")
     return deepcopy(assignment)

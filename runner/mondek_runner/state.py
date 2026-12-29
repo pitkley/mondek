@@ -64,6 +64,42 @@ class State:
               started_at TEXT NOT NULL, payload TEXT NOT NULL, bytes INTEGER NOT NULL);
             """
         )
+        # A declaration belongs to a frozen run, not the current assignment.
+        # Upgrade existing journals without rewriting any report payload.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if "context" not in {
+                row["name"] for row in self.db.execute("PRAGMA table_info(spool)")
+            }:
+                self.db.execute(
+                    "ALTER TABLE inflight ADD COLUMN context INTEGER NOT NULL DEFAULT 0"
+                )
+                self.db.execute(
+                    "ALTER TABLE spool ADD COLUMN context INTEGER NOT NULL DEFAULT 0"
+                )
+                self.db.execute("ALTER TABLE spool ADD COLUMN assignment_id TEXT")
+                self.db.execute(
+                    "UPDATE spool SET assignment_id="
+                    "json_extract(payload, '$.assignment_id')"
+                )
+                self.db.execute("CREATE INDEX spool_lane ON spool(context, sequence)")
+                self.db.execute(
+                    "CREATE INDEX spool_owner ON spool(assignment_id,context,sequence)"
+                )
+            # A pre-context runner unconditionally deletes inflight rows in its
+            # boot transaction, even with no interrupted runs. Keep inspection
+            # readable but refuse that write before it can upload a mixed spool.
+            if (
+                self.db.execute(
+                    "SELECT type FROM sqlite_master WHERE name='inflight'"
+                ).fetchone()[0]
+                == "table"
+            ):
+                self.db.execute("ALTER TABLE inflight RENAME TO pending_runs")
+                self.db.execute(
+                    "CREATE VIEW inflight AS SELECT assignment_id, payload "
+                    "FROM pending_runs"
+                )
         self.max_reports, self.max_bytes = max_reports, max_bytes
         with self.db:
             self.installation_id = self.get("installation_id") or str(uuid.uuid4())
@@ -74,7 +110,9 @@ class State:
             self.set("session_id", self.session_id)
             self.set("diagnostic", "runner restarted; missed intervals skipped")
             # A previously allocated run remains evidence of incomplete collection.
-            interrupted = self.db.execute("SELECT payload FROM inflight").fetchall()
+            interrupted = self.db.execute(
+                "SELECT payload, context FROM pending_runs"
+            ).fetchall()
             for row in interrupted:
                 report = json.loads(row["payload"])
                 report.update(
@@ -83,8 +121,8 @@ class State:
                     complete=False,
                     diagnostic="runner restart interrupted this execution",
                 )
-                self._enqueue(report)
-            self.db.execute("DELETE FROM inflight")
+                self._enqueue(report, context=row["context"])
+            self.db.execute("DELETE FROM pending_runs")
 
     def close(self) -> None:
         self.db.close()
@@ -212,8 +250,12 @@ class State:
                 "started_at": started_at,
             }
             self.db.execute(
-                "INSERT INTO inflight VALUES(?, ?)",
-                (assignment["id"], json.dumps(report)),
+                "INSERT INTO pending_runs VALUES(?, ?, ?)",
+                (
+                    assignment["id"],
+                    json.dumps(report),
+                    assignment.get("context_admitted") is True,
+                ),
             )
             self.set("sequence", str(sequence))
             self.db.execute(
@@ -224,12 +266,13 @@ class State:
 
     def complete(self, report: dict[str, Any]) -> None:
         with self.db:
-            self._enqueue(report)
-            self.db.execute(
-                "DELETE FROM inflight WHERE assignment_id=?", (report["assignment_id"],)
-            )
+            row = self.db.execute(
+                "DELETE FROM pending_runs WHERE assignment_id=? RETURNING context",
+                (report["assignment_id"],),
+            ).fetchone()
+            self._enqueue(report, context=bool(row and row["context"]))
 
-    def _enqueue(self, report: dict[str, Any]) -> None:
+    def _enqueue(self, report: dict[str, Any], *, context: bool = False) -> None:
         payload = json.dumps(report, separators=(",", ":"), allow_nan=False)
         size = len(payload.encode())
         # A single oversized item is explicitly lost rather than blocking all uploads.
@@ -237,8 +280,16 @@ class State:
             self._loss(1)
             return
         self.db.execute(
-            "INSERT INTO spool VALUES(?, ?, ?, ?, ?)",
-            (report["id"], report["sequence"], report["started_at"], payload, size),
+            "INSERT INTO spool VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (
+                report["id"],
+                report["sequence"],
+                report["started_at"],
+                payload,
+                size,
+                context,
+                report["assignment_id"],
+            ),
         )
         while True:
             row = self.db.execute(
@@ -259,17 +310,42 @@ class State:
             "diagnostic", "spool overflow; oldest evidence dropped; continuity unknown"
         )
 
-    def batch(self, limit: int = 32, byte_limit: int = 240000) -> list[dict[str, Any]]:
+    def batch(
+        self, limit: int = 32, byte_limit: int = 240000, *, context: bool | None = None
+    ) -> list[dict[str, Any]]:
+        """Inspect the journal, or select ready reports for one transport path.
+
+        Only the prefix of each assignment before its next path change is
+        eligible, even if the earlier report is held or beyond the batch cap.
+        """
         reports, size = [], 0
-        for row in self.db.execute(
-            "SELECT payload, bytes FROM spool ORDER BY sequence LIMIT ?",
-            (min(limit, 32),),
-        ):
+        if context is None:
+            rows = self.db.execute(
+                "SELECT payload, bytes FROM spool ORDER BY sequence LIMIT ?",
+                (min(limit, 32),),
+            )
+        else:
+            rows = self.db.execute(
+                """SELECT payload, bytes FROM spool s WHERE context=?
+                AND NOT EXISTS (
+                    SELECT 1 FROM spool prior WHERE prior.assignment_id=s.assignment_id
+                    AND prior.context=? AND prior.sequence<s.sequence
+                ) ORDER BY sequence LIMIT ?""",
+                (context, not context, min(limit, 32)),
+            )
+        for row in rows:
             if size + row["bytes"] > byte_limit:
                 break
             reports.append(json.loads(row["payload"]))
             size += row["bytes"]
         return reports
+
+    def context_hold(self, reason: str | None) -> None:
+        with self.db:
+            if reason:
+                self.set("context_hold", diagnostic_text(reason))
+            else:
+                self.db.execute("DELETE FROM metadata WHERE key='context_hold'")
 
     def acknowledge(self, ids: list[str]) -> None:
         with self.db:
@@ -282,6 +358,7 @@ class State:
         ).fetchone()
         diagnostic = self.get("diagnostic")
         return {
+            **_held(self.db),
             "queue_count": row["count"],
             "queue_bytes": row["bytes"],
             "oldest_at": row["oldest"],
@@ -294,6 +371,29 @@ class State:
             if diagnostic is not None
             else None,
         }
+
+
+def _held(db: sqlite3.Connection) -> dict[str, Any]:
+    reason = db.execute(
+        "SELECT value FROM metadata WHERE key='context_hold'"
+    ).fetchone()
+    if not reason:
+        return {}
+    row = db.execute(
+        """SELECT COUNT(*) count, MIN(started_at) oldest FROM spool s WHERE EXISTS (
+            SELECT 1 FROM spool prior WHERE prior.assignment_id=s.assignment_id
+            AND prior.context=1 AND prior.sequence<=s.sequence
+        )"""
+    ).fetchone()
+    if not row["count"]:
+        return {}
+    return {
+        "context_hold": {
+            "count": row["count"],
+            "oldest_at": row["oldest"],
+            "reason": diagnostic_text(reason[0]),
+        }
+    }
 
 
 def inspect(directory: str | Path) -> dict[str, Any]:
@@ -320,6 +420,7 @@ def inspect(directory: str | Path) -> dict[str, Any]:
         ).fetchone()
         return {
             **metadata,
+            **_held(db),
             **dict(spool),
             **{
                 key: int(metadata.get(key, 0))

@@ -58,6 +58,7 @@ if TYPE_CHECKING:
         read_state,
     )
     from .discovery import Discovery, DiscoveryCandidate, DiscoveryChoice
+    from .output_context import ContextField, ContextValue
 
 _STATE_EXPORTS = frozenset(
     (
@@ -115,6 +116,8 @@ __all__ = [
     "Target",
     "TargetRef",
     "Urgency",
+    "ContextField",
+    "ContextValue",
     "bounded_details",
     "build_result",
     "check",
@@ -151,7 +154,9 @@ def __getattr__(name: str) -> Any:
     if name not in __all__:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module = import_module(
-        ".consumer_state"
+        ".output_context"
+        if name in {"ContextField", "ContextValue"}
+        else ".consumer_state"
         if name in _STATE_EXPORTS
         else ".discovery"
         if name in {"Discovery", "DiscoveryCandidate", "DiscoveryChoice"}

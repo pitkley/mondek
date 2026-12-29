@@ -8,9 +8,18 @@ defmodule MondekWeb.API.Response do
   def encode_reply("/api/v1/runner/control", %{"features" => _} = body) do
     encoded = Jason.encode!(body)
 
-    if byte_size(encoded) > 4_194_304,
-      do: Jason.encode!(Map.delete(body, "features")),
-      else: encoded
+    if byte_size(encoded) > 4_194_304 do
+      # Legacy admissions did not budget for the empty refresh map. Keep
+      # actual restoration requests intact when dropping optional hints.
+      body = Map.delete(body, "features")
+
+      body =
+        if body["inventory_refresh"] == %{}, do: Map.delete(body, "inventory_refresh"), else: body
+
+      Jason.encode!(body)
+    else
+      encoded
+    end
   end
 
   def encode_reply(_, body), do: Jason.encode!(body)
