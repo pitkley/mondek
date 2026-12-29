@@ -15,6 +15,20 @@ defmodule Mondek.NotificationCollectionTest do
     ResultStream
   }
 
+  @endpoint MondekWeb.Endpoint
+
+  defp assert_history(id, expected, absent) do
+    import Phoenix.ConnTest, only: [get: 2]
+    import Phoenix.LiveViewTest
+
+    for suffix <- ["", "/full"] do
+      {:ok, view, _} = live(Phoenix.ConnTest.build_conn(), "/notifications/#{id}#{suffix}")
+      selector = "[data-notification-body] [data-batch-history]"
+      for text <- expected, do: assert(has_element?(view, selector, text))
+      for text <- absent, do: refute(has_element?(view, selector, text))
+    end
+  end
+
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} = context do
@@ -487,6 +501,30 @@ defmodule Mondek.NotificationCollectionTest do
   end
 
   @tag :reboot
+  test "a held message does not inherit the later seal of its peers" do
+    {key, deadline, _} = reboot()
+    assert {:ok, 12} = collect(key)
+    incident = hd(Repo.all(Incident))
+
+    {:ok, _} =
+      reviewed_acknowledgement_fixture(incident.id, 3600, "hold", NotificationScheduler.now())
+
+    assert {:ok, _} = collect(key)
+
+    [[id]] =
+      Repo.query!(
+        "SELECT occurrence_id::text FROM notification_window_members WHERE state='held'"
+      ).rows
+
+    assert {:ok, _} = collect(key, fn -> deadline end)
+
+    assert [[1]] =
+             Repo.query!("SELECT count(*) FROM notification_windows WHERE state='sealed'").rows
+
+    assert_history(id, ["First joined", "Delivery held"], ["Window sealed", "Summary admitted"])
+  end
+
+  @tag :reboot
   test "one newly held child invalidates prepared bytes without spending" do
     {job, _} = sealed()
     incident = Repo.all(Incident) |> hd()
@@ -918,7 +956,9 @@ defmodule Mondek.NotificationCollectionTest do
     end)
 
     assert [[12]] =
-             Repo.query!("SELECT count(*) FROM notification_window_members WHERE release_pending").rows
+             Repo.query!(
+               "SELECT count(*) FROM notification_window_members WHERE release_pending AND release_reason='contention' AND window_id IS NULL AND detached_sealed_at IS NOT NULL AND detached_seal_reason='deadline'"
+             ).rows
 
     refute Repo.exists?(Attempt)
   end
@@ -959,6 +999,20 @@ defmodule Mondek.NotificationCollectionTest do
     assert :ok = perform_setup(Repo.get!(Oban.Job, id))
     assert_receive {:received, _, body}
     assert %{"direction" => "measured_recovery", "count" => 12} = Jason.decode!(body)
+
+    [[notice]] =
+      Repo.query!(
+        "SELECT occurrence_id::text FROM notification_window_members WHERE definition->>'purpose'='closure' LIMIT 1"
+      ).rows
+
+    assert %{"collection" => %{closed: %DateTime{}, closure: reason}} =
+             Mondek.Inspection.preview_notification(notice, NotificationScheduler.now())
+
+    assert is_binary(reason)
+
+    assert_history(notice, ["Incident closed", MondekWeb.EvidencePresentation.humanize(reason)], [
+      "Duplicate risk"
+    ])
   end
 
   defp recover_service(id) do
@@ -1004,6 +1058,19 @@ defmodule Mondek.NotificationCollectionTest do
                "SELECT possible_duplicate,receipt,(SELECT count(*) FROM attempts) FROM notification_bursts"
              ).rows
 
+    assert %{"collection" => %{duplicate: true, reason: "burst_fallback", receipt: "accepted"}} =
+             Mondek.Inspection.preview_notification(first.id, NotificationScheduler.now())
+
+    assert_history(
+      first.id,
+      ["Duplicate risk", "Acceptance arrived after fallback", "Returned to individual delivery"],
+      ["Individual retry backoff until"]
+    )
+
+    # A window sealed before history recording can settle after migration.
+    Repo.query!("UPDATE notification_windows SET sealed_at=NULL,seal_reason=NULL")
+    assert_history(second.id, ["Summary admitted", "Duplicate risk"], ["Window sealed"])
+
     assert {:ok, :delivered} = NotificationQualification.admit(second.id)
     assert [[1]] = Repo.query!("SELECT count(*) FROM notification_claims").rows
     assert {:ok, :ok} = NotificationQualification.finish(direct.id, :failed)
@@ -1045,6 +1112,7 @@ defmodule Mondek.NotificationCollectionTest do
 
     id = Repo.one!(from o in Occurrence, where: o.status == "retrying", limit: 1, select: o.id)
     assert {:ok, {:wait, seconds}} = NotificationQualification.admit(id)
+    assert_history(id, ["Individual retry backoff until"], ["Duplicate risk"])
     assert seconds in 895..901
     refute_receive {:received, _, _}
     assert Repo.aggregate(Attempt, :count) == 12
@@ -1871,7 +1939,6 @@ defmodule Mondek.NotificationCollectionTest do
   end
 
   @tag reboot: true, loopback: true
-  @endpoint MondekWeb.Endpoint
   test "only an oversized singleton records a warning and the original job still delivers" do
     {job, _} = sealed()
     assert {:ok, :changed} = admit_setup(job, 0, 1)
@@ -1892,6 +1959,16 @@ defmodule Mondek.NotificationCollectionTest do
                "SELECT m.oversized,c.spent,o.status FROM notification_window_members m JOIN correlation_credits c USING(occurrence_id) JOIN occurrences o ON o.id=m.occurrence_id WHERE m.job_id=$1",
                [job_id]
              ).rows
+
+    assert [[true, "oversized"]] =
+             Repo.query!(
+               "SELECT released_at IS NOT NULL, release_reason FROM notification_window_members WHERE oversized"
+             ).rows
+
+    Repo.query!(
+      "UPDATE oban_jobs SET attempted_at=scheduled_at + interval '125 milliseconds' WHERE id=$1",
+      [closer().id]
+    )
 
     assert :ok = perform_setup(closer())
     assert_receive {:received, _, body}
@@ -1917,6 +1994,23 @@ defmodule Mondek.NotificationCollectionTest do
 
       assert has_element?(view, scope <> " [data-delivery-event] li", "Routine summary")
       refute has_element?(view, scope <> " [data-batch-size-warning]")
+      history = scope <> " [data-batch-history]"
+
+      for text <- [
+            "First eligible",
+            "First joined",
+            "Window sealed",
+            "125 ms after scheduled time",
+            "Summary accepted"
+          ] do
+        assert has_element?(view, history, text)
+      end
+
+      {:ok, individual, _} = live(Phoenix.ConnTest.build_conn(), "/notifications/#{id}#{suffix}")
+      assert has_element?(individual, history, "Individual delivery · size limit exceeded")
+      refute has_element?(individual, history, "Summary admitted")
+      refute has_element?(individual, history, "Summary accepted")
+
       refute has_element?(view, scope, "SMTP relay")
 
       {:ok, owner, _} =
@@ -1928,6 +2022,17 @@ defmodule Mondek.NotificationCollectionTest do
 
     assert [[1]] =
              Repo.query!("SELECT count(*) FROM notification_window_members WHERE oversized").rows
+  end
+
+  @tag reboot: true, loopback: true
+  test "a size split that fits only one member is not an original singleton" do
+    {job, _} = sealed()
+    assert {:ok, :changed} = admit_setup(job, 0, 800)
+
+    assert [["size_split", false]] =
+             Repo.query!(
+               "SELECT release_reason,oversized FROM notification_window_members WHERE state='direct'"
+             ).rows
   end
 
   @tag reboot: true, loopback: true
@@ -1952,6 +2057,13 @@ defmodule Mondek.NotificationCollectionTest do
       end
 
     assert [] == Repo.query!("SELECT FROM notification_window_members WHERE oversized").rows
+
+    assert [[12, 1]] =
+             Repo.query!("""
+             SELECT count(*), count(DISTINCT w.id) FILTER (WHERE w.seal_reason='split')
+             FROM notification_window_members m JOIN notification_windows w ON m.window_id=w.id
+             WHERE m.first_joined_at <= w.sealed_at AND m.release_reason='burst_accepted'
+             """).rows
 
     assert List.flatten(members) ==
              Enum.map(

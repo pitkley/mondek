@@ -2073,14 +2073,46 @@ defmodule Mondek.Inspection do
   @doc "Add presentation details to one notification without changing the HTTP payload."
   def preview_notification(id, at) do
     if detail = notification_detail(id, at) do
-      oversized =
-        Repo.exists?(
-          from m in "notification_window_members",
-            where: m.occurrence_id == ^Ecto.UUID.dump!(id) and m.oversized == true
-        )
-
-      detail |> Map.put("oversized", oversized) |> preview_attempts()
+      detail |> Map.put("collection", collection_history(id)) |> preview_attempts()
     end
+  end
+
+  # A released member can still reference a window that later sent its peers.
+  # Only frozen membership establishes participation in the shared call.
+  defp collection_history(id) do
+    Repo.one(
+      from m in "notification_window_members",
+        join: i in "incidents",
+        on: i.id == m.incident_id,
+        left_join: w in "notification_windows",
+        on: w.id == m.window_id and (is_nil(m.released_at) or w.sealed_at <= m.released_at),
+        left_join: b in "notification_bursts",
+        on: b.id == m.window_id and m.frozen == true,
+        where: m.occurrence_id == ^Ecto.UUID.dump!(id),
+        select: %{
+          eligible: m.first_at,
+          deadline: m.deadline,
+          joined: m.first_joined_at,
+          state: m.state,
+          oversized: m.oversized,
+          pending: m.release_pending,
+          released: m.released_at,
+          reason: m.release_reason,
+          sealed: coalesce(w.sealed_at, m.detached_sealed_at),
+          seal_reason: coalesce(w.seal_reason, m.detached_seal_reason),
+          queued: b.queued_at,
+          picked_up: b.picked_up_at,
+          admitted: b.admitted_at,
+          receipt: b.receipt,
+          settled: b.settled_at,
+          retry_due: b.retry_at,
+          retried: b.retried_at,
+          fallback_due: b.fallback_at,
+          duplicate: b.possible_duplicate,
+          closed: type(i.closed_at, :utc_datetime_usec),
+          closure: i.closure_reason
+        }
+    )
   end
 
   @doc "Label each visible attempt by its own transport evidence, including individual retries."
