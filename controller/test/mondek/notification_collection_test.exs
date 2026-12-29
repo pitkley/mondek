@@ -960,6 +960,20 @@ defmodule Mondek.NotificationCollectionTest do
                "SELECT count(*) FROM notification_window_members WHERE release_pending AND release_reason='contention' AND window_id IS NULL AND detached_sealed_at IS NOT NULL AND detached_seal_reason='deadline'"
              ).rows
 
+    [[id, incident, key]] =
+      Repo.query!(
+        "SELECT occurrence_id::text,incident_id::text,partition_key FROM notification_window_members LIMIT 1"
+      ).rows
+
+    {:ok, _} =
+      reviewed_acknowledgement_fixture(incident, 3600, "hold", NotificationScheduler.now())
+
+    assert {:ok, _} = collect(key)
+
+    assert_history(id, ["Window sealed", "Released after contention · Delivery held"], [
+      "Summary admitted"
+    ])
+
     refute Repo.exists?(Attempt)
   end
 

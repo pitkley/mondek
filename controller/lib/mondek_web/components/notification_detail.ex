@@ -326,11 +326,16 @@ defmodule MondekWeb.NotificationDetail do
   defp outcome(%{reason: nil, admitted: at}) when not is_nil(at), do: nil
   defp outcome(%{reason: nil, state: state}), do: EvidencePresentation.humanize(state)
 
+  defp outcome(%{reason: "contention", state: state})
+       when state in ["held", "blocked", "ended"] do
+    "Released after contention · " <> outcome(%{reason: state})
+  end
+
   defp outcome(h) do
     Map.get(
       %{
         "size_split" => "Individual delivery · two messages could not fit",
-        "singleton" => "Individual delivery · only one message",
+        "singleton" => "Individual delivery · only one message remained",
         "oversized" => "Individual delivery · size limit exceeded",
         "template" => "Individual delivery · summary could not be rendered",
         "contention" => "Released after contention",
