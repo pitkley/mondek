@@ -675,3 +675,32 @@ The accepted restart limits still permit substantial individual traffic. Across 
 At `2fed20e`, a healthy backlog of 1,000 Routine messages routed to two destinations produced 200 summaries of ten members each. There were no missed joins, individual fallbacks or contention releases. The slower destination’s Immediate p95 was 173.6 ms against a 250 ms target. The profile installs policy directly. The [cutover guide](NOTIFICATION-CUTOVER.md#turn-routine-batching-on-or-off) covers the separate review and apply steps for live opt-in.
 
 A separate packaged rehearsal at `7bd4dc1` used the demo runner, production workers and a recording webhook through a loopback relay. HTTP preview and apply enabled a 12-second window for readiness and backlog on one host. The receiver recorded one two-member failure summary. A second preview and apply removed batching while both recoveries were waiting. They drained in one recovery summary and the next readiness failure arrived individually. All five occurrences reached delivered status. This was a one-off local rehearsal.
+
+## Source urgency at the inventory limit
+
+The [urgency profile](../controller/profiles/notification_urgency_test.exs) exercised 4,999 outputs and one runner scope on Apple silicon with PostgreSQL 18 in Docker, using controller code from `95f0110` (0.0.20) and `19d6191`. Two recipients mapped the same source. The 4,996 synthetic checks each had a 16-field numeric schema and one output. Plain checks omitted timing. Declared checks requested Routine WARN with an Immediate CRIT output exception. Pending checks still had Immediate WARN authorized while awaiting the Routine change.
+
+Times in milliseconds show median wall time / median Ecto query time summed within the operation. The gate column shows median / maximum elapsed time from the exclusive advisory lock response through commit. Apply includes review-token revalidation and the live revision change. Scan runs the routing health worker. Shared capture records one shared WARN with the indicated number of sustained contributors and persists the staging job in the same transaction. Each cell covers seven warm samples after one discarded run. Manual Oban mode keeps receivers idle.
+
+| Inventory | Scan | Apply | Gate | Shared 1 | Shared 50 | Shared 500 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.0.20 | 81.3 / 23.5 | 142.9 / 51.8 | 40.4 / 49.0 | 5.8 / 4.3 | 9.2 / 7.2 | 48.5 / 38.7 |
+| Candidate, plain | 97.2 / 40.1 | 175.5 / 79.8 | 61.5 / 76.4 | 7.1 / 5.5 | 14.3 / 11.4 | 77.1 / 62.8 |
+| Candidate, declared | 141.0 / 60.9 | 242.4 / 129.7 | 97.6 / 112.1 | 18.3 / 13.8 | 17.5 / 13.6 | 72.0 / 58.8 |
+| Candidate, pending | 189.4 / 105.7 | 311.7 / 186.5 | 131.6 / 204.5 | 11.6 / 8.9 | 11.6 / 9.4 | 67.7 / 55.4 |
+
+The generation checks added database work. The scans stayed well within the ten-second scheduling interval and the exclusive gate stayed well within the 1.9-second transaction timeout. Keep the generation joins for now. Query counts stayed at 24 for scans, 46 for applies and 16 for shared capture across all sizes. Large shared events still read and encode more evidence. Local runs overlapped other tests and did not measure production contention or sustained ingest throughput.
+
+Run in the development shell with an isolated Compose project and an unused port. The test truncates fixture tables. Copy the profile into a separate 0.0.20 source tree with dependencies installed and run only `plain` there with `MONDEK_TEST_DATABASE=mondek_urgency_baseline`. Run the following in the candidate checkout. Each `MEASURE` line carries a JSON sample.
+
+```sh
+export PGPORT=55437 MIX_ENV=test MONDEK_TEST_DATABASE=mondek_urgency_profile
+docker compose -p mondek-urgency-profile up -d --wait postgres
+(
+  cd controller
+  for mode in plain declared pending; do
+    PROFILE_URGENCY=$mode mix test profiles/notification_urgency_test.exs || exit 1
+  done
+)
+docker compose -p mondek-urgency-profile down --volumes
+```
