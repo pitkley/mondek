@@ -36,8 +36,10 @@ defmodule NotificationIngestion do
     %{
       requests: length(samples),
       errors: Enum.count(samples, &(not is_nil(&1.error))),
-      p95_latency_ms: p95(samples, :latency_ms),
-      p95_checkout_ms: p95(samples, :checkout_ms),
+      p50_latency_ms: percentile(samples, :latency_ms, 0.50),
+      max_latency_ms: percentile(samples, :latency_ms, 1.0),
+      p95_latency_ms: percentile(samples, :latency_ms, 0.95),
+      p95_checkout_ms: percentile(samples, :checkout_ms, 0.95),
       samples: samples
     }
   end
@@ -128,15 +130,19 @@ defmodule NotificationIngestion do
     Process.delete(:loss_lock)
     Process.delete(:activation_ns)
     Process.delete(__MODULE__)
-    {us, error} = :timer.tc(fn -> ingest(envelope) end)
+    started_us = System.monotonic_time(:microsecond)
+    error = ingest(envelope)
+    finished_us = System.monotonic_time(:microsecond)
     wait = Process.delete(__MODULE__)
     loss = Process.delete(:loss_lock)
 
     %{
       started_at: now,
+      started_us: started_us,
+      finished_us: finished_us,
       loss_lock_ms: if(loss, do: System.convert_time_unit(loss, :native, :microsecond) / 1000),
       activation_ms: (Process.delete(:activation_ns) || 0) / 1_000_000,
-      latency_ms: us / 1000,
+      latency_ms: (finished_us - started_us) / 1000,
       checkout_ms: if(wait, do: System.convert_time_unit(wait, :native, :nanosecond) / 1_000_000),
       error:
         error || if(is_nil(wait), do: "missing_checkout") ||
@@ -156,9 +162,9 @@ defmodule NotificationIngestion do
     :exit, _ -> "ingest_exit"
   end
 
-  defp p95(samples, key) do
+  defp percentile(samples, key, rank) do
     values = for sample <- samples, value = sample[key], do: value
-    if values != [], do: Enum.at(Enum.sort(values), ceil(length(values) * 0.95) - 1)
+    if values != [], do: Enum.at(Enum.sort(values), ceil(length(values) * rank) - 1)
   end
 
   defp register!(runner) do
