@@ -22,7 +22,7 @@ Manual retry requires a reason and reuses the original immutable notification an
 
 ### Routine summary delivery
 
-During the batching preview, open the notification panel or full page to inspect each attempt. **Routine summary** means the attempt was included in a shared call. Event history identifies these attempts with `via: "burst"`. A later individual retry has its own result. A webhook acceptance without a recorded HTTP status is shown as **Accepted**. Email attempts identify the SMTP relay.
+For [opt-in Routine batching](NOTIFICATION-PROJECT.md#routine-batching), open the notification panel or full page to inspect each attempt. **Routine summary** means the attempt was included in a shared call. Event history identifies these attempts with `via: "burst"`. A later individual retry has its own result. A webhook acceptance without a recorded HTTP status is shown as **Accepted**. Email attempts identify the SMTP relay.
 
 **Routine batching history** appears on the notification panel and full page for retained collection members. Compare first eligibility and the planned collection deadline with the actual join and seal. A window can fill early or split to fit a destination. A message that leaves before sealing does not inherit its peers’ later delivery results. The attempt list shows which calls actually started.
 
@@ -30,7 +30,7 @@ Job pickup shows elapsed time from the scheduled time of the execution that admi
 
 After a controller crash, messages can arrive individually if Mondek cannot safely finish grouping them in time. Existing delivery limits still apply. After a failed or unconfirmed summary, check the collection outcome and individual attempts separately. A remaining backoff sets a lower bound on retry timing. Delivery controls can delay it further. Late acceptance can arrive after fallback started. A duplicate warning applies to the summary as a whole and does not prove that this message was delivered twice. Incident closure describes the monitored condition and does not confirm delivery of a recovery.
 
-A **Batching warning** means that even a summary containing only this message exceeded a size limit. Mondek selected individual delivery using the original job. Check the delivery status for the outcome. Ordinary single messages and successful splits do not trigger this warning. The warning stays on the message and sends no separate operator alert. Live batching remains disabled.
+A **Batching warning** means that even a summary containing only this message exceeded a size limit. Mondek selected individual delivery using the original job. Check the delivery status for the outcome. Ordinary single messages and successful splits do not trigger this warning. The warning stays on the message and sends no separate operator alert.
 
 ## Flapping settings
 

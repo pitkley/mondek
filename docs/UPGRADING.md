@@ -48,7 +48,7 @@ Back up PostgreSQL and stop older controllers and workers before upgrading. Pack
 
 ## Routine notification receipts
 
-Migration `20261230010000` extends the isolated Routine batching tables with a second call identity, receiver delay, duplicate indicator and bounded cleanup index. Existing links remain call one. Stop old workers before applying migrations. Restore a matching database backup for binary rollback once a second call has been recorded. The migration does not enable live batching or send notifications.
+Migration `20261230010000` extends the Routine batching tables with a second call identity, receiver delay, duplicate indicator and bounded cleanup index. Existing links remain call one. Stop old workers before applying migrations. Restore a matching database backup for binary rollback once a second call has been recorded. The migration does not enable live batching or send notifications.
 
 ## Controller readiness
 
@@ -260,7 +260,7 @@ The [flapping history migration](RETENTION.md#flapping) adds a partial index and
 
 ## Routine collection after 0.0.19
 
-Startup migration `20261228010000` adds provisional windows, members, change markers and an occurrence dirty index. Allow for an index scan on large occurrence histories. Existing occurrences have a null collection revision and no membership. No existing delivery is rescheduled. Back up PostgreSQL and the matching destination configuration before upgrading. Keep live manifests free of batch options during this preview stage. A previous binary cannot read a stored comparison manifest with these new fields. Restore the matching backup for a binary downgrade.
+Startup migration `20261228010000` adds provisional windows, members, change markers and an occurrence dirty index. Allow for an index scan on large occurrence histories. Existing occurrences have a null collection revision and no membership. No existing delivery is rescheduled. Back up PostgreSQL and the matching destination configuration before upgrading. To enable [Routine batching](NOTIFICATION-PROJECT.md#routine-batching), preview and apply an updated project after upgrading. A previous binary cannot read a manifest with these new fields. Restore the matching backup for a binary downgrade.
 
 Migration `20261229010000` adds dispatch claims, closer bindings, immutable burst bodies and per-attempt links. It scans outstanding reservations and delivering attempts to seed existing claims. Allow time for this step before starting workers. Monitoring-loss messages remain independent. Stop all previous workers before migrating. Do not roll back a database with unsettled bursts or downgrade a controller while it owns a receipt.
 
