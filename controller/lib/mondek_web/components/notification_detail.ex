@@ -58,6 +58,13 @@ defmodule MondekWeb.NotificationDetail do
                 {NotificationComponents.notification_explanation(@notice)}
               </td>
             </tr>
+            <tr :if={@inspection["oversized"]} data-batch-size-warning>
+              <th scope="row">Batching warning</th>
+              <td>
+                This message exceeded the destination’s size limit for Routine summaries.
+                Mondek selected individual delivery.
+              </td>
+            </tr>
             <% flap = get_in(@notice, ["payload", "flapping"]) %>
             <tr :if={flap}>
               <th scope="row">Flapping</th>

@@ -72,7 +72,7 @@ defmodule MondekWeb.InvestigationEntity do
   end
 
   def refresh(%{identity: {"notification", id}} = state, now, _filters),
-    do: %{state | data: Mondek.Inspection.notification_detail(id, now)}
+    do: %{state | data: Mondek.Inspection.preview_notification(id, now)}
 
   def refresh(%{identity: {"result", id}} = state, now, _filters),
     do: %{state | data: PreviewResult.load(id, now)}
