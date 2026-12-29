@@ -374,6 +374,7 @@ async def capture_worker(
     }
 
 
+VERIFICATION_PENDING = "verification pending"
 URGENCY_FEATURE = "notification_urgency_v1"
 
 
@@ -493,11 +494,14 @@ class Runner:
             self.blocked_revisions[assignment["source_revision"]]
             for assignment in self.active.values()
             if assignment.get("source_revision") in self.blocked_revisions
+            and self.blocked_revisions[assignment["source_revision"]]
+            != VERIFICATION_PENDING
         ]
         if blocked:
             diagnostic = status.get("diagnostic")
+            noun = "check" if len(blocked) == 1 else "checks"
             message = (
-                f"Collection stopped for {len(blocked)} checks "
+                f"Collection stopped for {len(blocked)} {noun} "
                 "blocked by saved snapshot verification: "
                 f"{blocked[0]}"
             )
@@ -865,7 +869,12 @@ class Runner:
                 f"{type(error).__name__}: {error}"
             )
         status = error.code if isinstance(error, ControllerHTTPError) else None
-        if status in (403, 404) and self.urgency_supported:
+        if (
+            isinstance(error, ValueError)
+            and str(error) == "outgoing request exceeds payload cap"
+        ):
+            message = "Reduce the inventory to fit the 4 MiB request limit."
+        elif status == 403 or (status == 404 and self.urgency_supported):
             message = (
                 f"HTTP {status}. Check gateway grants for "
                 "/api/v1/runner/inventory/urgency-v1."
@@ -1197,7 +1206,7 @@ class Runner:
         # Verify saved revisions separately so neither discovery nor control can
         # delay compatible offline collection or release an incompatible revision.
         self.blocked_revisions = {
-            assignment["source_revision"]: "verification pending"
+            assignment["source_revision"]: VERIFICATION_PENDING
             for assignment in self.active.values()
             if assignment["kind"] == "python"
         }
