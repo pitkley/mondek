@@ -704,3 +704,9 @@ docker compose -p mondek-urgency-profile up -d --wait postgres
 )
 docker compose -p mondek-urgency-profile down --volumes
 ```
+
+## Output evidence expiry
+
+A local PostgreSQL rehearsal seeded 500 contributions to one shared failure and expired them together. The scan took about 157 ms and 17 repository query events, excluding seeding. The regression test requires fewer than 30 queries, a single cursor revision and no outbound occurrence. In three idle controller probes, evidence due 100 ms after the startup scan was recorded 907–933 ms after its deadline and visible after 920–950 ms with 20 ms polling. These are local samples with a one-second scan interval. Contention and backlog can delay recording. Reads still treat the evidence as unknown at equality.
+
+One expiry transaction can hold up to 512 assignment locks and their condition stripes. The concurrent admission test checks correctness. Its effect on report latency remains unmeasured. Include simultaneous mass expiry and report ingestion in the Phase 4d capacity rehearsal before choosing rollout limits or changing the scan size.

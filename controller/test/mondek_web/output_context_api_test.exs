@@ -96,6 +96,39 @@ defmodule MondekWeb.OutputContextAPITest do
     assert Repo.aggregate(Assignment, :count) == 0
   end
 
+  test "only authorized cutover fences current evidence, even across replay", ctx do
+    {a, r} = authorized(ctx)
+    source = DateTime.utc_now()
+    time = DateTime.to_iso8601(source)
+
+    r =
+      %{r | "started_at" => time, "evaluated_at" => time}
+      |> put_in(["results", Access.at(0), "source_at"], time)
+      |> put_in(
+        ["results", Access.at(0), "context", "restore_point", "valid_until"],
+        DateTime.to_iso8601(DateTime.add(source, 60))
+      )
+
+    assert [%{"disposition" => "current"}] = upload(ctx, [r])
+    row = Repo.one!(Mondek.ContextEvidence)
+    assert row.value == "verified"
+    assert row.expires_at == DateTime.add(source, 12)
+    request(@inventory, %{ctx.plain | "inventory_revision" => 2})
+    assert [%{"disposition" => "duplicate"}] = upload(ctx, [r])
+    assert Repo.one!(Mondek.ContextEvidence) == row
+    prepared = %{ctx.control | "prepared" => %{a["id"] => 2}}
+    assert request(@control, prepared)["authorized"] == prepared["prepared"]
+    refute Repo.one(Mondek.ContextEvidence)
+
+    assert [%{"disposition" => "historical"}] =
+             upload(ctx, [%{r | "id" => Ecto.UUID.generate(), "sequence" => 8}])
+
+    refute Repo.one(Mondek.ContextEvidence)
+
+    assert [["measurement"], ["invalidated"]] =
+             Repo.query!("SELECT kind FROM output_context_transitions ORDER BY id").rows
+  end
+
   test "stored generation validates each result before replay even after evidence expires", ctx do
     {a, r} = authorized(ctx)
     assert [%{"disposition" => "rejected"}] = upload(ctx, [r], @observations)

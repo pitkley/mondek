@@ -22,14 +22,54 @@ defmodule Mondek.NotificationReviewInventory do
   @limit 5000
   @work_page 10
 
-  def read(page) do
+  def read(page, context_page \\ nil) do
     Mondek.Investigation.read(fn ->
       at = Monitoring.now()
 
       unless Mondek.NotificationActivation.current?(),
         do: Repo.rollback(:stale_notification_config)
 
-      Map.put(boundary(true), :work, work(page, at))
+      boundary(true)
+      |> Map.put(:work, work(page, at))
+      |> include_context(context_page)
+    end)
+  end
+
+  # Only the operator's visible page needs expiry data. Keep volatile values
+  # out of the signed policy boundary, capacity checks and receiver actions.
+  defp include_context(inventory, nil), do: inventory
+
+  defp include_context(inventory, page) do
+    ids =
+      for %{id: "output:" <> id} <- Mondek.NotificationRoutingPreview.page(inventory.scopes, page),
+          do: id
+
+    rows = Mondek.ContextEvidence.current(ids, Mondek.ContextEvidence.now!())
+    by_output = Enum.group_by(rows, &{"output:" <> &1.stream_id, &1.generation})
+
+    update_in(inventory.scopes, fn scopes ->
+      Enum.map(scopes, fn scope ->
+        key = {scope.id, get_in(scope, [:source_urgency, :authorized_generation])}
+
+        case by_output[key] do
+          nil ->
+            scope
+
+          fields ->
+            details =
+              fields
+              |> Enum.sort_by(& &1.key)
+              |> Enum.map(fn field ->
+                %{
+                  key: field.key,
+                  status: if(field.value, do: "current", else: "unknown"),
+                  expires_at: if(field.value, do: field.expires_at)
+                }
+              end)
+
+            Map.put(scope, :context_validity, details)
+        end
+      end)
     end)
   end
 

@@ -14,6 +14,8 @@ The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATIO
 
 Back up PostgreSQL and each stopped runner state directory together before upgrading. Controller startup migration `20270105010000` adds an assignment admission marker, initially false. Existing raw fields do not authorize context. Upgrade controllers and [gateway routes](CONTROLLER-AUTH.md) first, then runners, then enable [output declarations](../runner/README.md#optional-output-context). No provider calls or notification changes are enabled.
 
+Controller startup migrations `20270106010000` and `20270106020000` add empty current evidence, transition history and reassessment tables. No historical observations are replayed. Only new current measurements establish evidence. Stop older writers before enabling context so every measurement follows the same expiry rules.
+
 Opening a runner journal upgrades its SQLite schema even for ordinary checks. **A 0.0.21 runner cannot reopen the upgraded journal.** The error `cannot modify inflight because it is a view` protects queued reports. Do not remove the view or clear the spool. Resume with the newer runner or restore compatible stopped state and matching database from backup. Preserve newer evidence and reconcile the gap before resuming. Refused context uploads retain their original identity until accepted or evicted. Check held counts, age and dropped reports before and after cutover.
 
 ## Source urgency after 0.0.20

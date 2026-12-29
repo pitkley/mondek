@@ -14284,6 +14284,35 @@
                               }
                             ]
                           },
+                          "context_validity": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "expires_at": {
+                                  "format": "date-time",
+                                  "nullable": true,
+                                  "type": "string"
+                                },
+                                "key": {
+                                  "type": "string"
+                                },
+                                "status": {
+                                  "enum": [
+                                    "current",
+                                    "unknown"
+                                  ],
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "key",
+                                "status",
+                                "expires_at"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
                           "excluded_recipients": {
                             "items": {
                               "type": "string"

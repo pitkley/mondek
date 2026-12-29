@@ -15,6 +15,8 @@ defmodule Mondek.Monitoring do
     Attempt,
     Control,
     ResultStream,
+    ContextEvidence,
+    ContextReassessment,
     Conditions
   }
 
@@ -110,6 +112,7 @@ defmodule Mondek.Monitoring do
         options \\ []
       ) do
     lock_condition_streams!([assignment.id])
+    invalidate_context!([stream.id])
     groups = Conditions.retire_contributions!([stream.id], closure_reason, at)
 
     incidents =
@@ -178,6 +181,7 @@ defmodule Mondek.Monitoring do
   defp retire_locked_assignment!(a, reason, kind, actor, at, options) do
     lock_condition_streams!([a.id])
     stream_ids = Repo.all(from s in ResultStream, where: s.assignment_id == ^a.id, select: s.id)
+    invalidate_context!(stream_ids)
     groups = Conditions.retire_contributions!(stream_ids, kind, at)
 
     incidents =
@@ -626,6 +630,8 @@ defmodule Mondek.Monitoring do
           context_capable =
             is_list(params["features"]) and Mondek.OutputContext.feature() in params["features"]
 
+          invalidate_replaced_context!(assignments, params["prepared"] || %{}, context_capable)
+
           restricted =
             if context_capable, do: MapSet.new(), else: context_authorizations(assignments)
 
@@ -685,6 +691,34 @@ defmodule Mondek.Monitoring do
 
   # Assignment fields describe desired state. During cutover the authorized
   # generation can still have a different transport contract.
+  defp invalidate_replaced_context!(assignments, prepared, capable) do
+    ids =
+      for a <- assignments,
+          a.authorized_generation != nil,
+          a.authorized_generation != a.desired_generation,
+          prepared[a.id] == a.desired_generation,
+          capable or not a.context_admitted,
+          do: a.id
+
+    if ids != [] do
+      lock_condition_streams!(ids)
+
+      streams =
+        Repo.all(
+          from s in ResultStream,
+            where: s.assignment_id in ^ids and is_nil(s.retired_at),
+            select: s.id
+        )
+
+      invalidate_context!(streams)
+    end
+  end
+
+  defp invalidate_context!(ids) do
+    now = ContextEvidence.now!()
+    ContextEvidence.invalidate!(ids, now) |> ContextReassessment.record!(now)
+  end
+
   defp context_authorizations(assignments) do
     {pending, current} =
       assignments
@@ -890,6 +924,16 @@ defmodule Mondek.Monitoring do
   end
 
   defp reduce(a, o, at, streams, configuration) do
+    # Owner locks are held. Consume effective deadlines before this observation
+    # can close an incident or replace the supporting evidence.
+    if configuration.definition["context_admitted"] == true do
+      now = ContextEvidence.now!()
+      freshness = configuration.definition["context_freshness_seconds"] || a.freshness_seconds
+
+      ContextEvidence.observe_all!(streams, o, configuration.definition, freshness, now)
+      |> ContextReassessment.record!(now)
+    end
+
     groups =
       for stream <- streams do
         result = Enum.find(o.payload["results"], &(&1["key"] == stream.result_key))
@@ -1414,7 +1458,7 @@ defmodule Mondek.Monitoring do
         definition =
           definition
           |> Map.drop(
-            ~w(environment environment_label configuration_origin context_admitted urgency_admitted urgency)
+            ~w(environment environment_label configuration_origin context_admitted context_freshness_seconds urgency_admitted urgency)
           )
           |> Map.replace_lazy("outputs", fn outputs ->
             outputs

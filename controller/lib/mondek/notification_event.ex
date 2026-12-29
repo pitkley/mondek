@@ -208,6 +208,10 @@ defmodule Mondek.NotificationEvent do
           AND NOT EXISTS (SELECT FROM occurrences o WHERE o.projection IS NOT NULL AND o.projection->>'event'=e.id::text)
           AND NOT EXISTS (SELECT FROM notification_condition_heads h JOIN condition_incidents i ON i.id=h.owner_id
             WHERE h.event_id=e.id AND i.status='open')
+          AND NOT EXISTS (SELECT FROM context_reassessments r WHERE r.event_id=e.id AND
+            ((r.kind='individual' AND EXISTS (SELECT FROM incidents i WHERE i.id=r.episode_id AND i.status='open'))
+            OR (r.kind='condition' AND EXISTS (SELECT FROM condition_facts f
+              WHERE f.condition_incident_id=r.episode_id AND f.id::text=r.scope AND f.ended_at IS NULL))))
           AND NOT EXISTS (SELECT FROM notification_decision_work w WHERE w.event_id=e.id AND w.due_at IS NOT NULL)
           AND NOT EXISTS (SELECT FROM notification_event_facts f
             JOIN notification_event_messages m ON m.fact_id=f.id WHERE f.event_id=e.id)

@@ -13,6 +13,7 @@ defmodule Mondek.NotificationEvidence do
     ConditionFact,
     ConditionIncident,
     Configuration,
+    ContextEvidence,
     Incident,
     MonitoringIncident,
     NotificationDecision,
@@ -31,7 +32,11 @@ defmodule Mondek.NotificationEvidence do
       Map.put(snapshot(kind, owner, ids, outcomes, transition), :event_id, Ecto.UUID.load!(event))
 
     {evidence, members} =
-      if kind == "condition", do: cycles(owner, revision, evidence), else: {evidence, nil}
+      case kind do
+        "condition" -> cycles(owner, revision, evidence)
+        "individual" -> {pin_individual(evidence, revision), nil}
+        _ -> {evidence, nil}
+      end
 
     Repo.query!(
       """
@@ -40,6 +45,8 @@ defmodule Mondek.NotificationEvidence do
       """,
       [event, kind, Ecto.UUID.dump!(owner), revision, evidence]
     )
+
+    Mondek.ContextReassessment.pin!(kind, owner, evidence)
 
     if members do
       Repo.query!(
@@ -103,7 +110,49 @@ defmodule Mondek.NotificationEvidence do
         {recipient, if(continuing, do: previous[recipient], else: evidence.event_id)}
       end)
 
-    {Map.put(evidence, :cycles, cycles), members}
+    {Map.put(pin_grants(evidence, visible), :cycles, cycles), members}
+  end
+
+  # Existing immutable policy revisions freeze mappings. Also freeze the effect
+  # of mutable restrictions, so cancelling a denial cannot widen old evidence.
+  defp pin_individual(%{facts: [%{supporters: [supporter | _]}]} = evidence, revision) do
+    if supporter.context_fingerprint do
+      project = Mondek.NotificationPolicyCache.capture_project!(revision)
+      recipients = NotificationDecision.recipients(project, supporter.selector)
+      denied = NotificationRestrictions.by_scope(MapSet.to_list(recipients))
+      scope = NotificationRestrictions.scope_key(supporter.id, supporter.selector)
+      excluded = Map.get(denied, "*", []) ++ Map.get(denied, scope, [])
+      pin_grants(evidence, for(r <- recipients, r not in excluded, do: {r, supporter.id}))
+    else
+      evidence
+    end
+  end
+
+  defp pin_grants(evidence, visible) do
+    if Enum.any?(evidence.facts, fn f -> Enum.any?(f.supporters, & &1.context_fingerprint) end) do
+      grants = Enum.group_by(visible, &elem(&1, 1), &elem(&1, 0))
+      Map.put(evidence, :context_grants, Map.new(grants, fn {id, rs} -> {id, Enum.sort(rs)} end))
+    else
+      evidence
+    end
+  end
+
+  # Select only the admitted schema for this output, even for large shared
+  # incidents. Do not retain source-defined fields in the frozen route input.
+  defmacrop context_schema(definition, key) do
+    quote do
+      fragment(
+        """
+        CASE WHEN ?->'context_admitted' = 'true'::jsonb THEN
+          (SELECT output->'context' FROM jsonb_array_elements(?->'outputs') AS output
+           WHERE output->>'key' = ?)
+        END
+        """,
+        unquote(definition),
+        unquote(definition),
+        unquote(key)
+      )
+    end
   end
 
   defp snapshot("individual", stream, ids, outcomes, transition) do
@@ -126,7 +175,7 @@ defmodule Mondek.NotificationEvidence do
     source = Enum.find(ids, &String.starts_with?(&1, "observation:"))
     "observation:" <> observation = source
 
-    {s, a, declarations} =
+    {s, a, declarations, generation, schema} =
       Repo.one!(
         from s in ResultStream,
           join: a in Assignment,
@@ -136,7 +185,9 @@ defmodule Mondek.NotificationEvidence do
           left_join: c in Configuration,
           on: c.assignment_id == s.assignment_id and c.generation == o.generation,
           where: s.id == ^stream,
-          select: {s, a, Mondek.NotificationUrgency.declarations(c.definition, s.result_key)}
+          select:
+            {s, a, Mondek.NotificationUrgency.declarations(c.definition, s.result_key),
+             c.generation, context_schema(c.definition, s.result_key)}
       )
 
     # The reducer's transition is independent of every legacy recipient's
@@ -181,7 +232,7 @@ defmodule Mondek.NotificationEvidence do
 
     severity = payload["health"]
     impacts = Enum.map(payload["impacts"] || [], & &1["key"])
-    supporter = support(s, a, declarations, payload["incident_id"])
+    supporter = support(s, a, declarations, payload["incident_id"], generation, schema)
     # These are variants of the same observation, not independent messages.
     supporters = for impact <- [nil | impacts], do: Map.put(supporter, :impact_key, impact)
 
@@ -228,8 +279,15 @@ defmodule Mondek.NotificationEvidence do
                 ),
           where: i.condition_incident_id == ^id and i.status == "open",
           order_by: i.id,
-          select: {i, s, a, Mondek.NotificationUrgency.declarations(c.definition, s.result_key)}
+          select:
+            {i, s, a, Mondek.NotificationUrgency.declarations(c.definition, s.result_key),
+             c.generation, context_schema(c.definition, s.result_key)}
       )
+
+    members =
+      for {i, s, a, declarations, generation, schema} <- members do
+        {i, Map.put(support(s, a, declarations, i.id, generation, schema), :severity, i.health)}
+      end
 
     active =
       Repo.all(
@@ -241,9 +299,7 @@ defmodule Mondek.NotificationEvidence do
     facts =
       for fact <- active do
         supporters =
-          for {i, s, a, declarations} <- members, supports?(i, fact) do
-            Map.put(support(s, a, declarations, i.id), :severity, i.health)
-          end
+          for {i, supporter} <- members, supports?(i, fact), do: supporter
 
         %{
           id: fact.id,
@@ -280,10 +336,15 @@ defmodule Mondek.NotificationEvidence do
     }
   end
 
-  defp support(s, a, declarations, incident) do
+  defp support(s, a, declarations, incident, generation, schema) do
     %{
       id: "output:" <> s.id,
       declarations: declarations,
+      context_generation: a.authorized_generation,
+      context_fingerprint:
+        if(is_map(schema) and generation == a.authorized_generation,
+          do: ContextEvidence.fingerprint(schema)
+        ),
       incident_id: incident,
       selector:
         NotificationReviewInventory.health_selector(

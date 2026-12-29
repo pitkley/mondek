@@ -130,6 +130,13 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
 
     row =
       S.record(%{
+        context_validity:
+          S.array(
+            S.record(
+              %{key: S.string(), status: S.enum(~w(current unknown)), expires_at: S.time()},
+              [:key, :status, :expires_at]
+            )
+          ),
         source_urgency:
           S.record(
             %{
