@@ -1396,11 +1396,11 @@ Copyright (c) 2016 Plataformatec.
   limitations under the License.
 ```
 
-## hex:mint 1.12.0
+## hex:mint 1.12.2
 
 License: (Apache-2.0). Scope: controller.
 
-Source: https://repo.hex.pm/tarballs/mint-1.12.0.tar (sha256:47e7d193c3a687943b0b6afcca8216a05d06c2ec39e194322fd299c10ab7e686)
+Source: https://repo.hex.pm/tarballs/mint-1.12.2.tar (sha256:5f8503d1e094e7b0c357f095e81ca33241c1c69865f4d130bc231c126e4e5789)
 
 ### LICENSE.txt
 

@@ -314,11 +314,11 @@
       "scope": "controller",
       "sources": [
         {
-          "integrity": "sha256:47e7d193c3a687943b0b6afcca8216a05d06c2ec39e194322fd299c10ab7e686",
-          "url": "https://repo.hex.pm/tarballs/mint-1.12.0.tar"
+          "integrity": "sha256:5f8503d1e094e7b0c357f095e81ca33241c1c69865f4d130bc231c126e4e5789",
+          "url": "https://repo.hex.pm/tarballs/mint-1.12.2.tar"
         }
       ],
-      "version": "1.12.0"
+      "version": "1.12.2"
     },
     {
       "ecosystem": "hex",
