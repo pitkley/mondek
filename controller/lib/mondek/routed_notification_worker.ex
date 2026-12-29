@@ -35,7 +35,7 @@ defmodule Mondek.RoutedNotificationWorker do
     row = Repo.get!(Occurrence, id)
     class = NotificationQueues.delivery_class(row)
 
-    case NotificationTransactions.transaction(class, fn ->
+    case admit_with_retry(class, fn ->
            NotificationQualification.admit_monitoring(job)
          end) do
       {:ok, {:ok, %{encoded: encoded, id: group, member: member}}} ->
@@ -139,7 +139,7 @@ defmodule Mondek.RoutedNotificationWorker do
       NotificationQualification.admit_routed(current.id, job)
     end
 
-    case admit_direct(class, admit) do
+    case admit_with_retry(class, admit) do
       {:ok, {:ok, {message, attempt, bytes}}} ->
         result = NotificationDelivery.deliver_projection(message, bytes)
 
@@ -177,9 +177,10 @@ defmodule Mondek.RoutedNotificationWorker do
     end
   end
 
-  # Sibling pages can briefly contend for the same assignment. Retry only
+  # Sibling pages can briefly contend for an assignment or loss owner.
+  # Recompute the entire admission (including monitoring membership) only
   # after rollback and permit release, before any transport or receipt work.
-  defp admit_direct(class, admit) do
+  defp admit_with_retry(class, admit) do
     case NotificationTransactions.transaction(class, admit) do
       {:error, :notification_lock_timeout} when class == :immediate ->
         :telemetry.execute([:mondek, :notification, :immediate_retry], %{count: 1}, %{})

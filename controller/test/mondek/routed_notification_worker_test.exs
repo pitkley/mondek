@@ -468,6 +468,174 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     leader
   end
 
+  defp sibling_outage(ctx) do
+    runner = control()["installation_id"]
+
+    extra = %{
+      "id" => "runner-support",
+      "recipient" => "support",
+      "match" => %{"kind" => "runner", "runner_id" => runner}
+    }
+
+    override = %{
+      "id" => "page",
+      "priority" => 1,
+      "runner_id" => runner,
+      "recipient" => "ops",
+      "loss" => "immediate"
+    }
+
+    route = %{
+      "id" => "urgent-ops",
+      "priority" => 1,
+      "recipient" => "ops",
+      "match" => %{"kind" => "runner", "urgency" => "immediate"},
+      "destinations" => ["a"]
+    }
+
+    manifest =
+      ctx.manifest
+      |> Map.put("loss_overrides", [override])
+      |> Map.update!("mappings", &[extra | &1])
+      |> Map.update!("routes", &[route | &1])
+
+    {:ok, %{valid: true} = preview} = NotificationProjectPreview.review(%{"manifest" => manifest})
+    activate(%{ctx | manifest: manifest, token: preview.review_token})
+    assert {:ok, _} = Mondek.MonitoringLoss.reconcile(at())
+    assert {:ok, _} = Mondek.MonitoringLoss.reconcile(DateTime.add(at(), 86400))
+    {[page], [routine]} = Enum.split_with(stage(), &(&1.queue =~ "immediate"))
+    assert page.args["monitoring_event"] == routine.args["monitoring_event"]
+    ref = make_ref()
+
+    :ok =
+      :telemetry.attach_many(
+        ref,
+        [[:mondek, :monitoring_dispatch, :admission], [:mondek, :notification, :immediate_retry]],
+        &__MODULE__.observe_loss/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(ref) end)
+    {page, routine}
+  end
+
+  def observe_loss(event, _, _, owner) do
+    if List.last(event) == :immediate_retry or Process.delete(:hold_loss) == true do
+      send(owner, {List.last(event), self(), Repo.in_transaction?()})
+
+      receive do
+        :resume -> :ok
+      after
+        3000 -> :timeout
+      end
+    end
+  end
+
+  test "an Immediate outage retries once after sibling admission releases the runner", ctx do
+    {page, routine} = sibling_outage(ctx)
+
+    first =
+      Task.async(fn ->
+        Process.put(:hold_loss, true)
+        RoutedNotificationWorker.perform(routine)
+      end)
+
+    assert_receive {:admission, _, true}, 2000
+    second = Task.async(fn -> RoutedNotificationWorker.perform(page) end)
+    assert_receive {:immediate_retry, pid, false}, 2000
+    assert Repo.aggregate(Attempt, :count) == 0
+    send(first.pid, :resume)
+    assert Task.await(first) == {:snooze, 30}
+    send(pid, :resume)
+    assert Task.await(second) == :ok
+
+    for path <- ["/b", "/a"] do
+      assert_received {:request, _, ^path, %{"count" => 3}, _, _}
+    end
+
+    assert 6 == Repo.aggregate(Attempt, :count)
+    assert [1, 1, 1, 1, 1, 1] == Repo.all(from c in Mondek.CorrelationCredit, select: c.spent)
+    refute_received {:request, _, _, _, _, _}
+  end
+
+  test "an Immediate outage rechecks scoped acknowledgements after a lock timeout", ctx do
+    {page, _routine} = sibling_outage(ctx)
+    loss = Repo.one!(Mondek.MonitoringIncident)
+    gap = Repo.get!(Occurrence, page.args["occurrence_id"]).projection["fact"]
+
+    {:ok, worker} =
+      Repo.transaction(fn ->
+        Mondek.MonitoringLoss.lock_routed!(loss.id)
+        worker = Task.async(fn -> RoutedNotificationWorker.perform(page) end)
+        assert_receive {:immediate_retry, _, false}, 2000
+        worker
+      end)
+
+    opts = %{
+      "revision" => 0,
+      "attention_revision" => loss.attention_revision,
+      "scope" => "selected",
+      "gap_ids" => [gap],
+      "mode" => "until_incident_ends"
+    }
+
+    assert {:ok, _} =
+             Mondek.MonitoringLoss.acknowledge(
+               loss.id,
+               opts,
+               "Investigating",
+               DateTime.add(at(), 86401)
+             )
+
+    send(worker.pid, :resume)
+    assert Task.await(worker) == :ok
+    assert_received {:request, _, "/a", %{"count" => 2, "members" => members}, _, _}
+    refute Enum.any?(members, &(&1["fact_id"] == gap))
+    assert 2 == Repo.aggregate(Attempt, :count)
+    assert Repo.get!(Mondek.CorrelationCredit, page.args["occurrence_id"]).spent == 0
+    refute_received {:request, _, _, _, _, _}
+  end
+
+  test "persistent runner locks bound Immediate retry and leave Routine admissions and receipts alone",
+       ctx do
+    {page, routine} = sibling_outage(ctx)
+    loss = Repo.one!(Mondek.MonitoringIncident)
+
+    Repo.transaction(fn ->
+      Mondek.MonitoringLoss.lock_routed!(loss.id)
+
+      assert Task.async(fn -> RoutedNotificationWorker.perform(routine) end) |> Task.await() ==
+               {:snooze, 1}
+
+      refute_received {:immediate_retry, _, _}
+      worker = Task.async(fn -> RoutedNotificationWorker.perform(page) end)
+      assert_receive {:immediate_retry, pid, false}, 2000
+      send(pid, :resume)
+      assert Task.await(worker) == {:snooze, 1}
+      refute_received {:immediate_retry, _, _}
+    end)
+
+    refute Repo.exists?(Attempt)
+    assert {:ok, envelope} = Mondek.NotificationQualification.admit_monitoring(page)
+    receipt = %{"monitoring" => envelope.id, "class" => "immediate", "accepted" => true}
+
+    saved =
+      Repo.update!(Ecto.Changeset.change(page, args: Map.put(page.args, "receipt", receipt)))
+
+    Repo.transaction(fn ->
+      Mondek.MonitoringLoss.lock_routed!(loss.id)
+
+      assert Task.async(fn -> RoutedNotificationWorker.perform(saved) end) |> Task.await() ==
+               {:snooze, 1}
+
+      refute_received {:immediate_retry, _, _}
+    end)
+
+    assert :ok = RoutedNotificationWorker.perform(Repo.reload!(saved))
+    assert 3 == Repo.aggregate(from(a in Attempt, where: a.status == "accepted"), :count)
+    refute_received {:request, _, _, _, _, _}
+  end
+
   for {code, delay} <- [{503, 30}, {429, 65}] do
     test "a #{code} retries once for the entire authorized outage", ctx do
       job = outage_job(ctx)
