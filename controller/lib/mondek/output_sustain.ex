@@ -48,10 +48,12 @@ defmodule Mondek.OutputSustain do
     qualification =
       if map_size(previous) == 0 do
         current = stream.current
-        observation_id = Monitoring.confirmed_evidence(current)["confirmed_observation_id"]
+        confirmed = Monitoring.confirmed_evidence(current)
+        observation_id = confirmed["confirmed_observation_id"]
 
         %{
           "effective_health" => if(observation_id, do: current["health"]),
+          "effective_generation" => confirmed["confirmed_generation"],
           "effective_observation_id" => observation_id
         }
       else
@@ -139,6 +141,7 @@ defmodule Mondek.OutputSustain do
   defp support(qualification, health, observation) do
     {Map.merge(qualification, %{
        "effective_health" => health,
+       "effective_generation" => observation.generation,
        "effective_observation_id" => observation.id
      }), health}
   end
