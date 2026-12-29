@@ -1144,7 +1144,10 @@ defmodule Mondek.NotificationQualification do
     if is_nil(prior) and c.live and (c.kind != "monitoring" or is_binary(p["released_by"])) and
          (p["revision"] == c.revision or NotificationPolicy.live?(p["revision"])) do
       job = Mondek.RoutedNotificationWorker.enqueue!(row)
-      if p["batch"], do: Mondek.NotificationCollection.stage!(row, job)
+      # Only admit new members under the active revision. Delayed staging
+      # and recoveries still owe delivery to the original destination.
+      if p["batch"] && p["revision"] == c.current.revision,
+        do: Mondek.NotificationCollection.stage!(row, job)
     end
 
     if c.kind == "monitoring" and p["purpose"] == "failure",

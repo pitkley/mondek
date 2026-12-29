@@ -24,8 +24,17 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
 
     mapping = %{id: S.string(), recipient: S.string(), match: S.object()}
 
+    host_keys = ~w(environment target_kind target_key host)a
+    host = S.record(Map.new(host_keys, &{&1, S.string()}), host_keys)
+    batch = S.record(%{window_seconds: %{S.integer() | minimum: 1, maximum: 300}})
+
     route =
-      Map.merge(mapping, %{priority: S.integer(), destinations: names, protected: S.boolean()})
+      Map.merge(mapping, %{
+        priority: S.integer(),
+        destinations: names,
+        protected: S.boolean(),
+        batch: batch
+      })
 
     S.record(
       %{
@@ -35,6 +44,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
         loss_overrides: S.array(S.object()),
         recipients: S.array(recipient),
         operator: operator,
+        batch_hosts: %{S.array(host) | maxItems: 5000},
         intentional_blocks: S.array(block_selector()),
         mappings: S.array(S.record(mapping, [:id, :recipient, :match])),
         routes: S.array(S.record(route, ~w(id recipient priority match destinations)a))
@@ -77,6 +87,25 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
         priority: S.integer()
       })
 
+    path =
+      S.record(%{
+        bypass: string,
+        renderer: S.string(),
+        byte_limit: S.nullable(S.integer()),
+        retry_may_not_fit: S.boolean()
+      })
+
+    batch =
+      S.record(%{
+        rule: S.string(),
+        host: string,
+        environment: string,
+        window_seconds: S.integer(),
+        paths: %{S.object() | additionalProperties: path},
+        bypass: string,
+        interval_exceeds_window: S.boolean()
+      })
+
     action =
       S.record(%{
         recipient: S.string(),
@@ -93,11 +122,14 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
         protected: S.boolean(),
         held_destinations: names,
         recovery_if_attempted: names,
+        batch: batch,
         exact_case_eligible: S.boolean()
       })
 
     row =
       S.record(%{
+        interval_seconds: S.nullable(S.number()),
+        shared_target: S.boolean(),
         scope: S.string(),
         block_selector: block_selector(),
         selector: S.object(),
@@ -114,6 +146,13 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
     S.record(
       %{
         status: S.string(),
+        batching:
+          S.record(%{
+            live_apply: S.boolean(),
+            unmapped_targets: S.integer(),
+            unused_mappings: S.integer(),
+            warnings: names
+          }),
         valid: S.boolean(),
         revision: S.integer(),
         review_token: S.string(),

@@ -7,6 +7,7 @@ defmodule Mondek.NotificationProjectPreview do
   """
   alias Mondek.{
     NotificationActivation,
+    NotificationBatchPolicy,
     NotificationDelivery,
     NotificationDestinations,
     NotificationProject,
@@ -71,14 +72,18 @@ defmodule Mondek.NotificationProjectPreview do
        identity(mounted), mounted == :invalid, NotificationDelivery.enabled?()}
 
     state =
-      if is_map(manifest) and Enum.any?(manifest["routes"] || [], &Map.has_key?(&1, "batch")) do
+      if is_map(manifest) and
+           (Map.has_key?(manifest, "batch_hosts") or
+              Enum.any?(manifest["routes"] || [], &Map.has_key?(&1, "batch"))) do
         renderers =
           for config <- [file, mounted],
               is_map(config),
               id <- Enum.sort(Map.keys(config.destinations)),
-              do: {id, Mondek.NotificationBatchPolicy.renderer(config, id)}
+              do: {id, NotificationBatchPolicy.renderer(config, id)}
 
-        {state, renderers, Enum.map(inventory.scopes, &Map.get(&1, :interval_seconds))}
+        # Tokens issued when batching was comparison-only cannot authorize live collection.
+        {:live_batching_v1, NotificationBatchPolicy.sufficient_budget?(), state, renderers,
+         Enum.map(inventory.scopes, &Map.get(&1, :interval_seconds))}
       else
         state
       end
@@ -108,14 +113,24 @@ defmodule Mondek.NotificationProjectPreview do
 
       review =
         NotificationRoutingPreview.evaluate(project, inventory.scopes, available, page)
-        |> Mondek.NotificationBatchPolicy.preview(project, inventory.scopes, file)
+        |> NotificationBatchPolicy.preview(project, inventory.scopes, file)
 
       missing = (Map.keys(project.endpoints) -- Map.keys(current.endpoints)) |> Enum.sort()
+
+      renderer_changes = NotificationBatchPolicy.renderer_changes(project, file, mounted)
+
+      review =
+        if map_size(renderer_changes) == 0 do
+          review
+        else
+          update_in(review.batching.warnings, &(&1 ++ Map.values(renderer_changes)))
+        end
 
       changed =
         if mounted do
           Enum.filter(project.selected, fn id ->
-            candidate.endpoints[id] == nil or candidate.endpoints[id] != current.endpoints[id]
+            candidate.endpoints[id] == nil or candidate.endpoints[id] != current.endpoints[id] or
+              Map.has_key?(renderer_changes, id)
           end)
         else
           []
@@ -173,7 +188,12 @@ defmodule Mondek.NotificationProjectPreview do
             held: "Recheck eligibility after controls end. No release in preview.",
             restored:
               "Follow attempted receivers only, subject to current disclosure. Never redirect.",
-            timing: "Direct when eligible. Protected and Immediate actions bypass exact cases."
+            timing:
+              if Map.has_key?(review, :batching) do
+                "Eligible Routine messages can wait for collection. Protected and Immediate actions bypass batching."
+              else
+                "Direct when eligible. Protected and Immediate actions bypass exact cases."
+              end
           },
           legacy_work: Mondek.NotificationAdoption.inventory(inventory.work.page),
           existing_work: inventory.work

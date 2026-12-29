@@ -183,15 +183,119 @@ defmodule Mondek.NotificationCollectionTest do
         "routes" => routes
       })
 
-    # Live apply is intentionally unavailable. Only this disposable fixture
-    # pins a live revision, with manual workers and no receiver calls.
-    Repo.query!(
-      "INSERT INTO notification_policy_snapshots(revision,manifest,endpoints,actor,live) VALUES(2,$1,$2,'test',true)",
-      [manifest, prior.endpoints]
-    )
+    if context[:reviewed] do
+      manifest =
+        Map.put(manifest, "mappings", NotificationPolicy.snapshot!(1).manifest["mappings"])
 
-    Repo.query!("UPDATE notification_policy_pointer SET revision=2")
+      assert {:ok, 2} = apply_reviewed(manifest)
+    else
+      # Isolate worker tests from inventory and activation checks.
+      Repo.query!(
+        "INSERT INTO notification_policy_snapshots(revision,manifest,endpoints,actor,live) VALUES(2,$1,$2,'test',true)",
+        [manifest, prior.endpoints]
+      )
+
+      Repo.query!("UPDATE notification_policy_pointer SET revision=2")
+    end
+
     :ok
+  end
+
+  defp apply_reviewed(manifest) do
+    assert {:ok, %{valid: true} = review} =
+             Mondek.NotificationProjectPreview.review(%{"manifest" => manifest})
+
+    NotificationPolicy.install(manifest, review.review_token, review.revision, "operator",
+      live: true
+    )
+  end
+
+  defp remove_batching do
+    direct =
+      NotificationPolicy.snapshot!(2).manifest
+      |> Map.delete("batch_hosts")
+      |> update_in(["routes", Access.all()], &Map.delete(&1, "batch"))
+
+    apply_reviewed(direct)
+  end
+
+  @tag reboot: true, loopback: true, reviewed: true
+  test "removal before staging preserves delivery without opening a new window" do
+    assert disposition(capture_report(measurement("CRIT", 1), NotificationScheduler.now())) ==
+             "current"
+
+    assert {:ok, 3} = remove_batching()
+
+    for job <-
+          Repo.all(from j in Oban.Job, where: j.worker == ^inspect(NotificationStagingWorker)),
+        do: :ok = NotificationStagingWorker.perform(job)
+
+    assert [] = Repo.query!("SELECT FROM notification_window_members").rows
+
+    [[id]] =
+      Repo.query!(
+        "SELECT j.id FROM oban_jobs j JOIN occurrences o ON j.args->>'occurrence_id'=o.id::text WHERE o.projection->>'revision'='2' AND o.projection->>'destination'='a'"
+      ).rows
+
+    assert :ok = Mondek.RoutedNotificationWorker.perform(Repo.get!(Oban.Job, id))
+    assert_receive {:received, _, _}
+  end
+
+  @tag reboot: true, loopback: true, reviewed: true
+  test "reviewed removal still enforces a fresh denial before dispatch" do
+    {job, _} = sealed()
+    assert {:ok, 3} = remove_batching()
+
+    assert {:ok, "pending"} =
+             Mondek.NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "operator")
+
+    assert {:ok, :changed} = admit_setup(job)
+
+    assert [[12]] =
+             Repo.query!("SELECT count(*) FROM notification_window_members WHERE state='blocked'").rows
+
+    refute Repo.exists?(Attempt)
+    refute_receive {:received, _, _}
+  end
+
+  @tag reboot: true, loopback: true, reviewed: true
+  test "reviewed removal drains a waiting window and new failures bypass collection" do
+    {key, deadline, ids} = reboot()
+    assert {:ok, 12} = collect(key)
+    assert {:ok, removal} = NotificationPolicy.review_removal()
+
+    assert {:error, :outstanding_endpoint} =
+             NotificationPolicy.remove(removal.review_token, 2, "operator", live: true)
+
+    assert {:ok, 3} = remove_batching()
+    stage()
+    assert [[12]] = Repo.query!("SELECT count(*) FROM notification_window_members").rows
+
+    [[job]] =
+      Repo.query!(
+        "SELECT j.id FROM oban_jobs j JOIN occurrences o ON j.args->>'occurrence_id'=o.id::text WHERE o.projection->>'revision'='3' AND o.projection->>'destination'='a' AND NOT (o.projection ? 'batch')"
+      ).rows
+
+    assert :ok = Mondek.RoutedNotificationWorker.perform(Repo.get!(Oban.Job, job))
+    assert_receive {:received, _, direct_body}
+    refute Jason.decode!(direct_body)["members"]
+    assert {:ok, _} = collect(key, fn -> deadline end)
+    assert :ok = perform_setup(closer())
+    assert_receive {:received, _, body}
+    assert %{"count" => 12} = Jason.decode!(body)
+    recover_service(hd(ids))
+    run_staging()
+    assert [[12]] = Repo.query!("SELECT count(*) FROM notification_window_members").rows
+
+    [[closure]] =
+      Repo.query!(
+        "SELECT j.id FROM oban_jobs j JOIN occurrences o ON j.args->>'occurrence_id'=o.id::text WHERE o.kind='resolved' AND o.projection->>'destination'='a'"
+      ).rows
+
+    assert :ok = Mondek.RoutedNotificationWorker.perform(Repo.get!(Oban.Job, closure))
+    assert_receive {:received, _, recovery}
+    refute Jason.decode!(recovery)["members"]
+    assert [] = Repo.query!("SELECT FROM notification_claims").rows
   end
 
   defp stage(health \\ "CRIT", sequence \\ 1) do

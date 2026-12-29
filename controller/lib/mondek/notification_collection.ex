@@ -43,7 +43,7 @@ defmodule Mondek.NotificationCollection do
     if row.incident_id && row.message_version == 1 && (opening or closing) && !p["protected"] &&
          !p["episode"] && !p["released_by"] && !p["manifest"]["flap_event"] && b["host"] &&
          renderer in ~w(json teams email) &&
-         Application.get_env(:mondek, :notification_max_attempts, 100) >= 2 do
+         NotificationBatchPolicy.sufficient_budget?() do
       definition =
         Map.take(p, ~w(revision recipient endpoint destination purpose))
         |> Map.merge(b)

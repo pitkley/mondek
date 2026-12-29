@@ -33,9 +33,26 @@ defmodule Mondek.NotificationBatchPolicy do
 
   def renderer(_, _), do: {"missing", nil}
 
+  # Endpoint identity alone cannot detect a change from custom to raw JSON.
+  def renderer_changes(project, file, mounted) when is_map(file) and is_map(mounted) do
+    for %{"batch" => _, "destinations" => ids} <- project.routes,
+        id <- ids,
+        {running, _} = renderer(file, id),
+        {next, _} = renderer(mounted, id),
+        running != next,
+        into: %{} do
+      {id,
+       "Batch renderer for #{id} changes from #{running} to #{next}. Align the running and mounted files and review again."}
+    end
+  end
+
+  def renderer_changes(_, _, _), do: %{}
+
   def byte_limit("teams"), do: 24_000
   def byte_limit(renderer) when renderer in ~w(json email), do: 262_144
   def byte_limit(_), do: nil
+
+  def sufficient_budget?, do: Application.get_env(:mondek, :notification_max_attempts, 100) >= 2
 
   def preview(review, project, scopes, file) do
     if Enum.any?(project.routes, &Map.has_key?(&1, "batch")) or map_size(project.batch_hosts) > 0 do
@@ -69,11 +86,11 @@ defmodule Mondek.NotificationBatchPolicy do
       Map.merge(review, %{
         rows: rows,
         batching: %{
-          live_apply: false,
+          live_apply: true,
           unmapped_targets: Enum.count(publishers, fn {key, _} -> !project.batch_hosts[key] end),
           unused_mappings: map_size(Map.drop(project.batch_hosts, Map.keys(publishers))),
           warnings: [
-            "Preview and comparison only. Live apply is unavailable.",
+            "Live apply opts matching Routine messages into timed collection. Existing work keeps its reviewed policy.",
             "Matching targets share a host across publishers, including future matches.",
             "Staggered execution, sustain and receiver queues can split or delay summaries."
           ]
@@ -94,6 +111,7 @@ defmodule Mondek.NotificationBatchPolicy do
             s["condition_key"] -> "shared_condition"
             !b["host"] -> "missing_host"
             kind in ["custom", "missing"] -> "unsupported_renderer"
+            not sufficient_budget?() -> "insufficient_attempt_budget"
             true -> nil
           end
 
