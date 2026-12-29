@@ -13,6 +13,7 @@ Code.require_file("notification_ingestion.exs", __DIR__)
 Code.require_file("notification_windows.exs", __DIR__)
 Code.require_file("notification_window_plans.exs", __DIR__)
 Code.require_file("notification_matched.exs", __DIR__)
+Code.require_file("notification_upgrade_history.exs", __DIR__)
 Code.require_file("notification_burst_restart.exs", __DIR__)
 
 defmodule NotificationRoutedProfile do
@@ -132,11 +133,18 @@ defmodule NotificationRoutedProfile do
     :ok = Repo.__adapter__().storage_up(config)
 
     try do
-      {:ok, _, _} =
-        Ecto.Migrator.with_repo(Repo, fn _ ->
-          Ecto.Migrator.run(Repo, :up, all: true, log: false)
-          Fixtures.seed_source_checks()
-        end)
+      history =
+        if match?(["--restart", _], System.argv()) and System.get_env("MONDEK_UPGRADE") == "1" do
+          NotificationBurstRestart.upgrade!()
+        else
+          {:ok, _, _} =
+            Ecto.Migrator.with_repo(Repo, fn _ ->
+              Ecto.Migrator.run(Repo, :up, all: true, log: false)
+              Fixtures.seed_source_checks()
+            end)
+
+          nil
+        end
 
       configure(path, port)
       {:ok, _} = Application.ensure_all_started(:mondek)
@@ -156,7 +164,7 @@ defmodule NotificationRoutedProfile do
       result =
         case System.argv() do
           ["--restart", phase] when phase in ["sealed", "accepted"] ->
-            NotificationBurstRestart.run(phase, database, port)
+            NotificationBurstRestart.run(phase, database, port, history)
 
           ["--windows", "matched", workload, batching] ->
             NotificationMatched.run(workload, batching, &workers/2)

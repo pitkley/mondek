@@ -35,21 +35,63 @@ defmodule NotificationUpgradeHistory do
     [[loss]] =
       Repo.query!("""
       INSERT INTO monitoring_incidents(id,scope_key,scope_kind,source_id,label,opened_at,
-                                      status,closed_at,active_gap_ids,member_count,member_snapshot)
+                                      status,closed_at,closure_reason,active_gap_ids,member_count,member_snapshot)
       VALUES (gen_random_uuid(),'coverage:history','coverage','history','History',
-              now()-interval '1 hour','closed',now(),'{}',0,'{}') RETURNING id
+              now()-interval '1 hour','closed',now(),'monitoring_restored','{}',1,'{}') RETURNING id
       """).rows
 
     native = message(incident, 1, :legacy, "delivering")
     reserved = message(incident, 2, :legacy, "pending")
-    direct = message(incident, 3, :named, "delivering")
+    direct = message(incident, 3, :named, "superseded")
     member = message(incident, 4, :named, "superseded")
     peer = message(closed, 1, :named, "superseded")
     paused = message(incident, 5, :named, "pending")
     exhausted = message(incident, 6, :named, "exhausted")
     monitoring = message(loss, 7, :monitoring, "delivering")
 
+    # A previous executor died before recording an outcome. Its ambiguous
+    # attempt and debit survive, but the newer attempt owns the claim.
+    Repo.query!(
+      "INSERT INTO attempts(id,occurrence_id,status,started_at) VALUES(gen_random_uuid(),$1,'started',now()-interval '2 minutes')",
+      [native.id]
+    )
+
+    Repo.query!("UPDATE correlation_credits SET spent=2 WHERE occurrence_id=$1", [native.id])
+
+    # A reviewed successor inherits the credit. The pending direct receipt
+    # still names version one and must retain that identity and epoch.
+    Repo.query!(
+      "UPDATE occurrences SET transport_expires_at=now()+interval '1 day' WHERE id=$1",
+      [direct.id]
+    )
+
+    [[successor]] =
+      Repo.query!(
+        """
+          INSERT INTO occurrences(id,incident_id,kind,attention_revision,destination,payload,status,
+            inserted_at,projection,obligation_id,message_version,transport_expires_at)
+          SELECT gen_random_uuid(),incident_id,kind,attention_revision,destination,payload,'pending',
+            now(),projection || '{"reviewer":"operator"}',obligation_id,2,transport_expires_at
+          FROM occurrences WHERE id=$1 RETURNING id
+        """,
+        [direct.id]
+      ).rows
+
+    Repo.query!("UPDATE correlation_credits SET occurrence_id=$2 WHERE occurrence_id=$1", [
+      direct.id,
+      successor
+    ])
+
     batch = reserve(incident, reserved)
+
+    Repo.query!(
+      """
+        INSERT INTO oban_jobs(worker,queue,args,state,scheduled_at,attempt,max_attempts)
+        VALUES ('Mondek.CorrelationDeliveryWorker','notification_control',$1,'scheduled',now()+interval '1 day',0,100)
+      """,
+      [%{"batch_id" => Ecto.UUID.load!(batch)}]
+    )
+
     group = Ecto.UUID.bingenerate()
     job = job(member, %{"group" => Ecto.UUID.load!(group)})
 
@@ -77,8 +119,10 @@ defmodule NotificationUpgradeHistory do
       [paused.id, held]
     )
 
-    ids =
-      Enum.map([native, reserved, direct, member, peer, paused, exhausted, monitoring], & &1.id)
+    ids = [
+      successor
+      | Enum.map([native, reserved, direct, member, peer, paused, exhausted, monitoring], & &1.id)
+    ]
 
     claims = [
       claim(native, "native", native.attempt, native.attempt),
@@ -88,13 +132,21 @@ defmodule NotificationUpgradeHistory do
       claim(peer, "case", peer.attempt, group)
     ]
 
-    %{ids: ids, reserved: reserved.id, claims: Enum.sort(claims), history: history(ids)}
+    %{
+      ids: ids,
+      reserved: reserved.id,
+      successor: successor,
+      claims: Enum.sort(claims),
+      history: history(ids)
+    }
   end
 
   defp claim(row, kind, token, owner), do: [row.id, row.id, 1, 2, token, kind, owner]
 
   def verify!(%{ids: ids, claims: expected, history: saved}) do
-    ^saved = history(ids)
+    for {table, rows} <- history(ids) do
+      if saved[table] != rows, do: raise("upgrade changed historical rows in #{table}")
+    end
 
     [[0]] =
       Repo.query!(
@@ -227,7 +279,7 @@ defmodule NotificationUpgradeHistory do
           {"notification_envelope_members",
            "attempt_id IN (SELECT id FROM attempts WHERE occurrence_id=ANY($1))"},
           {"oban_jobs",
-           "args->>'occurrence_id' IN (SELECT id::text FROM occurrences WHERE id=ANY($1))"}
+           "args->>'occurrence_id' IN (SELECT id::text FROM occurrences WHERE id=ANY($1)) OR args->>'batch_id' IN (SELECT batch_id::text FROM correlation_reservations WHERE occurrence_id=ANY($1))"}
         ],
         into: %{} do
       rows =

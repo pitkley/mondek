@@ -352,7 +352,7 @@ defmodule NotificationMatched do
   end
 
   # Validate against the fixture, independent of stored routing choices.
-  def verify_coverage!(ids, pages, targets) do
+  def verify_coverage!(ids, pages, targets, prior \\ []) do
     expected =
       for {urgency, keys} <- [{"immediate", pages}, {"routine", ids}],
           key <- keys,
@@ -360,11 +360,15 @@ defmodule NotificationMatched do
           do: [urgency, key, "webhook:" <> target]
 
     actual =
-      Repo.query!("""
-        SELECT o.projection->'body'->>'urgency',i.assignment_id::text,o.destination
-        FROM occurrences o JOIN incidents i ON i.id=o.incident_id
-        JOIN correlation_credits c ON c.occurrence_id=o.id AND c.spent=1
-      """).rows
+      Repo.query!(
+        """
+          SELECT o.projection->'body'->>'urgency',i.assignment_id::text,o.destination
+          FROM occurrences o JOIN incidents i ON i.id=o.incident_id
+          JOIN correlation_credits c ON c.occurrence_id=o.id AND c.spent=1
+        WHERE NOT (o.id=ANY($1::uuid[]))
+        """,
+        [prior]
+      ).rows
 
     true = Enum.sort(expected) == Enum.sort(actual)
   end
@@ -613,12 +617,16 @@ defmodule NotificationMatched do
     end
   end
 
-  def verify_receivers!(calls) do
+  def verify_receivers!(calls, prior \\ []) do
     expected =
-      Repo.query!("""
-        SELECT (CASE WHEN m.frozen THEN m.window_id ELSE o.id END)::text, o.destination
-        FROM occurrences o LEFT JOIN notification_window_members m ON m.occurrence_id=o.id
-      """).rows
+      Repo.query!(
+        """
+          SELECT (CASE WHEN m.frozen THEN m.window_id ELSE o.id END)::text, o.destination
+          FROM occurrences o LEFT JOIN notification_window_members m ON m.occurrence_id=o.id
+        WHERE NOT (o.id=ANY($1::uuid[]))
+        """,
+        [prior]
+      ).rows
 
     received =
       for {id, "/" <> target, doc, _} <- calls,
