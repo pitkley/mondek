@@ -79,6 +79,31 @@ defmodule MondekWeb.MonitoringIncidentsLiveTest do
     Repo.insert!(struct(Occurrence, attrs))
   end
 
+  test "accepted loss email identifies the SMTP relay in notification and incident details" do
+    record = incident()
+    now = Monitoring.now()
+
+    email =
+      occurrence(record, %{
+        destination: "mailto:ops@example.invalid",
+        status: "delivered",
+        delivered_at: now
+      })
+
+    Repo.insert!(%Attempt{
+      occurrence_id: email.id,
+      started_at: now,
+      finished_at: now,
+      status: "accepted"
+    })
+
+    for suffix <- ["", "/full"],
+        route <- ["/incidents/loss/#{record.id}", "/notifications/#{email.id}"] do
+      {:ok, view, _} = live(build_conn(), route <> suffix)
+      assert has_element?(view, "td", "Accepted · SMTP relay accepted")
+    end
+  end
+
   test "monitoring loss uses the unified list and truthful empty and invalid states" do
     {:ok, empty, _} = live(build_conn(), "/incidents?type=loss")
     assert has_element?(empty, "h1", "Incidents")
