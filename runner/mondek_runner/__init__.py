@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         RunnerContext,
         Target,
         TargetRef,
+        Urgency,
         discover_checks,
     )
     from .consumer_state import (
@@ -113,6 +114,7 @@ __all__ = [
     "RunnerContext",
     "Target",
     "TargetRef",
+    "Urgency",
     "bounded_details",
     "build_result",
     "check",

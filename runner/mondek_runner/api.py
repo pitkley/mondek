@@ -15,7 +15,7 @@ from ._text import DETAIL_OMISSION
 from ._text import truncate_utf8 as truncate_utf8
 
 if TYPE_CHECKING:
-    from .authoring import Environment, Output, Parameter, Placement
+    from .authoring import Environment, Output, Parameter, Placement, Urgency
     from .discovery import Discovery
 
 _CheckFunction = TypeVar("_CheckFunction", bound=Callable[..., Any])
@@ -397,6 +397,7 @@ def check(
     id: str | None = None,
     name: str | None = None,
     outputs: tuple[Output, ...] = (),
+    urgency: Urgency | None = None,
     params: Mapping[str, Any] | None = None,
     parameters: Mapping[str, Parameter] | None = None,
     parameter_contract: str | None = None,
@@ -408,6 +409,10 @@ def check(
     environments: tuple[Environment, ...] = (),
 ) -> Callable[[_CheckFunction], _CheckFunction]:
     """Declare fixed coverage; a missing output never removes an expectation."""
+    if urgency is not None:
+        from .authoring import urgency_metadata
+
+        urgency_metadata(urgency)
     if parameter_contract is not None:
         from .authoring import stable_key
 
@@ -458,6 +463,8 @@ def check(
             "timeout_seconds": timeout_seconds,
             "freshness_seconds": freshness_seconds,
         }
+        if urgency is not None:
+            definition["urgency"] = urgency
         if parameter_contract is not None:
             definition["parameter_contract"] = parameter_contract
         if placement is not None:

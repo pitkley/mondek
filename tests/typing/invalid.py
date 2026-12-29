@@ -5,8 +5,11 @@
 from valid import asynchronous, synchronous
 
 from mondek_runner import Discovery, DiscoveryChoice, Parameter, Placement, check, ok
-from mondek_runner import Binding, CheckGroup, Output
+from mondek_runner import Binding, CheckGroup, Output, Urgency
 
+Urgency(warn="unspecified")  # error: reportArgumentType
+Output("x", urgency="routine")  # error: reportArgumentType
+check(urgency={})  # error: reportArgumentType
 CheckGroup(123, "Group")  # error: reportArgumentType
 Output("health", group="host")  # error: reportArgumentType
 Binding(synchronous, group={})  # error: reportArgumentType
