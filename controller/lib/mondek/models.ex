@@ -51,6 +51,8 @@ defmodule Mondek.Assignment do
     field :parameter_schema_fingerprint, :string
     field :parameter_schema, :map, default: %{}
     field :discovery, :map, default: %{}
+    field :urgency_admitted, :boolean, default: false
+    field :check_urgency, :map, default: %{}
     field :outputs, {:array, :map}, default: []
   end
 end

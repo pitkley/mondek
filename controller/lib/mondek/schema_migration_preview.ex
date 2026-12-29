@@ -445,9 +445,13 @@ defmodule Mondek.SchemaMigrationPreview do
         if Parameters.same_json?(
              Inventory.semantic_payload(accepted.payload),
              Inventory.semantic_payload(inventory)
-           ),
-           do: "accepted_replay",
-           else: "inventory_conflict"
+           ) do
+          if MapSet.size(Inventory.missing_admissions(inventory)) == 0,
+            do: "accepted_replay",
+            else: "candidate"
+        else
+          "inventory_conflict"
+        end
 
       _ ->
         "candidate"
