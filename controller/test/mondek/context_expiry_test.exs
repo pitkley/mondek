@@ -14,7 +14,7 @@ defmodule Mondek.ContextExpiryTest do
 
   alias Mondek.ContextEvidence.Transition
 
-  @condition %{"namespace" => "backup", "key" => "restore", "label" => "Restore"}
+  import Mondek.ContextExpiryFixtures
 
   test "startup catches missed expiry without a delivery or measurement and restart is idempotent" do
     stream = Repo.one!(from s in ResultStream, limit: 1)
@@ -118,51 +118,67 @@ defmodule Mondek.ContextExpiryTest do
     refute Repo.exists?(Occurrence)
   end
 
+  test "one expiry page respects each episode's own grants and pinned generation" do
+    [granted, denied, stale] = for batch <- 1..3, do: shared(3, batch)
+
+    for {group, change} <- [
+          {denied, &Map.put(&1, "context_grants", %{})},
+          {stale,
+           &update_in(
+             &1,
+             ["facts", Access.all(), "supporters", Access.all(), "context_generation"],
+             fn _ -> 2 end
+           )}
+        ] do
+      [[event, evidence]] =
+        Repo.query!(
+          "SELECT event_id,evidence FROM notification_decision_work WHERE owner_id=$1",
+          [Ecto.UUID.dump!(group.id)]
+        ).rows
+
+      Repo.query!("UPDATE notification_decision_work SET evidence=$2 WHERE event_id=$1", [
+        event,
+        change.(evidence)
+      ])
+    end
+
+    assert {:ok, 9} = ContextExpiry.tick(at())
+    transitions = Repo.all(Transition)
+    assert length(transitions) == 9
+    assert :ok = Mondek.ContextReassessment.record!(Enum.reverse(transitions), at())
+    assert {:ok, 0} = ContextExpiry.tick(at())
+    revisions = Repo.query!("SELECT episode_id::text,revision FROM context_reassessments").rows
+    assert Enum.sort(revisions) == Enum.sort([[granted.id, 1], [denied.id, 0], [stale.id, 0]])
+  end
+
+  test "one stream retains every new boundary but ignores stale generations and replayed IDs" do
+    shared(1)
+    stream = Repo.one!(from s in ResultStream, where: not is_nil(s.condition))
+    change = %{stream_id: stream.id, generation: 1, id: 2, value: "verified", effective_at: at()}
+    assert :ok = Mondek.ContextReassessment.record!([change], at())
+    unknown = %{change | id: 3, value: nil, effective_at: DateTime.add(at(), 123, :microsecond)}
+
+    batch = [
+      %{change | id: 5},
+      %{unknown | id: 1, effective_at: at()},
+      unknown,
+      %{unknown | id: 6, generation: 2, effective_at: at()},
+      %{unknown | id: 4, effective_at: DateTime.add(at(), 1)}
+    ]
+
+    assert :ok = Mondek.ContextReassessment.record!(batch, at())
+    assert :ok = Mondek.ContextReassessment.record!(Enum.reverse(batch), at())
+
+    assert [[2, 5, DateTime.to_naive(unknown.effective_at)]] ==
+             Repo.query!(
+               "SELECT revision,last_transition_id,unknown_at FROM context_reassessments"
+             ).rows
+  end
+
   test "two scans racing shared acknowledgement preserve the control and consume expiry once" do
     group = shared(500)
-    stream = Repo.one!(from s in ResultStream, where: not is_nil(s.condition), limit: 1)
-
-    output = %{
-      "key" => stream.result_key,
-      "target" => stream.target,
-      "condition" => @condition,
-      "context" => %{
-        "copy" => %{"values" => ["verified"], "max_age_seconds" => 300, "transitions" => []}
-      }
-    }
-
-    Repo.insert!(%Mondek.Configuration{
-      assignment_id: stream.assignment_id,
-      generation: 1,
-      params: %{},
-      definition: %{"outputs" => [output], "context_admitted" => true},
-      saved_at: at()
-    })
-
-    now = NotificationScheduler.now()
-    time = Monitoring.iso(now)
-
-    report =
-      measurement("CRIT", 1000, %{
-        "assignment_id" => stream.assignment_id,
-        "started_at" => time,
-        "evaluated_at" => time
-      })
-      |> update_in(
-        ["results", Access.at(0)],
-        &Map.merge(&1, %{
-          "key" => stream.result_key,
-          "source_at" => time,
-          "context" => %{
-            "copy" => %{
-              "value" => "verified",
-              "valid_until" => Monitoring.iso(DateTime.add(now, 60))
-            }
-          }
-        })
-      )
-
-    admission = Task.async(fn -> Monitoring.ingest(envelope([report]), now, :context_v1) end)
+    {stream, payload, now} = refresh()
+    admission = Task.async(fn -> Monitoring.ingest(payload, now, :context_v1) end)
 
     ack =
       Task.async(fn ->
@@ -196,159 +212,4 @@ defmodule Mondek.ContextExpiryTest do
 
   def count(_, _, _, {owner, counter}) when owner == self(), do: :counters.add(counter, 1, 1)
   def count(_, _, _, _), do: :ok
-
-  defp evidence(stream, observation, expires) do
-    %{
-      stream_id: stream,
-      generation: 1,
-      sequence: 1,
-      version: 1,
-      key: "copy",
-      value: "verified",
-      material_revision: 1,
-      schema_fingerprint: "pin",
-      observation_id: observation,
-      source_at: DateTime.add(expires, -30),
-      expires_at: expires
-    }
-  end
-
-  # Bulk seed one already captured shared episode to measure the scan alone.
-  defp shared(count) do
-    group =
-      Repo.insert!(%ConditionIncident{
-        namespace: @condition["namespace"],
-        key: @condition["key"],
-        label: @condition["label"],
-        health: "CRIT",
-        opened_at: at()
-      })
-
-    template =
-      Repo.one!(from a in Assignment, limit: 1) |> Map.take(Assignment.__schema__(:fields))
-
-    runner = control()
-
-    members =
-      for seq <- 1..count,
-          do: %{
-            a: Ecto.UUID.generate(),
-            s: Ecto.UUID.generate(),
-            o: Ecto.UUID.generate(),
-            i: Ecto.UUID.generate(),
-            seq: seq
-          }
-
-    Repo.insert_all(
-      Assignment,
-      for m <- members do
-        %{template | id: m.a, source_key: m.a, authorized_generation: 1, context_admitted: true}
-      end
-    )
-
-    Repo.insert_all(
-      ResultStream,
-      for m <- members do
-        %{
-          id: m.s,
-          assignment_id: m.a,
-          result_key: "health",
-          label: "health",
-          target: %{"kind" => "host", "key" => m.a, "label" => "host"},
-          condition: @condition
-        }
-      end
-    )
-
-    Repo.insert_all(
-      Observation,
-      for m <- members do
-        %{
-          id: m.o,
-          assignment_id: m.a,
-          installation_id: runner["installation_id"],
-          session_id: runner["session_id"],
-          sequence: m.seq,
-          generation: 1,
-          started_at: at(),
-          evaluated_at: at(),
-          received_at: at(),
-          payload: %{},
-          disposition: "current"
-        }
-      end
-    )
-
-    Repo.insert_all(
-      Incident,
-      for m <- members do
-        %{
-          id: m.i,
-          stream_id: m.s,
-          assignment_id: m.a,
-          condition_incident_id: group.id,
-          health: "CRIT",
-          opened_at: at(),
-          opening_generation: 1,
-          opening_observation_id: m.o,
-          latest_observation_id: m.o,
-          latest_failure_observation_id: m.o,
-          result_key: "health",
-          status: "open"
-        }
-      end
-    )
-
-    Repo.insert_all(ContextEvidence, Enum.map(members, &evidence(&1.s, &1.o, at())))
-
-    supporters =
-      for m <- members do
-        %{
-          id: "output:" <> m.s,
-          incident_id: m.i,
-          context_generation: 1,
-          context_fingerprint: "pin"
-        }
-      end
-
-    first = hd(members)
-
-    fact =
-      Repo.insert!(%Mondek.ConditionFact{
-        condition_incident_id: group.id,
-        kind: "severity",
-        key: "CRIT",
-        label: "Critical",
-        opened_at: at(),
-        opening_observation_id: first.o,
-        opening_incident_id: first.i
-      })
-
-    event = Ecto.UUID.bingenerate()
-    owner = Ecto.UUID.dump!(group.id)
-
-    Repo.query!(
-      "INSERT INTO notification_events(id,kind,owner_id,replay_key,generation,inserted_at) VALUES ($1,'condition',$2,'opening',1,$3)",
-      [event, owner, at()]
-    )
-
-    Repo.query!(
-      "INSERT INTO notification_decision_work(event_id,kind,owner_id,policy_revision,evidence) VALUES ($1,'condition',$2,0,$3)",
-      [
-        event,
-        owner,
-        %{
-          facts: [%{id: fact.id, supporters: supporters}],
-          context_grants: Map.new(supporters, &{&1.id, ["ops"]})
-        }
-      ]
-    )
-
-    Repo.query!(
-      "INSERT INTO context_reassessments(kind,episode_id,event_id,scope) VALUES ('condition',$1,$2,$3)",
-      [owner, event, fact.id]
-    )
-
-    group
-  end
 end

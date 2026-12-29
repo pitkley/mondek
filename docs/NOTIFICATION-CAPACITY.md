@@ -709,4 +709,168 @@ docker compose -p mondek-urgency-profile down --volumes
 
 A local PostgreSQL rehearsal seeded 500 contributions to one shared failure and expired them together. The scan took about 157 ms and 17 repository query events, excluding seeding. The regression test requires fewer than 30 queries, a single cursor revision and no outbound occurrence. In three idle controller probes, evidence due 100 ms after the startup scan was recorded 907–933 ms after its deadline and visible after 920–950 ms with 20 ms polling. These are local samples with a one-second scan interval. Contention and backlog can delay recording. Reads still treat the evidence as unknown at equality.
 
-One expiry transaction can hold up to 512 assignment locks and their condition stripes. The concurrent admission test checks correctness. Its effect on report latency remains unmeasured. Include simultaneous mass expiry and report ingestion in the Phase 4d capacity rehearsal before choosing rollout limits or changing the scan size.
+One expiry transaction can hold up to 512 assignment locks and their condition stripes. The [paired measurements below](#before-live-provider-choices) quantify admission latency for a refresh targeting one of those assignments. Repeat this test with durable choices before changing the scan size.
+
+## Before live provider choices
+
+Baseline controller `d433eac` on an Apple M2, Docker with eight CPUs and 8 GB, isolated PostgreSQL 18.6 Alpine, test environment, one workload at a time. The measurement used a local Compose override for cached `postgres:18.6-alpine` (image ID `d198b39c31a6`, repository digest `sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5`). The commands below use the repository pin by default. These developer-machine measurements establish local regression tests. No decision queue, provider I/O or durable fallback exists in this revision.
+
+### Reproduce the baseline
+
+Use the profiles accompanying this guide with unchanged controller behavior. Use a fresh isolated Compose project. The three database test profiles **truncate tables**. Use only a free loopback port and disposable database names. Run from the repository root in devenv. Keep output outside the checkout. Run all measurements serially on the same host and retain failures. Use the same image on both sides.
+
+```sh
+export PGPORT=55438 MIX_ENV=test
+docker compose -p mondek-choice-capacity up -d --wait postgres
+(
+  set -e
+  cd controller
+  MONDEK_TEST_DATABASE=mondek_urgency_profile PROFILE_URGENCY=pending mix test profiles/notification_urgency_test.exs
+  MONDEK_TEST_DATABASE=mondek_expiry_profile mix test profiles/notification_expiry_test.exs --seed 0
+  MONDEK_TEST_DATABASE=mondek_expiry_profile mix test profiles/notification_mass_expiry_test.exs --seed 0
+  mix run --no-start profiles/notification_choice_capacity.exs
+  for trial in 1 2 3; do
+    mix run --no-start profiles/notification_routed.exs --windows matched continued on
+  done
+)
+docker compose -p mondek-choice-capacity down --volumes
+```
+
+To reproduce the cached image override, replace the startup command above with the following in a fresh shell with the same exports. Use the same Compose files for cleanup.
+
+```sh
+override=$(mktemp)
+printf 'services:\n  postgres:\n    image: postgres:18.6-alpine\n' > "$override"
+export COMPOSE_FILE="compose.yaml:$override"
+docker compose -p mondek-choice-capacity up --pull never -d --wait postgres
+```
+
+Check the local image ID first. After Compose teardown unset `COMPOSE_FILE` and remove the temporary file.
+
+Calculate nearest-rank p50 / p95 / max separately for each row and trial. Use milliseconds unless indicated. The inventory profile prints seven measured `MEASURE` samples after warm-up. With 4,996 pending urgency changes among 5,000 scopes, live v1 apply including token revalidation but excluding initial review took 290.2 / 297.0 / 297.0, including an exclusive gate of 110.5 / 116.4 / 116.4. Routing health scan took 153.6 / 160.0 / 160.0. Shared capture for 500 contributors took 54.5 / 62.0 / 62.0. Query counts were 48 for apply, 24 for scan and 16 for capture at all three supporter counts. Seven samples make p95 the maximum.
+
+The [expiry profile](../controller/profiles/notification_expiry_test.exs) alternates a refresh after commit with a refresh signalled by the completed condition stripe query while the scan owns all 512 assignment locks. Use seed zero and discard iteration zero in each mode. Each `EXPIRY` sample starts from a newly seeded shared incident. The report refreshes one of those assignments. Time includes admission through commit, excluding report construction. Assignment query time includes PostgreSQL execution and lock waiting. It does not isolate wait time. The controlled clock makes all evidence due simultaneously. This measures processing cost, excluding scheduler wake delay.
+
+| 20 samples per mode | Scan | Refresh admission | Assignment locking query |
+| --- | ---: | ---: | ---: |
+| After scan | 124.7 / 140.7 / 141.5 | 114.4 / 132.2 / 136.8 | 0.49 / 0.77 / 0.79 |
+| During scan | 123.8 / 139.9 / 141.6 | 223.5 / 256.2 / 260.4 | 108.8 / 120.9 / 127.0 |
+
+The overlapping admissions started within 0.41 ms of the signal. Each scan used 17 queries. Each trial recorded 512 expiries, then the refresh, with two reassessment revisions and no delivery attempt. This contention is specific to the same assignment. Keep the separate unrelated-runner target.
+
+The [mass expiry profile](../controller/profiles/notification_mass_expiry_test.exs) starts the normal scanner with 5,000 already due streams across ten shared incidents, 500 contributors each. Random stream IDs spread each incident across pages. Time from scanner startup to observing all committed transitions includes 20 ms polling and scanner shutdown. An unrelated runner submits healthy reports at a target ten per second. The three runs drained in 8.022, 7.756 and 7.621 seconds. Admission p50 / p95 / max was 11.5 / 32.2 / 114.1 ms (80 reports), 11.3 / 23.5 / 57.7 ms (77) and 11.3 / 20.9 / 47.0 ms (76), with zero errors. All ten episodes advanced and no delivery was attempted. This backlog cost is why provider fallback must not wait behind context expiry. Expired evidence remains invalid on read throughout the drain.
+
+Three follow-up runs measured the ten scanner transactions per drain, from the Ecto begin response to commit response, excluding discovery and inter-page delay. Median / maximum page times were 740.6 / 771.2, 735.0 / 784.8 and 736.0 / 765.0 ms, with drains of 7.629, 7.618 and 7.600 seconds.
+
+**Contention across incidents.** The `many` variant of the paired profile refreshes the lowest stream ID on the first due page of the ten-incident fixture. It verifies all ten incidents advanced, 512 expiries were recorded and the refreshed incident advanced again. The seven measured samples after warm-up had scan time 742.6 / 758.6 / 758.6 ms, assignment query 719.3 / 731.0 / 731.0 ms and admission 849.6 / 866.1 / 866.1 ms. The query count was still 17. The SQL in `ContextReassessment.record!/2` expands pinned supporters across affected incidents. Profile that query before changing the scan limit. The current multi-incident result **fails** the improvement target below. Measure both overlap and total backlog drain after any change so smaller pages cannot conceal a slower drain.
+
+The [offline choice profile](../controller/profiles/notification_choice_capacity.exs) times a single shared CRIT with already loaded contributions and one approved context code. Each size discards one warm-up and prints 100 `CHOICE` samples. Partition planning includes comparison. Preparation includes permission checks, context reduction and encoding. Resolution includes strict validation and vote application. The local reply construction between them is excluded. No database or provider time is included. Both sizes emitted 816-byte requests. Times below are **microseconds**.
+
+| Contributors | Plan | Prepare | Resolve |
+| --- | ---: | ---: | ---: |
+| 1 | 21 / 26 / 51 | 21 / 30 / 40 | 3 / 3 / 6 |
+| 500 | 4,307 / 4,572 / 4,650 | 651 / 678 / 911 | 3 / 4 / 6 |
+
+The [continued profile](../controller/profiles/notification_matched.exs) runs ten spaced Immediate probes during a 1,000-member Routine backlog with a healthy loopback receiver, a 12-connection pool and an unrelated reporting runner targeting ten uploads per second. Admission is controller ingest through commit. The Immediate staging wait and first recorded attempt both start at staging job insertion. Receiver latency starts later, at return from ingestion, and ends when the loopback receiver reads the body. These clocks cannot be added. Each Immediate cell shows median / p95, which equals maximum for ten probes.
+
+| Trial | Reports | Report admission | Staging wait | First attempt | Receiver | Latest join / drain (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 340 | 15.7 / 29.3 / 100.8 | 34.8 / 55.8 | 79.2 / 110.8 | 65.9 / 106.4 | 18.15 / 34.31 |
+| 2 | 334 | 15.9 / 30.2 / 101.9 | 33.9 / 58.5 | 77.5 / 113.4 | 62.9 / 108.4 | 18.77 / 33.73 |
+| 3 | 341 | 16.4 / 22.4 / 98.0 | 36.6 / 44.4 | 83.5 / 102.1 | 68.3 / 115.3 | 19.39 / 34.47 |
+
+Each trial delivered 100 summaries of ten with no missed joins, individual releases, Immediate retries or reporting errors. Database checkout p95 was 0.55 / 0.58 / 0.60 ms respectively. Trial 3 recorded one timeout (the local PostgreSQL log identified a statement timeout on `UPDATE oban_jobs … FROM notification_bursts`) and a maximum receipt-to-settlement delay of 2.65 s. Keep timeout and retry counts visible even when delivery succeeds. A preliminary run before adding ingestion median and maximum recorded 336 uploads, ingestion p95 29.6 ms and maximum receiver latency 159.8 ms.
+
+### Acceptance limits for live choices
+
+Keep the existing qualification and restart limits. The following are engineering gates for the matched local workloads, including the first probe. They are not production guarantees. Run the fixed baseline profiles against the candidate with delegation absent first. Repeat on the same machine and image in a quiet environment. Check each trial independently. Check the reported fields directly even when the matched profile returns an empty `issues` list. In particular evaluate `windows.max_join_ms`, `elapsed_ms`, `continued.errors`, `continued.p95_latency_ms` and `database.p95_checkout_ms`. A failed trial stays in the record. Missing telemetry, skipped probes, lost fixture coverage or an empty sample invalidates a run.
+
+| Existing path | Gate |
+| --- | --- |
+| 5,000 scopes with 4,996 pending, seven measured iterations | Maximum health scan 250 ms, apply 450 ms, exclusive gate 200 ms |
+| Capture 500 supporters | Maximum 100 ms and at most 20 queries, no growth with contributor count |
+| Offline choices with 500 contributors | Planning p95 7 ms, preparation p95 2 ms, resolution p95 0.1 ms, identical request size to one contributor |
+| Expire 512 contributions to one incident | Scan p95 200 ms, maximum 300 ms, fewer than 30 queries per scan |
+| 5,000 already due streams | Per trial drain within 10 s, at least 9 unrelated reports/s on average, ingestion p95 below 50 ms, checkout p95 below 5 ms, zero errors |
+| Refresh after scan | Admission p95 180 ms, maximum 250 ms |
+| Refresh during single-incident scan | Admission p95 325 ms, maximum 450 ms, assignment query p95 175 ms |
+| Refresh during ten-incident scan | Improvement target before rollout, maximum admission 450 ms and maximum assignment query 250 ms, retaining the 10 s drain limit |
+| Unrelated background reports during Routine drain | Ingestion p95 below 50 ms, checkout p95 below 5 ms, zero errors |
+| Continued trial recovery | At most one database timeout per trial and maximum receipt-to-settlement 3 s. Investigate every timeout against PostgreSQL logs and reconcile receiver identities even on a passing run. |
+| Ten spaced direct Immediate probes | Per-destination maximum 250 ms to healthy loopback receiver |
+| 1,000 Routine members, single healthy destination | Latest join within 25 s, drain within 45 s, 100 summaries of ten with no missed joins or direct releases |
+
+Inventory and expiry limits allow roughly 25–75% headroom on observed tail times, with larger hard stops for outliers. The overlap limit leaves room for one scan and one admission. Do not extend it to mask another serialized pass. The join budget keeps five seconds in reserve before the 30-second collection deadline. Compare the same direct probes and Routine load with delegation enabled, stalled and saturated. Keep direct traffic outside the delegated action set. Recheck 5,000 scopes, 500 contributors and simultaneous expiry independently in each mode before rollout.
+
+#### New deadline path
+
+4c has no fallback commit latency to measure. Set the following budgets prospectively. The independent deadline path should normally release work within one healthy direct-page budget, with at most twice that time for a tail sample. The receiver has its own budget after release. These clocks must never extend the provider deadline.
+
+- Start the choice clock at first eligible qualification, including queueing, preparation and provider I/O. Use the earlier of the reviewed cutoff and two seconds. At equality or later accept zero replies. Recheck database time under lock. An early answer, refusal, invalid reply or capacity refusal must wake finalization immediately.
+- Use a loopback fake with a 50 ms valid reply for enabled traffic, withheld replies for stalled traffic and explicit capacity rejection for excess traffic. Fix provider concurrency C = 8 and waiting capacity Q = 32 for the reference run. Also test the actual shipping default and the largest supported configuration if different. Repeat qualification when either bound changes. These are test loads, not a selection of production defaults.
+- Submit waves of C + Q independent choices sharing one deadline. Hold C started calls through expiry and keep Q queued. Confirm the pre-expiry population. Require zero provider calls for expired queued choices, including after capacity returns. For saturation add ten excess requests per wave, each refused immediately. Keep normal staging slots busy with a continuous backlog through fallback commit. Keep independent owner locks and the healthy receiver available. A barrier may align due times but must not pause elapsed time measurement.
+- Run three trials per configuration and mode. Repeat waves with fresh owners until each applicable path has at least 100 observations per trial. Report p50, p95 and maximum separately for started timeouts, queued expiries, capacity refusals, invalid replies, abstentions, transport failures and valid choices. Exercise valid and early responses in waves of C. Never pool started and queued samples. If a configuration admits no queue, queued thresholds apply to the mandatory reference run.
+- Measure deadline to observed committed authorized fallback with a monotonic timer anchored to the database deadline. Require p95 at most 250 ms and maximum 500 ms, including discovery, locking and commit. Measure early fallback separately from complete reply arrival, transport error, removal commit or attempted capacity reservation to fallback commit with the same limits. Include and separately report detection delay. Measure accepted choices from reply arrival to commit with the same limits. A late commit cannot make a late selection valid. Expose refusals separately so a saturated queue cannot pass by never exercising timeout recovery.
+- Run three independent restart series. On each, kill the controller with C requests marked started and Q still queued. Restart with all C + Q deadlines overdue. Repeat with fresh owners until each series covers at least 100 overdue choices of each applicable kind. Require zero new provider calls for either kind. For each kind in each series measure from entry into scheduler initialization before any recovery query to committed fallback require p95 at most 500 ms and maximum 1,000 ms without awaiting an Oban lease or repeating the request. Report downtime and actual deadline lag separately. Holds, revocations and closed episodes require the correct durable disposition instead of an unauthorized send.
+- Record first attempt and receiver arrival separately. For ten independent spaced Immediate choices at one per second with a healthy free receiver allow at most another 250 ms from observed release to first call. For a simultaneous backlog keep the existing cold first-call test and report drain separately. Record checkout, locking query time, queue age, scan queries and elapsed time, expiry and omission counts, misses and retries. Require indexed bounded discovery, no full-history scan and no per-contributor queries.
+- Require exact reconciliation of all actions and omissions. Zero unauthorized disclosures or deliveries, lost obligations, missed required pages, renewed omission ceilings, duplicate decisions or duplicate attempts in fault-free runs. Reconcile ambiguous transport failures separately and investigate every repeat. Deadlines, capacity rejection and restart must not authorize a second provider call.
+
+### Reducing multi-incident expiry contention
+
+Controller `1f6d65d` materializes the grants and supporters of each matching fact before expanding its supporters. This keeps the same eligibility checks and page size. In a PostgreSQL 18.6 `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)` probe the original supporter filter accounted for 45,000 of 45,399 shared buffer hits. The new query still considered 5,000 pins and matched 512 changes, but the complete statement used 489 hits. Execution fell from 676.4 to 11.7 ms. The new intermediate result used 1,224 KiB with no spill in that plan. It can grow with the number and size of matching facts. A subsequent single change took 1.6 ms versus 67.6 ms. These are individual SQL probes, separate from the uninstrumented timing runs.
+
+Same host, database image and expiry workloads as above. Each row gives the worst measurement in the first run, with the original warm-up exclusions. Query count remained 17. A second run reached 128.1 ms admission and 67.6 ms assignment query on the ten-incident workload. Both runs met the contention limits.
+
+| Workload | Maximum before (ms) | Maximum after (ms) |
+| --- | ---: | ---: |
+| Refresh after a single-incident scan | 136.8 | 87.4 |
+| Refresh during a single-incident scan | 260.4 | 120.4 |
+| Refresh during a ten-incident scan | 866.1 | 134.0 |
+| Assignment locking query during a ten-incident scan | 731.0 | 57.1 |
+| First page scan across ten incidents | 758.6 | 85.0 |
+
+The first three mass drains took 815, 743 and 762 ms. Each sampled eight unrelated reports. Their admission p95 values were 135.8, 27.5 and 55.1 ms. **Trials 1 and 3 exceeded 50 ms.** The next three drained in 728, 688 and 685 ms with p95 of 37.6, 24.9 and 24.3 ms. Under 20 samples nearest-rank p95 is the maximum. Keep failures visible and inspect the individual `report_ms` values before attributing an outlier to the scanner.
+
+For additional evidence, run the mass expiry command above with `MONDEK_EXPIRY_SERIES=1` three times. Each invocation starts a fresh VM and runs ten separately seeded waves. Include first reports. Apply limits to each wave and use the distribution over all reports in a series only as a diagnostic.
+
+| Series | Reports | Admission p50 / p95 / max (ms) | Longest drain (ms) | Waves missing admission p95 |
+| --- | ---: | ---: | ---: | --- |
+| 1 | 77 | 11.7 / 35.1 / 73.7 | 871 | 9 |
+| 2 | 75 | 11.7 / 26.9 / 63.5 | 753 | 3 |
+| 3 | 75 | 11.5 / 27.6 / 49.4 | 745 | None |
+
+All 30 waves processed at least nine reports per second with zero errors and checkout p95 below 0.54 ms. Two waves exceeded the admission limit, on their fifth and third reports respectively. The contention fix meets both locked-refresh limits. The unrelated report gate remains open for rollout.
+
+#### Supplemental short-drain qualification
+
+Before gathering new samples, fix three fresh-VM series of 15 waves each (`MONDEK_EXPIRY_SERIES=qualify` with the mass expiry command above). Require at least 100 reports and nearest-rank p95 below 50 ms independently in each series, including every first report. Set a hard maximum of 250 ms per report. Retain the per-wave drain, rate, checkout and zero-error gates. Record every report at or above 50 ms and the scanner transactions overlapping it. The original per-wave results remain visible. Use `MONDEK_EXPIRY_SERIES=control` for three fresh-VM series of 15 scanner-off waves each with the same seeded database and 750 ms observation windows.
+
+Measured with the optimized query. All series included every report. The initial scanner-off diagnostic without the committed profile had 80 reports, p95 29.9 ms and maximum 45.9 ms. The matched control series below used the committed option.
+
+| Scanner | Reports by series | Admission p95 (ms) | Maximum (ms) | Longest observation window (s) |
+| --- | --- | --- | --- | --- |
+| On | 291 / 125 / 112 | 26.1 / 104.1 / 32.4 | 131.1 / 179.9 / 82.9 | 2.556 / 2.312 / 0.880 |
+| Off | 120 / 120 / 120 | 27.7 / 28.9 / 32.6 | 30.7 / 68.7 / 56.6 | 0.751 / 0.752 / 0.753 |
+
+**Series 2 failed admission p95.** Its fifteenth wave had 18 of 21 reports at or above 50 ms. All waves met the rate, checkout, drain and error limits. No report exceeded 250 ms. Slow reports occurred with the scanner off too, but the control did not reproduce the sustained stall. The runs were consecutive and cannot establish causation. The report latency gate remains open. Record database query times, lock waits and scheduling gaps together before attributing the stall to any particular operation.
+
+Under the original per-wave admission rule, scanner series 1 missed in waves 2 and 8, series 2 in waves 9 and 15, and series 3 in wave 1. In series 1, waves 1–10 also had scanner pages around 220 ms before returning to roughly 50 ms. Series 2 wave 15 slowed both the scanner and unrelated reports. Treat these observations separately.
+
+#### Reassessment with missing statistics
+
+On a fresh disposable profile database, run `MONDEK_EXPIRY_PLANS=1 mix test profiles/notification_expiry_test.exs --seed 0` from the controller with the same test environment. Keep iteration zero here. The four ten-incident samples use initial statistics, then explicit ANALYZE with zero, one and ten seeded episodes. Each QUERY_US array gives scanner query durations in microseconds in execution order. Reassessment was query 16 of 17 in this measurement. For actual plans we loaded PostgreSQL auto_explain only on disposable synthetic data with a 5 ms threshold, ANALYZE and BUFFERS enabled and TIMING disabled.
+
+We used a separate fresh database for each revision. Before the stream lookup the initial plan scanned 5,000 supporters 512 times and discarded 2,559,488 pairs. The new query looks up all transitions for each supporter by stream within its episode. The table shows single diagnostic samples in milliseconds, before and after the lookup.
+
+| Statistics | Reassessment query | Assignment query | Refresh admission |
+| --- | ---: | ---: | ---: |
+| Initial | 231.4 → 17.2 | 269.3 → 53.6 | 366.1 → 148.9 |
+| Empty | 16.0 → 16.8 | 55.4 → 51.2 | 115.1 → 123.0 |
+| One episode | 15.1 → 16.5 | 51.1 → 51.7 | 108.7 → 110.3 |
+| Ten episodes | 15.2 → 15.8 | 56.4 → 52.6 | 117.5 → 99.3 |
+
+The reproduced plan could explain the slower scanner pages in series 1. We did not capture plans during that series. The simultaneous slowdown in series 2 remains unexplained. Collect synchronized query, lock and scheduler data before repeating the three qualification series. Rollout remains open.
+
+In the ordinary profile after the lookup, 20 single-incident overlaps had admission p95 178.3 ms and maximum 201.4 ms with assignment query p95 48.5 ms. Seven ten-incident overlaps had maximum admission 173.1 ms and maximum assignment query 74.5 ms. Three ordinary mass waves drained in 1.653 / 1.246 / 0.836 s with 14 / 12 / 9 reports and zero errors. Their admission p95 and maxima were 282.7 / 167.2 / 41.5 ms. The first wave also exceeded the supplemental 250 ms ceiling. These are regression samples outside the earlier qualification series.
+
+The first follow-up wave also missed the minimum of nine reports per second with 14 reports in 1.653 s (8.5/s). We started `mondek check` after the profile finished. Review and documentation work overlapped the profile on a shared machine. Use an otherwise idle host for the next diagnosis.

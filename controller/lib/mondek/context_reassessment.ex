@@ -88,26 +88,37 @@ defmodule Mondek.ContextReassessment do
                coalesce(i.condition_incident_id,i.id) AS episode_id, i.id AS contribution, b.*
         FROM jsonb_to_recordset($1::jsonb) b(stream uuid, generation integer, id bigint, unknown timestamp)
         JOIN incidents i ON i.stream_id=b.stream AND i.status='open'
-      ), pins AS MATERIALIZED (
-        SELECT r.kind,r.episode_id,r.scope,r.last_transition_id,
-               s->>'id' AS stream,s->>'incident_id' AS contribution,
-               (s->>'context_generation')::integer AS generation
-        FROM (SELECT DISTINCT kind, episode_id FROM changes) owners
+      ), by_stream AS (
+        SELECT kind,episode_id,stream,
+               jsonb_agg(jsonb_build_object('contribution',contribution,'generation',generation,
+                                            'id',id,'unknown',unknown)) AS entries
+        FROM changes GROUP BY kind,episode_id,stream
+      ), owners AS (
+        -- Keep every boundary for a stream. A join against expanded pins can
+        -- rescan all supporters per change when statistics are missing.
+        SELECT kind,episode_id,jsonb_object_agg('output:'||stream::text,entries) AS changed
+        FROM by_stream GROUP BY kind,episode_id
+      -- Extract grants before expanding supporters. Inlining this step makes
+      -- PostgreSQL repeatedly decompress the same event for each grant check.
+      ), pinned_facts AS MATERIALIZED (
+        SELECT r.kind,r.episode_id,r.scope,r.last_transition_id,owners.changed,
+               f->'supporters' AS supporters,w.evidence->'context_grants' AS grants
+        FROM owners
         JOIN context_reassessments r USING(kind,episode_id)
         JOIN notification_decision_work w ON w.event_id=r.event_id
         CROSS JOIN LATERAL jsonb_array_elements(w.evidence->'facts') f
-        CROSS JOIN LATERAL jsonb_array_elements(f->'supporters') s
         WHERE (r.kind='individual' OR (f->>'id'=r.scope AND EXISTS (
           SELECT FROM condition_facts fact WHERE fact.condition_incident_id=r.episode_id
             AND fact.id::text=r.scope AND fact.ended_at IS NULL)))
-          AND s->>'context_fingerprint' IS NOT NULL
-          AND w.evidence->'context_grants' ? (s->>'id')
       ), affected AS (
         SELECT p.kind,p.episode_id,p.scope,max(c.id) AS last_id,min(c.unknown) AS unknown_at
-        FROM pins p JOIN changes c ON c.kind=p.kind AND c.episode_id=p.episode_id
-          AND p.stream='output:'||c.stream::text
-          AND p.contribution=c.contribution::text AND p.generation=c.generation
-        WHERE c.id>coalesce(p.last_transition_id,0)
+        FROM pinned_facts p
+        CROSS JOIN LATERAL jsonb_array_elements(p.supporters) s
+        CROSS JOIN LATERAL jsonb_to_recordset(p.changed->(s->>'id'))
+          c(contribution text,generation integer,id bigint,unknown timestamp)
+        WHERE s->>'context_fingerprint' IS NOT NULL AND p.grants ? (s->>'id')
+          AND s->>'incident_id'=c.contribution AND (s->>'context_generation')::integer=c.generation
+          AND c.id>coalesce(p.last_transition_id,0)
         GROUP BY p.kind,p.episode_id,p.scope
       )
       UPDATE context_reassessments r SET revision=r.revision+1, last_transition_id=a.last_id,
