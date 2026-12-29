@@ -65,7 +65,11 @@ defmodule Mondek.NotificationProjectPreview do
   def digest(manifest, inventory, file, mounted) do
     # Incident state, runtime impacts and work are live annotations. Only
     # published scopes, selectors and generation-bound declarations determine the review boundary.
-    scopes = Enum.map(inventory.scopes, &{&1.id, &1.selector, Map.get(&1, :source_urgency)})
+    scopes =
+      Enum.map(
+        inventory.scopes,
+        &{&1.id, &1.selector, &1[:assignment_generation], &1[:source_urgency]}
+      )
 
     state =
       {inventory.revision, manifest, scopes, inventory.generation, identity(file),
