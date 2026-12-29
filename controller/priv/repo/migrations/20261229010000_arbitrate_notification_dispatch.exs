@@ -72,13 +72,19 @@ defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
     )
     SELECT (receipt->>'attempt')::uuid AS attempt_id FROM pending WHERE receipt ? 'attempt'
     UNION ALL
-    SELECT m.attempt_id FROM pending p JOIN notification_envelope_members m
-      ON m.envelope_id=(p.receipt->>'group')::uuid
+    SELECT m.attempt_id FROM pending p LEFT JOIN notification_envelope_members m
+      ON m.envelope_id=(p.receipt->>'group')::uuid WHERE p.receipt ? 'group'
     """
 
     execute """
     DO $$
     BEGIN
+      IF EXISTS (
+        SELECT FROM notification_pending_receipts p LEFT JOIN attempts a ON a.id=p.attempt_id
+        WHERE a.id IS NULL
+      ) THEN
+        RAISE EXCEPTION 'pending notification receipt lacks attempt evidence';
+      END IF;
       IF EXISTS (
         SELECT FROM correlation_reservations r
         JOIN occurrences o ON o.id=r.occurrence_id
@@ -111,11 +117,19 @@ defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
          ORDER BY a.occurrence_id,a.started_at DESC,a.id)
         UNION SELECT attempt_id FROM notification_pending_receipts
       )
-      SELECT o.obligation_id,o.id,o.message_version,coalesce(c.epoch,1),a.id,
+      SELECT o.obligation_id,o.id,o.message_version,
+        coalesce(c.epoch, CASE WHEN n.legacy_uncredited THEN 1 END),a.id,
         CASE WHEN m.envelope_id IS NOT NULL THEN 'case' WHEN o.projection IS NULL THEN 'native' ELSE 'direct' END,
         coalesce(m.envelope_id,a.id)
       FROM active JOIN attempts a ON a.id=active.id JOIN occurrences o ON o.id=a.occurrence_id
-      LEFT JOIN correlation_credits c ON c.occurrence_id=o.id
+      JOIN notification_obligations n ON n.id=o.obligation_id
+      -- Replacement moves the credit but the receipt still names its original
+      -- attempt. Multiple credits collide on the claim key. A missing credit
+      -- fails the epoch NOT NULL constraint unless explicitly uncredited.
+      LEFT JOIN LATERAL (
+        SELECT cr.epoch FROM occurrences v JOIN correlation_credits cr ON cr.occurrence_id=v.id
+        WHERE v.obligation_id=o.obligation_id
+      ) c ON true
       LEFT JOIN notification_envelope_members m ON m.attempt_id=a.id
       WHERE a.status='started' AND o.monitoring_incident_id IS NULL
     """
