@@ -10,6 +10,10 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Routine admission health
+
+Back up PostgreSQL and stop older controllers and workers before upgrading. Packaged startup runs migration `20261231010000` automatically. It adds a nullable array of up to three admission timeout timestamps per notification window and a partial index on the newest timestamp. Allow time for the index build on existing window history. No backfill is required. The [routing health warning](NOTIFICATION-CUTOVER.md) only covers events recorded after upgrade. This migration leaves delivery permissions, job identity and existing receipts unchanged.
+
 ## Routine notification receipts
 
 Migration `20261230010000` extends the isolated Routine batching tables with a second call identity, receiver delay, duplicate indicator and bounded cleanup index. Existing links remain call one. Stop old workers before applying migrations. Restore a matching database backup for binary rollback once a second call has been recorded. The migration does not enable live batching or send notifications.

@@ -39,7 +39,7 @@ defmodule Mondek.NotificationRoutingHealth do
     %{
       count: issue_count(s),
       exhausted: s["exhausted"] || 0,
-      admission_timeouts: Map.has_key?(s["issues"] || %{}, "admission_timeouts"),
+      admission_timeouts: s["admission_timeouts"] || false,
       status: s["status"] || "clear",
       attempts: s["attempts"] || 0,
       last_sent: s["last_sent"],
@@ -54,10 +54,14 @@ defmodule Mondek.NotificationRoutingHealth do
   # Three hits on one window and one hit on three windows both count.
   # Each window stores only its latest three hits. No older window can
   # change the answer once three recent windows have been found.
-  defp admission_timeouts? do
-    [[repeated]] =
+  defp admission_health do
+    [[repeated, released]] =
       Repo.query!("""
-      SELECT count(*) >= 3 FROM (
+      SELECT count(*) >= 3, EXISTS (
+        SELECT FROM notification_windows
+        WHERE degraded AND admission_timeouts IS NOT NULL
+          AND admission_timeouts[1] > statement_timestamp() - interval '5 minutes'
+      ) FROM (
         SELECT admission_timeouts FROM notification_windows
         WHERE admission_timeouts IS NOT NULL
           AND admission_timeouts[1] > statement_timestamp() - interval '5 minutes'
@@ -66,7 +70,7 @@ defmodule Mondek.NotificationRoutingHealth do
       WHERE hit.at > statement_timestamp() - interval '5 minutes'
       """).rows
 
-    repeated
+    {repeated, released}
   end
 
   @impl true
@@ -113,12 +117,17 @@ defmodule Mondek.NotificationRoutingHealth do
              at = NotificationScheduler.now()
              now = DateTime.to_unix(at)
 
+             {repeated, released} = admission_health()
+
              issues =
-               if admission_timeouts?(),
+               if repeated and released,
                  do: Map.put(issues, "admission_timeouts", false),
                  else: issues
 
-             state = reconcile(prior, issues, now) |> Map.put("exhausted", exhausted)
+             state =
+               reconcile(prior, issues, now)
+               |> Map.put("exhausted", exhausted)
+               |> Map.put("admission_timeouts", repeated)
 
              cond do
                map_size(issues) == 0 ->
