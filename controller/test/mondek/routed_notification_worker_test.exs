@@ -35,6 +35,19 @@ defmodule Mondek.RoutedNotificationWorkerTest do
         [] -> {if(conn.request_path == "/b", do: 503, else: 204), []}
       end)
 
+    code =
+      if code == :pause do
+        send(owner, {:waiting_for_acceptance, self()})
+
+        receive do
+          :accept -> 204
+        after
+          3000 -> raise "test receiver timed out"
+        end
+      else
+        code
+      end
+
     conn = if code == 429, do: Plug.Conn.put_resp_header(conn, "retry-after", "65"), else: conn
     Plug.Conn.send_resp(conn, code, "")
   end
@@ -616,11 +629,22 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     end)
 
     refute Repo.exists?(Attempt)
-    assert {:ok, envelope} = Mondek.NotificationQualification.admit_monitoring(page)
-    receipt = %{"monitoring" => envelope.id, "class" => "immediate", "accepted" => true}
+    Agent.update(ctx.responses, fn _ -> [:pause] end)
+    delivery = Task.async(fn -> RoutedNotificationWorker.perform(page) end)
+    assert_receive {:request, _, "/a", %{"count" => 3}, _, _}, 2000
+    assert_receive {:waiting_for_acceptance, receiver}, 2000
 
-    saved =
-      Repo.update!(Ecto.Changeset.change(page, args: Map.put(page.args, "receipt", receipt)))
+    Repo.transaction(fn ->
+      Mondek.MonitoringLoss.lock_routed!(loss.id)
+      send(receiver, :accept)
+      assert Task.await(delivery) == {:snooze, 1}
+      refute_received {:immediate_retry, _, _}
+    end)
+
+    saved = Repo.reload!(page)
+
+    assert %{"accepted" => true, "monitoring" => _, "class" => "immediate"} =
+             saved.args["receipt"]
 
     Repo.transaction(fn ->
       Mondek.MonitoringLoss.lock_routed!(loss.id)
