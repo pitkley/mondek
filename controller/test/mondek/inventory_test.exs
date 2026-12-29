@@ -1024,6 +1024,36 @@ defmodule Mondek.InventoryTest do
     refute Monitoring.same_recovery_contract?(a.id, 2, 3)
   end
 
+  test "admission alone preserves temporary recovery for a flapping incident" do
+    plain = inventory([check("disk")])
+    assert {:ok, _} = Monitoring.inventory(plain, at())
+    a = source_assignment()
+    activate(a)
+
+    sample = fn assignment, health, second ->
+      now = DateTime.add(at(), second)
+      time = Monitoring.iso(now)
+
+      r =
+        result_report(assignment, second + 1, [{"value", health}])
+        |> Map.merge(%{"started_at" => time, "evaluated_at" => time})
+        |> put_in(["results", Access.at(0), "source_at"], time)
+
+      assert disposition(ingest(r, now)) == "current"
+    end
+
+    for {health, t} <- Enum.with_index(~w(WARN OK WARN OK WARN)), do: sample.(a, health, t)
+    assert Repo.get_by!(ResultStream, assignment_id: a.id).flapping["active"]
+    incident = Repo.get_by!(Incident, assignment_id: a.id, status: "open")
+    p = put_in(plain, ["checks", Access.at(0), "urgency"], %{"warn" => "routine"})
+    Monitoring.change(Repo.one!(SourceInventory), %{payload: Inventory.semantic_payload(p)})
+    assert {:ok, _} = admit(p)
+    updated = source_assignment()
+    activate(updated)
+    sample.(updated, "OK", 5)
+    assert Repo.get!(Incident, incident.id).status == "open"
+  end
+
   test "a missing desired admission marker is repaired exactly once without rewriting history" do
     p = inventory([Map.put(check("disk"), "urgency", %{"crit" => "routine"})])
     assert {:ok, _} = admit(p)

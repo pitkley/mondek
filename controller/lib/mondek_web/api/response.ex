@@ -3,6 +3,18 @@
 defmodule MondekWeb.API.Response do
   import Plug.Conn
 
+  # Only re-encode if an optional hint would overflow a legacy control reply.
+  @doc false
+  def encode_reply("/api/v1/runner/control", %{"features" => _} = body) do
+    encoded = Jason.encode!(body)
+
+    if byte_size(encoded) > 4_194_304,
+      do: Jason.encode!(Map.delete(body, "features")),
+      else: encoded
+  end
+
+  def encode_reply(_, body), do: Jason.encode!(body)
+
   def reply(conn, value) do
     if (conn.status || 200) >= 400 do
       code = value[:code] || value["code"] || "request_rejected"
@@ -33,7 +45,7 @@ defmodule MondekWeb.API.Response do
           body
         end
 
-      encoded = Jason.encode!(body)
+      encoded = encode_reply(conn.request_path, body)
 
       if conn.method in ["GET", "HEAD"] and
            byte_size(encoded) >
