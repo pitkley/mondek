@@ -39,6 +39,7 @@ defmodule Mondek.NotificationRoutingHealth do
     %{
       count: issue_count(s),
       exhausted: s["exhausted"] || 0,
+      admission_timeouts: Map.has_key?(s["issues"] || %{}, "admission_timeouts"),
       status: s["status"] || "clear",
       attempts: s["attempts"] || 0,
       last_sent: s["last_sent"],
@@ -48,6 +49,24 @@ defmodule Mondek.NotificationRoutingHealth do
 
   defp issue_count(s) do
     map_size(s["issues"] || %{}) + max(0, (s["exhausted"] || 0) - 1)
+  end
+
+  # Three hits on one window and one hit on three windows both count.
+  # Each window stores only its latest three hits. No older window can
+  # change the answer once three recent windows have been found.
+  defp admission_timeouts? do
+    [[repeated]] =
+      Repo.query!("""
+      SELECT count(*) >= 3 FROM (
+        SELECT admission_timeouts FROM notification_windows
+        WHERE admission_timeouts IS NOT NULL
+          AND admission_timeouts[1] > statement_timestamp() - interval '5 minutes'
+        ORDER BY admission_timeouts[1] DESC LIMIT 3
+      ) recent CROSS JOIN LATERAL unnest(recent.admission_timeouts) AS hit(at)
+      WHERE hit.at > statement_timestamp() - interval '5 minutes'
+      """).rows
+
+    repeated
   end
 
   @impl true
@@ -93,6 +112,12 @@ defmodule Mondek.NotificationRoutingHealth do
              allowed = id in available and NotificationRestrictions.by_scope([recipient]) == %{}
              at = NotificationScheduler.now()
              now = DateTime.to_unix(at)
+
+             issues =
+               if admission_timeouts?(),
+                 do: Map.put(issues, "admission_timeouts", false),
+                 else: issues
+
              state = reconcile(prior, issues, now) |> Map.put("exhausted", exhausted)
 
              cond do

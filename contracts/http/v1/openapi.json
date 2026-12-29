@@ -13159,6 +13159,9 @@
                       "additionalProperties": false,
                       "nullable": true,
                       "properties": {
+                        "admission_timeouts": {
+                          "type": "boolean"
+                        },
                         "attempts": {
                           "type": "integer"
                         },
