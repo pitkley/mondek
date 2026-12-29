@@ -32,9 +32,11 @@ docker compose run --rm --no-deps --entrypoint /app/bin/mondek controller eval '
 
 This command exits successfully for complete groups. It rebuilds the ordered group document from the immutable member projections and compares it with the original digest. It does not send notifications. Startup repeats this check in the same transaction that records ownership. A failure identifies the job and rolls back that transaction. Other earlier migrations can remain applied.
 
-Postpone the upgrade on any query error, invalid credit, missing or inconsistent evidence, or conflicting claim. For incomplete groups, preserve the database and compare with a known-complete backup and receiver history. Restore complete evidence before retrying. Do not replay a partially retained receipt, delete jobs or manufacture missing members. A receiver may already have accepted the original group.
+Postpone the upgrade on any query error, invalid credit, missing or inconsistent evidence, or conflicting claim. Preserve a backup and compare the affected job with the database and receiver history. Do not delete jobs, invent members or resend a group by hand. If migration has already started, restore the matching pre-upgrade backup and configuration before starting 0.0.19.
 
-For a conflicting claim with complete evidence, let 0.0.19 finish pending receipts under the existing delivery policy. Normal delivery can resume while the workers run. Stop them again and repeat both checks. If migration has already started, restore the matching pre-upgrade backup and configuration before starting 0.0.19. Take a new backup after the checks pass.
+In 0.0.19, retention can remove a closed peer while the leader still has a pending group receipt. If you have confirmed this happened and at least one member remains, the original 0.0.19 worker can finish recording the stored receipt for those remaining members, even without a backup containing the removed peer. This also lets you resolve conflicting claims with complete evidence. Start 0.0.19 with its original configuration and let the workers finish the pending receipts. Recording a receipt sends nothing. A failed receipt can lead to normal retries with the usual duplicate risk. Other delivery work can also resume while the workers run.
+
+Stop the old controllers and workers again, repeat both checks and take a new backup before upgrading. If all members are missing, the evidence is inconsistent for another reason or the checks still fail, keep the upgrade paused and investigate with the job, attempt and obligation IDs. A group with no remaining members cannot settle this way.
 
 ## Routine summary size warnings
 

@@ -178,6 +178,7 @@ class Upgrade(Acceptance):
             "image": self.original,
             "last_migration": max(self.old),
             "backup_bytes": len(self.backup),
+            "group_receipt_preflight": "passed",
         }
 
     def upgrade(self):
