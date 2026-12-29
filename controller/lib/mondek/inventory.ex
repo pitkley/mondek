@@ -14,9 +14,6 @@ defmodule Mondek.Inventory do
     ResultStream
   }
 
-  # Enable only once preview and delivery consume the same admitted preferences.
-  def urgency_enabled?, do: Application.get_env(:mondek, :notification_urgency_v1, false)
-
   def reconcile(p, at, mode \\ :ordinary) do
     with :ok <- validate_shape(p),
          {:ok, p} <- prepare_urgency(p, mode) do

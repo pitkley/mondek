@@ -12,7 +12,7 @@ The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATIO
 
 ## Source urgency after 0.0.20
 
-Migration `20270104010000` adds check preferences and an admission marker to assignments. Existing assignments start unmarked. Upgrade controllers first and allow the [new runner endpoint](CONTROLLER-AUTH.md) at the gateway. Rename custom check or output metadata using the reserved `urgency` key. Upgrade runners without declarations, then verify inventory acceptance and fresh observations. Keep declarations out of deployed sources until the controller supports routing with them.
+Migration `20270104010000` adds check preferences and an admission marker to assignments. Existing assignments start unmarked. Upgrade controllers first and allow the [new runner endpoint](CONTROLLER-AUTH.md) at the gateway. Rename custom check or output metadata using the reserved `urgency` key. Upgrade runners without declarations, then verify inventory acceptance and fresh observations. Introduce declarations on one source and confirm the new generation is authorized in the [routing preview](NOTIFICATION-PROJECT.md) before expanding rollout. Check routes for newly Immediate outputs.
 
 Changing SDK versions can invalidate saved executable snapshots. If the controller refuses a replacement inventory, all checks for that source can stop and trigger monitoring loss. Preserve the runner journal and restore a compatible environment. Publishing inventory before control can reconcile a restored controller one generation behind. Larger gaps can still produce `invalid_generation` and require recovery of matching state.
 
