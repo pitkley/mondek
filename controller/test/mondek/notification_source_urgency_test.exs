@@ -77,34 +77,41 @@ defmodule Mondek.NotificationSourceUrgencyTest do
     assert {:ok, {_, _, ^bytes}} = Q.admit(first.id)
   end
 
-  test "a shared failure follows current support in both directions without editing its opening" do
-    checks =
-      for level <- ~w(routine immediate) do
-        F.check(level)
-        |> Map.put("urgency", %{"crit" => level})
-        |> put_in(["outputs", Access.at(0), "condition"], %{
-          "namespace" => "shared.storage",
-          "key" => "orders.disk",
-          "label" => "Orders"
-        })
+  for change <- [:maintenance, :recovery] do
+    test "shared urgency follows #{change} of the strongest supporter without editing the opening" do
+      checks =
+        for level <- ~w(routine immediate) do
+          F.check(level)
+          |> Map.put("urgency", %{"crit" => level})
+          |> put_in(["outputs", Access.at(0), "condition"], %{
+            "namespace" => "shared.storage",
+            "key" => "orders.disk",
+            "label" => "Orders"
+          })
+        end
+
+      p = publish(checks)
+      [fast, slow] = F.assignments(p)
+      assert disposition(ingest(sample(slow, "CRIT", 1))) == "current"
+      [[event, original]] = work()
+      assert {:ok, [first | _]} = Q.stage(event)
+      assert first.projection["delivery_class"] == "routine"
+      assert disposition(ingest(sample(fast, "CRIT", 1))) == "current"
+      assert {:ok, :held} = Q.admit(first.id)
+      assert {:ok, rows} = Q.stage(head())
+      urgent = Enum.find(rows, &(&1.projection["delivery_class"] == "immediate"))
+      assert urgent
+
+      case unquote(change) do
+        :maintenance -> assert {:ok, _} = reviewed_maintenance_fixture(fast.id, 3600, "Upgrade")
+        :recovery -> assert disposition(ingest(sample(fast, "OK", 2))) == "current"
       end
 
-    p = publish(checks)
-    [fast, slow] = F.assignments(p)
-    assert disposition(ingest(sample(slow, "CRIT", 1))) == "current"
-    [[event, original]] = work()
-    assert {:ok, [first | _]} = Q.stage(event)
-    assert first.projection["delivery_class"] == "routine"
-    assert disposition(ingest(sample(fast, "CRIT", 1))) == "current"
-    assert {:ok, :held} = Q.admit(first.id)
-    assert {:ok, rows} = Q.stage(head())
-    urgent = Enum.find(rows, &(&1.projection["delivery_class"] == "immediate"))
-    assert urgent
-    assert disposition(ingest(sample(fast, "OK", 2))) == "current"
-    assert {:ok, :held} = Q.admit(urgent.id)
-    assert {:ok, {_, _, bytes}} = Q.admit(first.id)
-    assert Jason.decode!(bytes)["urgency"] == "routine"
-    assert [event, original] in work()
+      assert {:ok, :held} = Q.admit(urgent.id)
+      assert {:ok, {_, _, bytes}} = Q.admit(first.id)
+      assert Jason.decode!(bytes)["urgency"] == "routine"
+      assert [event, original] in work()
+    end
   end
 
   test "a bulk upload reads timing once per shared snapshot and staging never re-reads configuration" do
@@ -223,8 +230,8 @@ defmodule Mondek.NotificationSourceUrgencyTest do
     assert Enum.any?(row.warnings, &String.contains?(&1, "first authorization"))
   end
 
-  test "live queue and batch eligibility follow the admitted check and a new impact override" do
-    p = publish([Map.put(F.check(), "urgency", %{"crit" => "routine", "warn" => "immediate"})])
+  defp live_assignment(levels) do
+    p = publish([Map.put(F.check(), "urgency", levels)])
     [a] = F.assignments(p)
 
     route = %{
@@ -235,6 +242,16 @@ defmodule Mondek.NotificationSourceUrgencyTest do
       "batch" => %{},
       "destinations" => ["a"]
     }
+
+    protected =
+      route
+      |> Map.delete("batch")
+      |> Map.merge(%{
+        "id" => "direct",
+        "recipient" => "support",
+        "destinations" => ["b"],
+        "protected" => true
+      })
 
     rule = %{
       "id" => "writes",
@@ -257,7 +274,7 @@ defmodule Mondek.NotificationSourceUrgencyTest do
       Mondek.NotificationPolicy.snapshot!(1).manifest
       |> Map.put("batch_hosts", [host])
       |> Map.put("overrides", [rule])
-      |> Map.update!("routes", &[route | &1])
+      |> Map.update!("routes", &[route, protected | &1])
 
     assert {:ok, %{valid: true} = review} =
              Mondek.NotificationProjectPreview.review(%{"manifest" => manifest})
@@ -269,12 +286,52 @@ defmodule Mondek.NotificationSourceUrgencyTest do
                live: true
              )
 
+    a
+  end
+
+  test "a source escalation bypasses an acknowledged Routine window" do
+    a = live_assignment(%{"warn" => "routine", "crit" => "immediate"})
+    now = Mondek.NotificationScheduler.now()
+    time = Monitoring.iso(now)
+
+    report = fn h, n ->
+      sample(a, h, n)
+      |> Map.merge(%{"started_at" => time, "evaluated_at" => time})
+      |> put_in(["results", Access.at(0), "source_at"], time)
+    end
+
+    assert disposition(ingest(report.("WARN", 1), now)) == "current"
+    [job] = Repo.all(from j in Oban.Job, where: j.queue == "notification_staging")
+    assert :ok = Mondek.NotificationStagingWorker.perform(job)
+    assert [[_]] = Repo.query!("SELECT occurrence_id FROM notification_window_members").rows
+
+    assert {:ok, _} =
+             reviewed_acknowledgement_fixture(Repo.one!(Incident).id, 3600, "Checking", now)
+
+    assert disposition(ingest(report.("CRIT", 2), now)) == "current"
+
+    [[event]] =
+      Repo.query!(
+        "SELECT event_id::text FROM notification_decision_work WHERE kind='individual' AND evidence#>>'{facts,0,severity}'='CRIT'"
+      ).rows
+
+    assert queue(event) == "notification_staging_immediate"
+    assert {:ok, [page | _]} = Q.stage(event)
+    assert {:ok, {_, _, bytes}} = Q.admit(page.id)
+    assert Jason.decode!(bytes)["urgency"] == "immediate"
+  end
+
+  test "live queue and batch eligibility follow the admitted check and a new impact override" do
+    a = live_assignment(%{"crit" => "routine", "warn" => "immediate"})
     assert disposition(ingest(sample(a, "CRIT", 1))) == "current"
     [[event, _]] = work()
     assert queue(event) == "notification_staging"
     assert {:ok, rows} = Q.stage(event)
     assert Enum.find(rows, &(&1.destination == "webhook:a")).projection["batch"]
-    refute Enum.find(rows, &(&1.destination == "webhook:b")).projection["batch"]
+    protected = Enum.find(rows, &(&1.destination == "webhook:b")).projection
+    assert protected["protected"]
+    refute protected["batch"]
+    refute protected["exact_case_eligible"]
 
     report =
       sample(a, "CRIT", 2)
