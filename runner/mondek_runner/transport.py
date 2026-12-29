@@ -41,7 +41,12 @@ class WireTimeout(TimeoutError):
 def body_limit(url: str) -> int:
     return (
         4 * 1024 * 1024
-        if urlparse(url).path in ("/api/v1/runner/inventory", "/api/v1/runner/control")
+        if urlparse(url).path
+        in (
+            "/api/v1/runner/inventory",
+            "/api/v1/runner/control",
+            "/api/v1/runner/inventory/urgency-v1",
+        )
         else MAX_BODY
     )
 

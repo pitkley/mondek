@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import importlib
+import json
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import FrozenInstanceError
 from hashlib import sha256
@@ -27,8 +30,10 @@ from mondek_runner.bundle import (
     load_snapshot,
     validate_loaded_app,
 )
+from mondek_runner.connection_diagnostics import ControllerHTTPError
 from mondek_runner.runtime import Runner
 from mondek_runner.state import State
+from mondek_runner.transport import post_json
 
 REV = "a" * 64
 
@@ -238,55 +243,202 @@ app=Consumer(source_id="demo", environment=Environment("prod"),
                 state.close()
 
 
+FEATURE = "notification_urgency_v1"
+PATH = "http://local.invalid/api/v1/runner/inventory/urgency-v1"
+RECEIPT = {"inventory_revision": 1, "admitted_features": [FEATURE]}
+CONTROL = {"assignments": [], "authorized": {}, "assignments_authoritative": True}
+
+
 class PublicationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cached_inventory_guard_preserves_control(self):
-        for check_level, output, excluded, allowed in [
-            (Urgency(warn="routine"), None, False, False),
-            (None, Urgency(crit="immediate"), False, False),
-            (Urgency(crit="routine"), None, True, True),
-            (Urgency(), None, False, True),
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.now = 0
+        self.calls = []
+
+    def runner(self, transport, check_level=None, output=None, excluded=False):
+        checks, coverage = inventory(check_level, output, excluded=excluded)
+        path = self.directory / str(len(self.calls))
+        state = State(path)
+        state.record_inventory(
+            dict(
+                source_id="demo", source_revision=REV, checks=checks, coverage=coverage
+            )
+        )
+        state.close()
+        restored = State(path)
+        self.addCleanup(restored.close)
+        runner = Runner(
+            restored,
+            "http://local.invalid",
+            consumer="demo:app",
+            transport=transport,
+            monotonic=lambda: self.now,
+        )
+        runner.inventory_ready.set()
+        return runner
+
+    async def test_first_post_before_control_and_legacy_compatibility(self):
+        def controller(url, payload, timeout):
+            self.calls.append(url)
+            if url.endswith("/control"):
+                return {**CONTROL, "features": [FEATURE]}
+            return RECEIPT if url == PATH else {"inventory_revision": 1}
+
+        for check_level, output, excluded, dedicated in [
+            (Urgency(warn="routine"), None, False, True),
+            (None, Urgency(crit="immediate"), False, True),
+            (Urgency(crit="routine"), None, True, False),
+            (Urgency(), None, False, False),
         ]:
-            checks, coverage = inventory(check_level, output, excluded=excluded)
-            with tempfile.TemporaryDirectory() as directory:
-                state = State(Path(directory))
-                state.record_inventory(
-                    dict(
-                        source_id="demo",
-                        source_revision=REV,
-                        checks=checks,
-                        coverage=coverage,
-                    )
+            runner = self.runner(controller, check_level, output, excluded)
+            task = asyncio.create_task(runner.control())
+            try:
+                await asyncio.wait_for(runner.registered.wait(), 3)
+                expected = PATH if dedicated else PATH.removesuffix("/urgency-v1")
+                self.assertEqual(
+                    self.calls[-2:],
+                    [expected, "http://local.invalid/api/v1/runner/control"],
                 )
-                calls = []
-
-                def controller(url, payload, timeout, calls=calls):
-                    calls.append(url.rsplit("/", 1)[1])
-                    if url.endswith("/inventory"):
-                        return {"inventory_revision": 1}
-                    return {
-                        "assignments": [],
-                        "authorized": {},
-                        "assignments_authoritative": True,
-                    }
-
-                runner = Runner(
-                    state,
-                    "http://local.invalid",
-                    consumer="demo:app",
-                    transport=controller,
+                self.assertEqual(
+                    runner.inventory_sent_session, (runner.state.session_id, 1)
                 )
-                runner.inventory_ready.set()
-                task = asyncio.create_task(runner.control())
-                try:
-                    await asyncio.wait_for(runner.registered.wait(), 3)
-                    self.assertEqual(
-                        calls[:2], ["inventory", "control"] if allowed else ["control"]
-                    )
-                    if not allowed:
-                        self.assertIn("urgency", runner.inventory_publish_error)
-                        self.assertIsNone(runner.inventory_sent_session)
-                        self.assertNotIn("inventory", runner.connection_diagnostics)
-                finally:
-                    runner.stopped.set()
-                    await task
-                    state.close()
+                self.assertIsNone(runner.inventory_publish_error)
+            finally:
+                runner.stopped.set()
+                await task
+
+    async def test_unsupported_controller_keeps_polling_then_retries_on_upgrade(self):
+        def controller(url, payload, timeout):
+            self.calls.append(url)
+            if url == PATH:
+                if len(self.calls) == 1:
+                    raise ControllerHTTPError(url, 404, {})
+                return RECEIPT
+            if len(self.calls) == 2:
+                return CONTROL
+            return {**CONTROL, "features": [FEATURE]}
+
+        runner = self.runner(controller, Urgency(crit="immediate"))
+
+        async def pause(seconds):
+            if len(self.calls) == 2:
+                self.assertIn("unsupported", runner.inventory_publish_error)
+                self.assertEqual(runner.inventory_retry_at, 60)
+                self.assertTrue(runner.registered.is_set())
+                self.now = 30
+            if len(self.calls) >= 5:
+                runner.stopped.set()
+
+        runner.pause = pause
+        await asyncio.wait_for(runner.control(), 3)
+        self.assertEqual(
+            [url.split("/")[-1] for url in self.calls],
+            ["urgency-v1", "control", "control", "urgency-v1", "control"],
+        )
+        self.assertIsNone(runner.inventory_publish_error)
+
+    async def test_ambiguous_receipts_and_downgrade_never_use_plain_endpoint(self):
+        for response in [
+            {"inventory_revision": 1},
+            {**RECEIPT, "inventory_revision": True},
+            {**RECEIPT, "inventory_revision": 2},
+            {**RECEIPT, "admitted_features": FEATURE},
+            ControllerHTTPError(PATH, 403, {}),
+            ControllerHTTPError(PATH, 404, {}),
+            ControllerHTTPError(PATH, 405, {}),
+            ControllerHTTPError(PATH, 413, {}),
+            ControllerHTTPError(PATH, 409, {}),
+            TimeoutError(),
+        ]:
+
+            def transport(url, payload, timeout, response=response):
+                self.calls.append(url)
+                if isinstance(response, Exception):
+                    raise response
+                return response
+
+            runner = self.runner(transport, Urgency(warn="routine"))
+            runner._observe_urgency_support({"features": [FEATURE]})
+            await runner._publish_inventory(runner.inventory)
+            self.assertIsNone(runner.inventory_sent_session)
+            self.assertIn("urgency", runner.inventory_publish_error)
+            if getattr(response, "code", None) in (403, 404):
+                self.assertIn("gateway grants", runner.inventory_publish_error)
+            self.assertEqual(self.calls[-1], PATH)
+
+    async def test_changed_hint_republishes_once_and_fences_old_reply(self):
+        posted = threading.Event()
+        release = threading.Event()
+
+        def transport(url, payload, timeout):
+            self.calls.append(url)
+            if len(self.calls) == 2:
+                posted.set()
+                release.wait(3)
+            return RECEIPT
+
+        runner = self.runner(transport, Urgency(crit="routine"))
+        await runner._publish_inventory(runner.inventory)
+        runner._observe_urgency_support({"features": [FEATURE]})
+        await runner._publish_inventory(runner.inventory)
+        self.assertEqual(self.calls, [PATH])
+        runner._observe_urgency_support({})
+        task = asyncio.create_task(runner._publish_inventory(runner.inventory))
+        try:
+            self.assertTrue(await asyncio.to_thread(posted.wait, 2))
+            runner._observe_urgency_support({"features": [FEATURE]})
+        finally:
+            release.set()
+            await task
+        self.assertIsNone(runner.inventory_sent_session)
+        await runner._publish_inventory(runner.inventory)
+        self.assertEqual(self.calls, [PATH] * 3)
+        self.assertEqual(runner.inventory_sent_session, (runner.state.session_id, 1))
+
+    async def test_reconnect_rechecks_admission_and_preserves_spool(self):
+        def transport(url, payload, timeout):
+            self.calls.append(url.rsplit("/", 1)[1])
+            if url == PATH:
+                if len(self.calls) == 1:
+                    return RECEIPT
+                raise ControllerHTTPError(url, 404, {})
+            if len(self.calls) == 3:
+                raise TimeoutError()
+            return {**CONTROL, "features": [FEATURE]}
+
+        runner = self.runner(transport, Urgency(crit="immediate"))
+        report = dict(
+            id="event",
+            assignment_id="probe",
+            sequence=1,
+            started_at="2026-01-01T00:00:00Z",
+        )
+        runner.state.complete(report)
+
+        async def pause(seconds):
+            if len(self.calls) >= 5:
+                runner.stopped.set()
+
+        runner.pause = pause
+        await asyncio.wait_for(runner.control(), 3)
+        self.assertEqual(
+            self.calls, ["urgency-v1", "control", "control", "urgency-v1", "control"]
+        )
+        self.assertTrue(runner.registered.is_set())
+        self.assertIsNone(runner.inventory_sent_session)
+        self.assertIn("gateway grants", runner.inventory_publish_error)
+        self.assertEqual(runner.state.batch(), [report])
+
+    def test_inventory_body_limit(self):
+        with patch(
+            "mondek_runner.transport.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, b'{"response":{}}'),
+        ) as send:
+            size = 4 * 1024 * 1024 - len(json.dumps({"x": ""}, separators=(",", ":")))
+            post_json(PATH, {"x": "x" * size}, 15)
+            self.assertEqual(len(send.call_args.kwargs["input"]), 4 * 1024 * 1024)
+            with self.assertRaisesRegex(ValueError, "payload cap"):
+                post_json(PATH, {"x": "x" * (size + 1)}, 15)
+            send.assert_called_once()
