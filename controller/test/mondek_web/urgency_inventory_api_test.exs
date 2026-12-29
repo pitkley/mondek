@@ -13,15 +13,6 @@ defmodule MondekWeb.UrgencyInventoryAPITest do
   @feature "notification_urgency_v1"
 
   setup do
-    previous = Application.fetch_env(:mondek, :notification_urgency_v1)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:mondek, :notification_urgency_v1, value)
-        :error -> Application.delete_env(:mondek, :notification_urgency_v1)
-      end
-    end)
-
     plain = F.publication([F.candidate(F.check())])
 
     declared =
@@ -35,15 +26,11 @@ defmodule MondekWeb.UrgencyInventoryAPITest do
     {:ok, plain: plain, declared: declared, control: control}
   end
 
-  test "disabled support neither acknowledges declarations nor advertises the feature", ctx do
-    Application.put_env(:mondek, :notification_urgency_v1, false)
-    assert request(@path, ctx.declared, 409)["error"]["code"] == "urgency_unavailable"
-    refute request("/api/v1/runner/control", ctx.control, 200)["features"]
+  test "ordinary inventory remains compatible without a feature receipt", ctx do
     refute request(@inventory, ctx.plain, 200)["admitted_features"]
   end
 
   test "the first inventory can precede control and its receipt survives a retry", ctx do
-    Application.put_env(:mondek, :notification_urgency_v1, true)
     assert request(@inventory, ctx.declared, 422)["error"]["message"] =~ "reserved"
     assert request(@path, ctx.plain, 422)["error"]["message"] =~ "nonempty"
 
@@ -60,7 +47,6 @@ defmodule MondekWeb.UrgencyInventoryAPITest do
   end
 
   test "the dedicated inventory path accepts through 4 MiB", ctx do
-    Application.put_env(:mondek, :notification_urgency_v1, true)
     body = Jason.encode!(ctx.declared)
     padded = body <> :binary.copy(" ", 4_194_304 - byte_size(body))
     assert request(@path, padded, 200)["accepted_checks"] == 1

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule MondekWeb.API.V1.RunnerController do
   use MondekWeb.API.Controller
-  alias Mondek.{Inventory, Monitoring}
+  alias Mondek.Monitoring
 
   def open_api_operation(:urgency_inventory),
     do: MondekWeb.API.Contract.operation(:urgency_inventory)
@@ -13,18 +13,8 @@ defmodule MondekWeb.API.V1.RunnerController do
 
   def inventory(conn, params), do: respond(conn, Monitoring.inventory(params))
 
-  def urgency_inventory(conn, params) do
-    if Inventory.urgency_enabled?() do
-      respond(conn, Monitoring.inventory(params, :urgency_v1))
-    else
-      error(
-        conn,
-        409,
-        "urgency_unavailable",
-        "This controller cannot admit urgency declarations."
-      )
-    end
-  end
+  def urgency_inventory(conn, params),
+    do: respond(conn, Monitoring.inventory(params, :urgency_v1))
 
   def observations(conn, params) do
     result =
@@ -84,13 +74,8 @@ defmodule MondekWeb.API.V1.RunnerController do
     end
   end
 
-  defp control_reply(conn, {:ok, receipt}) do
-    if Inventory.urgency_enabled?() do
-      reply(conn, Map.put(receipt, "features", ["notification_urgency_v1"]))
-    else
-      reply(conn, receipt)
-    end
-  end
+  defp control_reply(conn, {:ok, receipt}),
+    do: reply(conn, Map.put(receipt, "features", ["notification_urgency_v1"]))
 
   defp control_reply(conn, error), do: respond(conn, error)
 
