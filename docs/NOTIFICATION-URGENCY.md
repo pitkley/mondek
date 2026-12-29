@@ -49,7 +49,7 @@ Both previews resolve a qualified impact before choosing paths. Missing impact e
 
 Each fact needs a unique `id` and 1–16 distinct recipient IDs in `recipients`. Use one of the following forms.
 
-- A health fact supplies `source_id`, `check_key`, `output_key` and `severity` (WARN, CRIT, UNKNOWN or OK). Optional `condition` and `impact_key` identify shared and material facts. UNKNOWN and OK do not request a health page. Optional `check_urgency` and `output_urgency` objects simulate future declarations with `warn` or `crit` set to `routine` or `immediate`. The SDK and runner protocol remain unchanged.
+- A health fact supplies `source_id`, `check_key`, `output_key` and `severity` (WARN, CRIT, UNKNOWN or OK). Optional `condition` and `impact_key` identify shared and material facts. UNKNOWN and OK do not request a health page. Optional `check_urgency` and `output_urgency` objects simulate [SDK declarations](SDK.md#a-first-check) before publication with `warn` or `crit` set to `routine` or `immediate`. Use the [notification project preview](NOTIFICATION-PROJECT.md) to inspect admitted values.
 - A loss fact supplies either `runner_id` or `coverage_source_id`. It has no severity.
 
 Example recipients and interrupting flags are assumptions. The preview cannot verify publisher identity, permissions, endpoint ownership or availability. It has no apply operation. The scenario format is separate from the proposed project so examples cannot grant access.

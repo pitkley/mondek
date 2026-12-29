@@ -122,8 +122,9 @@ defmodule Mondek.NotificationEvidence do
     mixed = length(variants) > 1
     # Adoption may reference an older observation. Raw freshness may also
     # differ from the authorized sustain contract that qualified this alert.
-    "observation:" <> observation =
-      source = Enum.find(ids, &String.starts_with?(&1, "observation:"))
+    # Every individual outcome includes its observation, even a deferred flap.
+    source = Enum.find(ids, &String.starts_with?(&1, "observation:"))
+    "observation:" <> observation = source
 
     {s, a, declarations} =
       Repo.one!(
@@ -209,14 +210,21 @@ defmodule Mondek.NotificationEvidence do
           on: i.stream_id == s.id,
           join: a in Assignment,
           on: a.id == i.assignment_id,
+          # Retention pins the effective observation even for pre-upgrade
+          # sustain state. A newer raw measurement may still be qualifying.
+          left_join: o in Observation,
+          on:
+            o.assignment_id == s.assignment_id and
+              o.id == fragment("(?->>'effective_observation_id')::uuid", s.sustain),
           left_join: c in Configuration,
           on:
             c.assignment_id == s.assignment_id and
               c.generation ==
                 fragment(
-                  "COALESCE(?->>'effective_generation', ?->>'confirmed_generation')::integer",
+                  "CASE WHEN ?->>'effective_observation_id' IS NULL THEN (?->>'confirmed_generation')::integer ELSE ? END",
                   s.sustain,
-                  s.current
+                  s.current,
+                  o.generation
                 ),
           where: i.condition_incident_id == ^id and i.status == "open",
           order_by: i.id,
