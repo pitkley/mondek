@@ -107,6 +107,95 @@ defmodule Mondek.NotificationSourceUrgencyTest do
     assert [event, original] in work()
   end
 
+  test "a bulk upload reads timing once per shared snapshot and staging never re-reads configuration" do
+    checks =
+      for n <- 1..4 do
+        F.check("member-#{n}")
+        |> Map.put("urgency", %{"crit" => "routine"})
+        |> put_in(["outputs", Access.at(0), "condition"], %{
+          "namespace" => "shared.storage",
+          "key" => "orders.disk",
+          "label" => "Orders"
+        })
+      end
+
+    p = publish(checks)
+    reports = Enum.map(F.assignments(p), &sample(&1, "CRIT", 1))
+    handler = make_ref()
+    counter = :counters.new(2, [])
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:mondek, :repo, :query],
+        &__MODULE__.count_configuration/4,
+        {self(), counter}
+      )
+
+    try do
+      assert {:ok, %{"dispositions" => results}} = Monitoring.ingest(envelope(reports), at())
+      assert Enum.all?(results, &(&1["disposition"] == "current"))
+      assert :counters.get(counter, 1) == 4
+      reads = :counters.get(counter, 2)
+      assert {:ok, [_ | _]} = Q.stage(head())
+      assert :counters.get(counter, 2) == reads
+    after
+      :telemetry.detach(handler)
+    end
+  end
+
+  def count_configuration(_, _, %{query: query}, {owner, counter}) when owner == self() do
+    if query =~ "configurations", do: :counters.add(counter, 2, 1)
+
+    if query =~ "urgency_admitted" and query =~ "jsonb_array_elements",
+      do: :counters.add(counter, 1, 1)
+  end
+
+  def count_configuration(_, _, _, _), do: :ok
+
+  for kind <- [:individual, :condition] do
+    test "qualified #{kind} timing survives removal and a tighter pending freshness" do
+      check = put_in(F.check(), ["outputs", Access.at(0), "sustain_seconds"], 5)
+
+      check =
+        if unquote(kind) == :condition,
+          do:
+            put_in(check, ["outputs", Access.at(0), "condition"], %{
+              "namespace" => "shared.storage",
+              "key" => "orders.disk",
+              "label" => "Orders"
+            }),
+          else: check
+
+      p = publish([Map.put(check, "urgency", %{"warn" => "immediate"})])
+      [a] = F.assignments(p)
+
+      removed = %{
+        p
+        | "inventory_revision" => 2,
+          "checks" => [%{check | "freshness_seconds" => 1}]
+      }
+
+      assert {:ok, _} = Monitoring.inventory(removed, at())
+
+      for {seq, t} <- [{1, 1}, {2, 6}] do
+        source = Monitoring.iso(DateTime.add(at(), t))
+
+        report =
+          sample(a, "WARN", seq)
+          |> Map.merge(%{"started_at" => source, "evaluated_at" => source})
+          |> put_in(["results", Access.at(0), "source_at"], source)
+
+        assert disposition(ingest(report, DateTime.add(at(), t + 2))) == "current"
+      end
+
+      assert Repo.one!(Mondek.ResultStream).current["knowledge"] == "stale"
+      [[event, _]] = work()
+      assert {:ok, [first | _]} = Q.stage(event)
+      assert first.projection["delivery_class"] == "immediate"
+    end
+  end
+
   test "a replacement target has no authorization from the previous stream" do
     p = publish([put_in(F.check(), ["outputs", Access.at(0), "urgency"], %{"crit" => "routine"})])
 
