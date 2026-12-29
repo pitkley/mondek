@@ -2070,7 +2070,7 @@ defmodule Mondek.Inspection do
     end
   end
 
-  @doc "Inspect an exact retained notification independently of list filters and page boundaries."
+  @doc "Add presentation details to one notification without changing the HTTP payload."
   def preview_notification(id, at) do
     if detail = notification_detail(id, at) do
       oversized =
@@ -2079,33 +2079,49 @@ defmodule Mondek.Inspection do
             where: m.occurrence_id == ^Ecto.UUID.dump!(id) and m.oversized == true
         )
 
-      ids = Enum.map(detail["attempts"], &Ecto.UUID.dump!(&1["id"]))
+      detail |> Map.put("oversized", oversized) |> preview_attempts()
+    end
+  end
 
-      summaries =
+  @doc "Label each visible attempt by its own transport evidence, including individual retries."
+  def preview_attempts(detail) do
+    notices = detail["occurrences"] || [detail["occurrence"]]
+    attempts = detail["attempts"] || []
+    visible = attempts ++ Enum.flat_map(notices, &List.wrap(&1["latest_attempt"]))
+    destinations = Map.new(notices, &{&1["id"], &1["destination"]})
+    ids = visible |> Enum.map(&Ecto.UUID.dump!(&1["id"])) |> Enum.uniq()
+
+    summaries =
+      if ids == [] do
+        MapSet.new()
+      else
         Repo.all(
           from l in "notification_burst_links", where: l.attempt_id in ^ids, select: l.attempt_id
         )
         |> MapSet.new()
-
-      mark = fn
-        nil ->
-          nil
-
-        attempt ->
-          Map.put(
-            attempt,
-            "routine_summary",
-            MapSet.member?(summaries, Ecto.UUID.dump!(attempt["id"]))
-          )
       end
 
-      detail
-      |> Map.put("oversized", oversized)
-      |> update_in(["attempts"], &Enum.map(&1, mark))
-      |> update_in(["occurrence", "latest_attempt"], mark)
+    mark = fn
+      nil ->
+        nil
+
+      attempt ->
+        Map.merge(attempt, %{
+          "routine_summary" => MapSet.member?(summaries, Ecto.UUID.dump!(attempt["id"])),
+          "smtp" => match?("mailto:" <> _, destinations[attempt["occurrence_id"]])
+        })
+    end
+
+    detail = Map.put(detail, "attempts", Enum.map(attempts, mark))
+
+    if detail["occurrence"] do
+      update_in(detail, ["occurrence", "latest_attempt"], mark)
+    else
+      update_in(detail, ["occurrences", Access.all(), "latest_attempt"], mark)
     end
   end
 
+  @doc "Inspect an exact retained notification independently of list filters and page boundaries."
   def notification_detail(id, at) do
     with true <- uuid?(id),
          %Occurrence{} = occurrence <- Repo.get(Occurrence, id),

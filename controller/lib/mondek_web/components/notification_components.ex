@@ -64,6 +64,7 @@ defmodule MondekWeb.NotificationComponents do
   end
 
   defp attempt_response(%{"http_status" => status}) when is_integer(status), do: "HTTP #{status}"
+  defp attempt_response(%{"status" => "accepted", "smtp" => true}), do: "SMTP relay accepted"
   defp attempt_response(%{"status" => "accepted"}), do: nil
   defp attempt_response(attempt), do: attempt["error"] || "No receiver response yet"
 

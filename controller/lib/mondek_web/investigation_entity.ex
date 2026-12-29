@@ -158,6 +158,7 @@ defmodule MondekWeb.InvestigationEntity do
             standalone? && !override["active"] && !is_nil(provider_decisions["provider"])
 
           detail
+          |> Mondek.Inspection.preview_attempts()
           |> Map.put("correlation_candidates", candidates)
           |> Map.put("relationships", relationships)
           |> Map.put(

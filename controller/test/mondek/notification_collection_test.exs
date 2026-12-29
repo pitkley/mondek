@@ -1900,9 +1900,9 @@ defmodule Mondek.NotificationCollectionTest do
     import Phoenix.ConnTest, only: [get: 2]
     import Phoenix.LiveViewTest
 
-    [[peer]] =
+    [[peer, incident]] =
       Repo.query!(
-        "SELECT occurrence_id::text FROM notification_window_members WHERE frozen LIMIT 1"
+        "SELECT occurrence_id::text,incident_id::text FROM notification_window_members WHERE frozen LIMIT 1"
       ).rows
 
     for {suffix, surface} <- [{"", "#overview-panel"}, {"/full", "#notification-page"}] do
@@ -1918,6 +1918,12 @@ defmodule Mondek.NotificationCollectionTest do
       assert has_element?(view, scope <> " [data-delivery-event] li", "Routine summary")
       refute has_element?(view, scope <> " [data-batch-size-warning]")
       refute has_element?(view, scope, "SMTP relay")
+
+      {:ok, owner, _} =
+        live(Phoenix.ConnTest.build_conn(), "/incidents/health/#{incident}#{suffix}")
+
+      owner_scope = if suffix == "", do: "#overview-panel", else: "#incident-page"
+      assert has_element?(owner, owner_scope <> " td", "Accepted · Routine summary")
     end
 
     assert [[1]] =
