@@ -14,6 +14,8 @@ defmodule NotificationBurstRestart do
         NotificationUpgradeHistory.seed(manifest)
       end)
 
+    [] = incomplete_groups()
+    :ok = Mondek.Release.check_group_receipts()
     reserved = history.reserved
 
     change = fn sql ->
@@ -79,6 +81,35 @@ defmodule NotificationBurstRestart do
         )
       end)
 
+    # One surviving peer is insufficient evidence, even at position zero.
+    {:ok, [[attempt, digest, leader]], _} =
+      Ecto.Migrator.with_repo(Repo, fn _ ->
+        Repo.query!(
+          "DELETE FROM notification_envelope_members WHERE envelope_id=$1 AND position=1 RETURNING attempt_id,digest,leader_job_id",
+          [history.group]
+        ).rows
+      end)
+
+    [^leader] = incomplete_groups()
+    reason = "Incomplete or inconsistent notification group evidence for job #{leader}"
+
+    try do
+      Mondek.Release.check_group_receipts()
+      raise "preflight accepted partial group"
+    rescue
+      error in RuntimeError -> ^reason = error.message
+    end
+
+    rejected!(reason)
+
+    {:ok, _, _} =
+      Ecto.Migrator.with_repo(Repo, fn _ ->
+        Repo.query!(
+          "INSERT INTO notification_envelope_members(attempt_id,envelope_id,position,digest,leader_job_id) VALUES ($1,$2,1,$3,$4)",
+          [attempt, history.group, digest, leader]
+        )
+      end)
+
     Mondek.Release.migrate()
     Mondek.Release.migrate()
 
@@ -92,12 +123,27 @@ defmodule NotificationBurstRestart do
     history
   end
 
+  # Postgrex accepts one statement. Run the operator query without its
+  # psql transaction wrapper against this isolated, stopped fixture.
+  defp incomplete_groups do
+    query =
+      Path.expand("../../scripts/notification_upgrade_check.sql", __DIR__)
+      |> File.read!()
+      |> String.split("READ ONLY;")
+      |> List.last()
+      |> String.split(";")
+      |> hd()
+
+    {:ok, rows, _} = Ecto.Migrator.with_repo(Repo, fn _ -> Repo.query!(query).rows end)
+    for ["incomplete group evidence", id, nil, nil] <- rows, do: id
+  end
+
   defp rejected!(reason) do
     try do
       Mondek.Release.migrate()
       raise "invalid ownership passed startup"
     rescue
-      error in Postgrex.Error ->
+      error in [Postgrex.Error, RuntimeError] ->
         unless String.contains?(Exception.message(error), reason),
           do: reraise(error, __STACKTRACE__)
     end
@@ -252,7 +298,8 @@ defmodule NotificationBurstRestart do
 
       %{
         upgraded_occurrences: length(prior),
-        rejected_starts: if(history, do: ~w(epoch conflict group attempt credit), else: []),
+        rejected_starts:
+          if(history, do: ~w(epoch conflict group attempt credit partial_group), else: []),
         historical_receipts_settled: if(history, do: 3, else: 0),
         phase: phase,
         calibration: calibration,

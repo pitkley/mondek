@@ -97,6 +97,10 @@ defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
     END $$
     """
 
+    # Do this inside the claims transaction. A repaired receipt must be
+    # reconsidered in full when startup retries the backfill.
+    execute(fn -> Mondek.Upgrade.GroupReceipts.check!() end)
+
     execute """
     INSERT INTO notification_claims
       SELECT o.obligation_id,o.id,o.message_version,r.epoch,r.batch_id,'reservation',r.batch_id

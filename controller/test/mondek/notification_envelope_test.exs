@@ -23,7 +23,7 @@ defmodule Mondek.NotificationEnvelopeTest do
       for {health, key, index} <- [
             {"WARN", "capacity", 1},
             {"WARN", "readiness", 2},
-            {"CRIT", "backlog", 3}
+            {if(ctx[:three_routine], do: "WARN", else: "CRIT"), "backlog", 3}
           ] do
         assignment = "10000000-0000-4000-8000-00000000000#{index}"
 
@@ -64,6 +64,41 @@ defmodule Mondek.NotificationEnvelopeTest do
       )
 
     {:ok, _} = CaseControls.apply(preview["review_token"], at())
+  end
+
+  @tag three_routine: true
+  test "a pending receipt needs the full ordered group even when only the last link is missing",
+       %{rows: rows} do
+    ids = Enum.map(rows, fn {o, _} -> o.id end)
+    assert {:ok, envelope} = Q.admit_group(ids)
+
+    job =
+      Mondek.NotificationCaseProbe.new(%{"receipt" => %{"group" => envelope.id}})
+      |> Oban.insert!()
+
+    Mondek.NotificationEnvelope.bind!(envelope.id, job.id)
+    assert :ok = Mondek.Upgrade.GroupReceipts.check!()
+
+    for position <- 0..2 do
+      assert {:error, :checked} =
+               Repo.transaction(fn ->
+                 %{num_rows: 1} =
+                   Repo.query!(
+                     "DELETE FROM notification_envelope_members WHERE envelope_id=$1 AND position=$2",
+                     [Ecto.UUID.dump!(envelope.id), position]
+                   )
+
+                 assert_raise RuntimeError,
+                              "Incomplete or inconsistent notification group evidence for job #{job.id}",
+                              fn ->
+                                Mondek.Upgrade.GroupReceipts.check!()
+                              end
+
+                 Repo.rollback(:checked)
+               end)
+    end
+
+    assert :ok = Mondek.Upgrade.GroupReceipts.check!()
   end
 
   @tag protected_warn: true

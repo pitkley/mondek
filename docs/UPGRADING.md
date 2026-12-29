@@ -24,11 +24,17 @@ Pause ingestion and operator changes, stop the 0.0.19 controllers and workers cl
 psql -X -v ON_ERROR_STOP=1 -f scripts/notification_upgrade_check.sql
 ```
 
-Zero rows means no known conflict. A pending receipt alone is supported. The check lists one row per direct attempt or group member. It cannot reconstruct missing members of a partially retained group. Treat a query failure, an invalid credit, missing receipt evidence or a conflicting claim as a reason to postpone the upgrade.
+Zero rows means no known conflict. A pending receipt alone is supported. The SQL check lists one row per direct attempt or group member and detects incomplete groups such as a singleton, a position gap or inconsistent leader jobs. It cannot detect every missing suffix. If any grouped receipts are pending or you are unsure, run the new controller’s read-only check against the same stopped database. For the packaged image, override the normal entrypoint so it cannot start migrations or workers.
 
-If an earlier receipt and a replacement both own work, keep 0.0.19 and let its workers finish pending receipts under the existing delivery policy. Normal delivery can resume while the workers run. Stop them again and repeat the check. If migration has already started, restore the matching pre-upgrade backup and configuration before starting 0.0.19. Take a new backup after the check passes. Investigate persistent errors with the job, attempt and obligation IDs returned by the check.
+```sh
+docker compose run --rm --no-deps --entrypoint /app/bin/mondek controller eval 'Mondek.Release.check_group_receipts()'
+```
 
-For unreleased development databases that ran an earlier version of `20261229010000`, restore a pre-migration backup or recreate a disposable database before testing. Those databases can lack the receipt view and validated claims even though the migration is marked applied. Do not edit the migration ledger. Published 0.0.19 does not contain this migration.
+This command exits successfully for complete groups. It rebuilds the ordered group document from the immutable member projections and compares it with the original digest. It does not send notifications. Startup repeats this check in the same transaction that records ownership. A failure identifies the job and rolls back that transaction. Other earlier migrations can remain applied.
+
+Postpone the upgrade on any query error, invalid credit, missing or inconsistent evidence, or conflicting claim. For incomplete groups, preserve the database and compare with a known-complete backup and receiver history. Restore complete evidence before retrying. Do not replay a partially retained receipt, delete jobs or manufacture missing members. A receiver may already have accepted the original group.
+
+For a conflicting claim with complete evidence, let 0.0.19 finish pending receipts under the existing delivery policy. Normal delivery can resume while the workers run. Stop them again and repeat both checks. If migration has already started, restore the matching pre-upgrade backup and configuration before starting 0.0.19. Take a new backup after the checks pass.
 
 ## Routine summary size warnings
 

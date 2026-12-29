@@ -120,13 +120,21 @@ defmodule NotificationUpgradeHistory do
     group = Ecto.UUID.bingenerate()
     job = job(member, %{"group" => Ecto.UUID.load!(group)})
 
+    bodies = for row <- [member, peer], do: %{"fact_id" => Ecto.UUID.load!(row.id)}
+
+    digest =
+      :crypto.hash(
+        :sha256,
+        Jason.encode!(%{"kind" => "exact_case", "members" => bodies, "count" => 2})
+      )
+
     Repo.query!(
       """
       INSERT INTO notification_envelope_members(attempt_id,envelope_id,position,digest,leader_job_id)
-      VALUES ($1,$2,1,sha256('historical envelope'),$3),
-             ($4,$2,2,sha256('historical envelope'),$3)
+      VALUES ($1,$2,0,$5,$3),
+             ($4,$2,1,$5,$3)
       """,
-      [member.attempt, group, job, peer.attempt]
+      [member.attempt, group, job, peer.attempt, digest]
     )
 
     job(direct, %{"attempt" => Ecto.UUID.load!(direct.attempt)})
@@ -159,6 +167,7 @@ defmodule NotificationUpgradeHistory do
 
     %{
       ids: ids,
+      group: group,
       reserved: reserved.id,
       successor: successor,
       peer: closed,
@@ -258,7 +267,7 @@ defmodule NotificationUpgradeHistory do
                               destination,payload,status,inserted_at,projection)
       SELECT $1,$2,$3,$4,$5::bigint,$6,'{}',$7,now(),
         CASE WHEN $8 THEN jsonb_build_object(
-          'recipient','history','owner_kind','individual','purpose','failure','key',$5::bigint::text,
+          'body',jsonb_build_object('fact_id',$1::uuid::text),'recipient','history','owner_kind','individual','purpose','failure','key',$5::bigint::text,
           'event',$9::text,'revision',1,'delivery_class','routine','endpoint',mondek_recipient($6,'{}'))
         END
       """,

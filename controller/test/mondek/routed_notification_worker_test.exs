@@ -456,6 +456,8 @@ defmodule Mondek.RoutedNotificationWorkerTest do
     leader = Repo.update!(Ecto.Changeset.change(b, args: Map.put(b.args, "receipt", receipt)))
     o = Repo.get!(Occurrence, b2.args["occurrence_id"])
 
+    assert :ok = Mondek.Upgrade.GroupReceipts.check!()
+
     assert Mondek.NotificationEnvelope.wait(
              o,
              DateTime.add(Mondek.NotificationScheduler.now(), 3600)
