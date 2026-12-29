@@ -297,6 +297,54 @@ defmodule MondekWeb.NotificationProjectTest do
     request(project, %{"review_token" => empty["review_token"]}, 409)
   end
 
+  test "live validity is generation scoped and does not change policy review" do
+    stream = hd(Repo.all(ResultStream))
+    a = Repo.get!(Assignment, stream.assignment_id)
+    Monitoring.change(a, %{authorized_generation: 1})
+    project = manifest()
+    initial = request(project)
+    review = Map.take(initial, ["review_token"])
+
+    row = fn ->
+      Enum.find(request(project, review)["rows"], &(&1["selector"]["check_key"] == a.source_key))
+    end
+
+    now = DateTime.utc_now()
+    deadline = DateTime.add(now, 60)
+
+    e =
+      Repo.insert!(%Mondek.ContextEvidence{
+        stream_id: stream.id,
+        key: "copy",
+        generation: 1,
+        schema_fingerprint: "schema",
+        observation_id: Ecto.UUID.generate(),
+        sequence: 1,
+        source_at: DateTime.add(now, -60),
+        value: "private-label",
+        expires_at: deadline,
+        version: 1,
+        material_revision: 1
+      })
+
+    assert row.()["context_validity"] == [
+             %{
+               "key" => "copy",
+               "status" => "current",
+               "expires_at" => DateTime.to_iso8601(deadline)
+             }
+           ]
+
+    e = Monitoring.change(e, %{expires_at: now})
+
+    assert row.()["context_validity"] == [
+             %{"key" => "copy", "status" => "unknown", "expires_at" => nil}
+           ]
+
+    Monitoring.change(e, %{generation: 2})
+    refute row.()["context_validity"]
+  end
+
   test "review binds both generations and admitted declarations, using desired only before authorization" do
     a = hd(Repo.all(Assignment))
     project = manifest()

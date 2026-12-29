@@ -24,7 +24,7 @@ defmodule Mondek.NotificationProjectPreview do
     file = Application.get_env(:mondek, :notification_destinations)
     mounted = mounted_file()
 
-    with {:ok, inventory} <- NotificationReviewInventory.read(work_page) do
+    with {:ok, inventory} <- NotificationReviewInventory.read(work_page, page) do
       build(project, manifest, inventory, file, mounted, page, request["review_token"])
     end
   rescue

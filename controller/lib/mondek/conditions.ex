@@ -141,6 +141,14 @@ defmodule Mondek.Conditions do
                ),
              else: attrs
 
+        if Map.has_key?(attrs, :attention_revision),
+          do:
+            Mondek.ContextReassessment.support_changed!(
+              current,
+              health,
+              impact_keys(attrs.impacts)
+            )
+
         Monitoring.change(current, attrs)
         current.condition_incident_id
 
@@ -289,6 +297,8 @@ defmodule Mondek.Conditions do
   end
 
   defp close_contribution!(incident, reason, observation_id, at) do
+    Mondek.ContextReassessment.support_changed!(incident)
+
     attrs =
       Monitoring.end_acknowledgement_attrs!(
         incident,

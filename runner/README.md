@@ -42,6 +42,8 @@ def backup():
 
 Declare 1–8 keys per output, each with 1–16 distinct codes, a maximum age of 1–86,400 seconds and optional directed transitions between distinct codes. Keys and codes match `[a-z][a-z0-9_]{0,31}` and exclude `unknown`. Use the default `None` to omit context. A nonempty binding output list replaces all decorator outputs, including their declarations. Combined schemas per check allow 16 KiB, and each result context allows 1 KiB in compact JSON. Avoid secrets and personal identifiers.
 
+Transitions compare consecutive observed codes, including changes that did not trigger reassessment. Declaring only `["ample", "low"]` catches a direct drop. For `ample` → `medium` → `low`, also declare `["medium", "low"]` to trigger reassessment on arrival at `low`. The current value updates on every accepted change.
+
 Use an absolute UTC validity end with a trailing `Z` and at most six fractional digits. It must follow the source timestamp by no more than the declared maximum age. If the source timestamp is null the evaluation time is used. The runner omits invalid context from the affected result with a bounded diagnostic and retains the underlying measurement. Deferred outputs cannot carry context.
 
 ## Declared coverage

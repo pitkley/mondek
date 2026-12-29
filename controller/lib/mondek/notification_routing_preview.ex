@@ -13,6 +13,8 @@ defmodule Mondek.NotificationRoutingPreview do
   @dynamic ~w(impact_key severity urgency)
   @page_size 10
 
+  def page(scopes, number), do: Enum.slice(scopes, (number - 1) * @page_size, @page_size)
+
   def evaluate(project, scopes, available, page) do
     initial = %{
       rows: [],
@@ -182,7 +184,7 @@ defmodule Mondek.NotificationRoutingPreview do
     }
 
     row = if source, do: Map.put(row, :source_urgency, source), else: row
-    {row, marks}
+    {Map.merge(row, Map.take(scope, [:context_validity])), marks}
   end
 
   defp pending_warnings(%{authorized_generation: nil}),

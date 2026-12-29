@@ -570,7 +570,13 @@ defmodule Mondek.Inventory do
       end
 
     definition =
-      if a.context_admitted, do: Map.put(definition, "context_admitted", true), else: definition
+      if a.context_admitted,
+        do:
+          Map.merge(definition, %{
+            "context_admitted" => true,
+            "context_freshness_seconds" => a.freshness_seconds
+          }),
+        else: definition
 
     if sustain_allowed? and sustaining?(a.outputs),
       do: Map.put(definition, "sustain_freshness_seconds", a.freshness_seconds),
