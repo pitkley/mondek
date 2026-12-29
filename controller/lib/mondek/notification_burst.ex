@@ -273,7 +273,8 @@ defmodule Mondek.NotificationBurst do
 
       s.message in [:direct, :unsupported, :oversized] ->
         [id, job, _] = hd(s.rows)
-        reason = %{direct: "singleton", unsupported: "template", oversized: "oversized"}
+        direct = if length(s.rows) == 1, do: "singleton", else: "size_split"
+        reason = %{direct: direct, unsupported: "template", oversized: "oversized"}
         NotificationCollection.release(checks[id], job, "direct", Map.fetch!(reason, s.message))
         Mondek.NotificationBurstWorker.schedule!(s.key)
         :changed
@@ -698,9 +699,11 @@ defmodule Mondek.NotificationBurst do
                 released_at=CASE WHEN $3 OR c.n>=3 THEN statement_timestamp() ELSE released_at END,
                 release_reason=CASE WHEN $3 OR c.n>=3 THEN 'contention' ELSE release_reason END,
                 state=CASE WHEN $3 OR c.n>=3 THEN 'candidate' ELSE m.state END,
+                detached_sealed_at=CASE WHEN $3 OR c.n>=3 THEN w.sealed_at END,
+                detached_seal_reason=CASE WHEN $3 OR c.n>=3 THEN w.seal_reason END,
                 window_id=CASE WHEN $3 OR c.n>=3 THEN NULL ELSE window_id END,
                 due_at=CASE WHEN $3 OR c.n>=3 THEN statement_timestamp() ELSE due_at END
-              FROM counts c WHERE m.occurrence_id=c.occurrence_id RETURNING m.release_pending
+              FROM counts c, notification_windows w WHERE w.id=$1 AND m.occurrence_id=c.occurrence_id RETURNING m.release_pending
             """,
             [s.key, s.gen, degrade, Enum.map(busy, &dump/1)]
           )
