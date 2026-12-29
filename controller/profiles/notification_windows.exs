@@ -621,7 +621,7 @@ defmodule NotificationWindowsProfile do
     :ok
   end
 
-  def align(mode, n) do
+  def align(mode, n, prior_events \\ []) do
     Repo.query!("ALTER TABLE notification_bursts ADD COLUMN receipt_at timestamptz")
 
     Repo.query!(
@@ -657,7 +657,10 @@ defmodule NotificationWindowsProfile do
 
     if mode in @timed do
       ^n =
-        Repo.query!("UPDATE notification_events SET inserted_at=statement_timestamp()").num_rows
+        Repo.query!(
+          "UPDATE notification_events SET inserted_at=statement_timestamp() WHERE NOT (id=ANY($1))",
+          [prior_events]
+        ).num_rows
     end
   end
 

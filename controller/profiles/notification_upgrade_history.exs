@@ -10,8 +10,33 @@ defmodule NotificationUpgradeHistory do
 
   @destination "mailto:history@example.invalid"
 
-  def seed do
+  def seed(manifest) do
     Fixtures.seed_source_checks()
+
+    endpoints =
+      Mondek.NotificationActivation.endpoint_identities(
+        Application.fetch_env!(:mondek, :notification_destinations)
+      )
+
+    Repo.query!(
+      "INSERT INTO notification_policy_snapshots(revision,manifest,endpoints,actor,live) VALUES(1,$1,$2,'test',true)",
+      [manifest, endpoints]
+    )
+
+    Repo.query!("UPDATE notification_policy_pointer SET revision=1")
+
+    [[event]] =
+      Repo.query!("""
+        WITH e AS (
+          INSERT INTO notification_events(id,owner_id,kind,replay_key,inserted_at,generation)
+          SELECT gen_random_uuid(),id,'individual',gen_random_uuid()::text,now(),1
+          FROM result_streams WHERE result_key='capacity' RETURNING id,owner_id
+        )
+        INSERT INTO notification_decision_work(event_id,kind,owner_id,policy_revision,evidence)
+        SELECT e.id,'individual',s.id,1,jsonb_build_object('assignment_id',s.assignment_id,
+          'boundary','{"kind":"firing"}'::jsonb,'facts','[]'::jsonb,'outcome','created')
+        FROM e JOIN result_streams s ON s.id=e.owner_id RETURNING event_id::text
+      """).rows
 
     [[incident]] =
       Repo.query!("""
@@ -42,7 +67,7 @@ defmodule NotificationUpgradeHistory do
 
     native = message(incident, 1, :legacy, "delivering")
     reserved = message(incident, 2, :legacy, "pending")
-    direct = message(incident, 3, :named, "superseded")
+    direct = message(incident, 3, :named, "superseded", event)
     member = message(incident, 4, :named, "superseded")
     peer = message(closed, 1, :named, "superseded")
     paused = message(incident, 5, :named, "pending")
@@ -136,9 +161,60 @@ defmodule NotificationUpgradeHistory do
       ids: ids,
       reserved: reserved.id,
       successor: successor,
+      peer: closed,
+      accepted: Enum.sort([direct.attempt, member.attempt, peer.attempt]),
+      batch: batch,
       claims: Enum.sort(claims),
       history: history(ids)
     }
+  end
+
+  def settle!(snapshot) do
+    jobs =
+      Repo.query!("SELECT id FROM oban_jobs WHERE args ? 'receipt' AND state='scheduled'").rows
+
+    2 = length(jobs)
+
+    for [id] <- jobs do
+      job = Repo.get!(Oban.Job, id)
+      :ok = Mondek.RoutedNotificationWorker.perform(job)
+      # Manual execution has no Oban executor to acknowledge success.
+      Repo.query!("UPDATE oban_jobs SET state='completed',completed_at=now() WHERE id=$1", [id])
+    end
+
+    {:ok, _} =
+      Repo.transaction(fn ->
+        row = Repo.get!(Mondek.Occurrence, Ecto.UUID.load!(snapshot.reserved))
+        Mondek.CorrelationDelivery.lock_native!(row)
+        Mondek.CorrelationDelivery.release_pending!(row.id)
+      end)
+
+    [["released"]] =
+      Repo.query!("SELECT status FROM correlation_batches WHERE id=$1", [snapshot.batch]).rows
+
+    [["delivered"]] =
+      Repo.query!("SELECT status FROM occurrences WHERE id=$1", [snapshot.successor]).rows
+
+    accepted = snapshot.accepted
+
+    ^accepted =
+      Repo.query!(
+        "SELECT id FROM attempts WHERE occurrence_id=ANY($1) AND status='accepted' ORDER BY id",
+        [snapshot.ids]
+      ).rows
+      |> List.flatten()
+
+    native = Enum.filter(snapshot.claims, fn [_, _, _, _, _, kind, _] -> kind == "native" end)
+
+    ^native =
+      Repo.query!(
+        "SELECT obligation_id,occurrence_id,version,epoch,token,kind,claimant FROM notification_claims"
+      ).rows
+
+    true = history(snapshot.ids)["correlation_credits"] == snapshot.history["correlation_credits"]
+    {:ok, _} = Mondek.RetentionSweeper.sweep(Mondek.Monitoring.now())
+    [] = Repo.query!("SELECT id FROM incidents WHERE id=$1", [snapshot.peer]).rows
+    :ok
   end
 
   defp claim(row, kind, token, owner), do: [row.id, row.id, 1, 2, token, kind, owner]
@@ -170,7 +246,7 @@ defmodule NotificationUpgradeHistory do
     :ok
   end
 
-  defp message(owner, revision, type, status) do
+  defp message(owner, revision, type, status, event \\ nil) do
     id = Ecto.UUID.bingenerate()
     attempt = Ecto.UUID.bingenerate()
     loss = type == :monitoring
@@ -183,7 +259,7 @@ defmodule NotificationUpgradeHistory do
       SELECT $1,$2,$3,$4,$5::bigint,$6,'{}',$7,now(),
         CASE WHEN $8 THEN jsonb_build_object(
           'recipient','history','owner_kind','individual','purpose','failure','key',$5::bigint::text,
-          'revision',0,'delivery_class','routine','endpoint',mondek_recipient($6,'{}'))
+          'event',$9::text,'revision',1,'delivery_class','routine','endpoint',mondek_recipient($6,'{}'))
         END
       """,
       [
@@ -194,7 +270,8 @@ defmodule NotificationUpgradeHistory do
         revision,
         @destination,
         status,
-        type == :named
+        type == :named,
+        event
       ]
     )
 
@@ -270,6 +347,8 @@ defmodule NotificationUpgradeHistory do
   defp history(ids) do
     for {table, filter} <- [
           {"occurrences", "id=ANY($1)"},
+          {"notification_events",
+           "id::text IN (SELECT projection->>'event' FROM occurrences WHERE id=ANY($1))"},
           {"notification_obligations", "id=ANY($1)"},
           {"attempts", "occurrence_id=ANY($1)"},
           {"correlation_credits", "occurrence_id=ANY($1)"},

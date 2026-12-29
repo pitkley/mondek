@@ -7,11 +7,11 @@ defmodule NotificationBurstRestart do
 
   # Start at the last migration shipped in 0.0.19. Stop the old pool
   # before each release startup, including the rejected starts.
-  def upgrade! do
+  def upgrade!(manifest) do
     {:ok, history, _} =
       Ecto.Migrator.with_repo(Repo, fn _ ->
         Ecto.Migrator.run(Repo, :up, to: 20_261_227_020_000, log: false)
-        NotificationUpgradeHistory.seed()
+        NotificationUpgradeHistory.seed(manifest)
       end)
 
     reserved = history.reserved
@@ -115,8 +115,9 @@ defmodule NotificationBurstRestart do
     calibration = NotificationMatched.calibrate()
     ids = Windows.seed(1)
     Windows.policy(ids, "on", ~w(sink peer))
+    prior_events = Repo.query!("SELECT id FROM notification_events").rows |> List.flatten()
     Windows.ingest(ids)
-    Windows.align("live", 10)
+    Windows.align("live", 10, prior_events)
     path = Path.join(System.tmp_dir!(), database <> "-child.json")
 
     try do
@@ -220,6 +221,13 @@ defmodule NotificationBurstRestart do
       if history do
         {:ok, _} = Mondek.RetentionSweeper.sweep(Mondek.Monitoring.now())
         NotificationUpgradeHistory.verify!(history)
+        NotificationUpgradeHistory.settle!(history)
+
+        receive do
+          {:sample, _, _, _, _} -> raise "receipt replay sent another delivery"
+        after
+          0 -> :ok
+        end
       else
         Windows.check_receipts(20)
       end
@@ -240,6 +248,8 @@ defmodule NotificationBurstRestart do
 
       %{
         upgraded_occurrences: length(prior),
+        rejected_starts: if(history, do: ~w(epoch conflict group attempt credit), else: []),
+        historical_receipts_settled: if(history, do: 3, else: 0),
         phase: phase,
         calibration: calibration,
         recovery_ms: elapsed,
