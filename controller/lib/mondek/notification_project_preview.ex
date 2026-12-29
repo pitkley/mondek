@@ -64,8 +64,8 @@ defmodule Mondek.NotificationProjectPreview do
   @doc false
   def digest(manifest, inventory, file, mounted) do
     # Incident state, runtime impacts and work are live annotations. Only
-    # published scopes and selectors determine the policy review boundary.
-    scopes = Enum.map(inventory.scopes, &{&1.id, &1.selector})
+    # published scopes, selectors and generation-bound declarations determine the review boundary.
+    scopes = Enum.map(inventory.scopes, &{&1.id, &1.selector, Map.get(&1, :source_urgency)})
 
     state =
       {inventory.revision, manifest, scopes, inventory.generation, identity(file),

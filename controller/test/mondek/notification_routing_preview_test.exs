@@ -212,6 +212,40 @@ defmodule Mondek.NotificationRoutingPreviewTest do
     assert warning =~ "CRIT is unspecified"
   end
 
+  test "ordinary and observed impact actions use admitted declarations beneath overrides" do
+    declarations = %{
+      "check" => %{"warn" => "immediate", "crit" => "immediate"},
+      "output" => %{"crit" => "routine"}
+    }
+
+    scope = Map.merge(@scope, %{impacts: ["last-copy"], source_urgency: %{current: declarations}})
+
+    rule = %{
+      "id" => "risk",
+      "source_id" => "database",
+      "check_key" => "backup.prod",
+      "output_key" => "restore",
+      "impact_key" => "last-copy",
+      "priority" => 2,
+      "crit" => "immediate"
+    }
+
+    assert [row] = review(%{"overrides" => [rule]}, [scope]).rows
+    assert row.source_urgency.current == declarations
+    assert [warning] = row.warnings
+    assert warning =~ "CRIT"
+
+    assert [
+             %{destinations: ["pager"], preference: %{origin: "source_check"}},
+             %{destinations: ["pager"], preference: %{origin: "source_check"}},
+             %{destinations: ["mail"], preference: %{origin: "source_output"}},
+             %{
+               destinations: ["pager"],
+               preference: %{origin: "controller_override", rule_id: "risk"}
+             }
+           ] = row.actions
+  end
+
   test "qualified impact changes urgency before route selection and counts actual missed pages" do
     rule = %{
       "id" => "risk",

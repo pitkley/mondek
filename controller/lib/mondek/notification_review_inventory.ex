@@ -3,9 +3,11 @@
 defmodule Mondek.NotificationReviewInventory do
   @moduledoc "Bounded, read-only snapshot for an operator's notification project preview."
   import Ecto.Query
+  require Mondek.NotificationUrgency
 
   alias Mondek.{
     Assignment,
+    Configuration,
     CorrelationMembership,
     CoverageDeclaration,
     Incident,
@@ -67,6 +69,12 @@ defmodule Mondek.NotificationReviewInventory do
         from s in ResultStream,
           join: a in Assignment,
           on: a.id == s.assignment_id,
+          left_join: d in Configuration,
+          on: d.assignment_id == a.id and d.generation == a.desired_generation,
+          left_join: c in Configuration,
+          on:
+            c.assignment_id == a.id and c.generation == a.authorized_generation and
+              a.authorized_generation != a.desired_generation,
           left_join: i in Incident,
           on: ^live and i.stream_id == s.id and i.status == "open",
           left_join: m in CorrelationMembership,
@@ -78,17 +86,26 @@ defmodule Mondek.NotificationReviewInventory do
           select:
             {s.id, a.runner_id, a.source_id, a.source_key, s.result_key, s.environment, s.target,
              s.condition, i.id, i.condition_incident_id, i.health, i.impacts, m.case_id,
-             a.interval_seconds}
+             a.interval_seconds, a.authorized_generation, a.desired_generation,
+             Mondek.NotificationUrgency.declarations(c.definition, s.result_key),
+             Mondek.NotificationUrgency.declarations(d.definition, s.result_key)}
       )
 
     for {stream, runner, source, check, output, environment, target, condition, incident, group,
-         health, impacts, case_id, interval} <- rows do
+         health, impacts, case_id, interval, authorized, desired, current, proposed} <- rows do
       selector = health_selector(runner, source, check, output, environment, target, condition)
 
       %{
         id: "output:" <> stream,
         interval_seconds: interval,
         selector: selector,
+        source_urgency: %{
+          authorized_generation: authorized,
+          desired_generation: desired,
+          pending: authorized != desired,
+          current: if(is_nil(authorized) or authorized == desired, do: proposed, else: current),
+          desired: proposed
+        },
         impacts: Enum.map(impacts || [], & &1["key"]) |> Enum.sort(),
         open:
           if(incident,
