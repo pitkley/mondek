@@ -165,9 +165,14 @@ defmodule MondekWeb.DeliveryEvidence do
 
   defp explanation(%{"result" => result, "choice" => choice}) do
     cond do
-      result["reason"] -> " · " <> label(result["reason"])
-      result != choice -> " · " <> route(result)
-      true -> ""
+      result["reason"] && (result == choice or is_nil(result["urgency"])) ->
+        " · " <> label(result["reason"])
+
+      result != choice ->
+        " · " <> route(result)
+
+      true ->
+        ""
     end
   end
 
@@ -176,6 +181,12 @@ defmodule MondekWeb.DeliveryEvidence do
       action["urgency"] && label(action["urgency"]),
       action["origin"] != "unspecified" && action["origin"] && label(action["origin"]),
       action["override_id"],
+      if(action["source_check"] && action["origin"] != "source_check",
+        do: "Check requested " <> label(action["source_check"])
+      ),
+      if(action["source_output"] && action["origin"] != "source_output",
+        do: "Output requested " <> label(action["source_output"])
+      ),
       if(action["rule_id"],
         do: "Rule " <> action["rule_id"],
         else: action["destinations"] != [] && "Fallback"
@@ -188,6 +199,8 @@ defmodule MondekWeb.DeliveryEvidence do
     |> Enum.join(" · ")
   end
 
+  defp label("source_check"), do: "Check preference"
+  defp label("source_output"), do: "Output preference"
   defp label("no_current_grant"), do: "Access no longer granted"
   defp label("not_compared"), do: "Native handling"
   defp label(value), do: value |> String.replace("_", " ") |> String.capitalize()
