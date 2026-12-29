@@ -12,6 +12,33 @@ defmodule Mondek.NotificationProject do
   @selectors ~w(environment condition_namespace condition_key target_kind target_key severity impact_key)
   @levels ~w(unspecified immediate routine)
 
+  @doc "Choice groups are only accepted at the offline preview boundary."
+  def compile_preview!(%{"version" => 2} = manifest) do
+    project =
+      manifest
+      |> Map.delete("choice_groups")
+      |> Map.put("version", 1)
+      |> compile!()
+
+    groups = list!(manifest["choice_groups"], 1..16, "choice groups")
+
+    groups =
+      Enum.map(groups, fn group ->
+        fields!(group, ~w(id routes selectable alternatives))
+        grants = list!(Map.get(group, "selectable", []), 0..15, "selectable")
+        Map.put(group, "selectable", Enum.map(grants, &mapping!(&1, project.recipients)))
+      end)
+
+    grants = Enum.flat_map(groups, & &1["selectable"])
+    list!(project.mappings ++ grants, 0..256, "combined mappings")
+    rules = project.mappings ++ project.routes ++ project.overrides ++ project.losses
+
+    distinct!(Enum.map(rules ++ groups ++ grants, & &1["id"]), "rule, mapping or group ID")
+    Mondek.NotificationChoiceGroup.compile!(project, groups)
+  end
+
+  def compile_preview!(manifest), do: compile!(manifest)
+
   def compile!(manifest) do
     fields!(
       manifest,

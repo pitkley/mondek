@@ -1,0 +1,183 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationProvider do
+  @moduledoc """
+  Offline version 1 notification decision boundary. Only the encoded request
+  may leave the controller. Reviews, permissions and reply bindings are private.
+  """
+  alias Mondek.NotificationProviderFacts
+
+  @roles ~w(page_owner email_owner page_backup email_backup page_secondary email_secondary notify_owner notify_backup notify_secondary)
+  @reasons ~w(redundancy_available uncertain urgent maintenance_expected replacement_progressing)
+  @max_request 16_384
+  @max_reply 1_024
+
+  @doc "Describe the complete menu for independent provider and audience approval."
+  def review(menu, profile) do
+    {identity, _, _} = menu.key
+    {generation, _, _, _} = identity
+    NotificationProviderFacts.validate!(profile.context)
+    reasons = profile.reasons
+
+    require_valid(
+      is_list(reasons) and reasons != [] and Enum.uniq(reasons) == reasons and
+        Enum.all?(reasons, &(&1 in @reasons))
+    )
+
+    require_valid(menu.decision_required and length(menu.alternatives) in 1..15)
+
+    fallback = %{id: "fallback", sends: menu.fallback, omissions: []}
+    options = [fallback | menu.alternatives]
+
+    actions =
+      for option <- options,
+          send <- option.sends,
+          uniq: true,
+          do: {send.recipient, send.destination, send.urgency}
+
+    roles = Map.take(profile.roles, actions)
+
+    require_valid(
+      map_size(roles) == length(actions) and
+        length(Enum.uniq(Map.values(roles))) == length(actions)
+    )
+
+    require_valid(
+      Enum.all?(roles, fn {{_, _, urgency}, role} ->
+        role in @roles and
+          ((urgency == "immediate" and String.starts_with?(role, "page_")) or
+             (urgency == "routine" and not String.starts_with?(role, "page_")))
+      end)
+    )
+
+    baseline = Map.new(menu.fallback, &{{&1.recipient, &1.destination}, &1.urgency})
+
+    outcomes =
+      for option <- options do
+        sends =
+          for s <- option.sends, do: Map.fetch!(roles, {s.recipient, s.destination, s.urgency})
+
+        omissions =
+          for o <- option.omissions do
+            owner = o["recipient"]
+            dest = o["destination"]
+            urgency = Map.fetch!(baseline, {owner, dest})
+            until = if o["disposition"] == "defer", do: o["seconds"], else: :material_change
+            %{action: Map.fetch!(roles, {owner, dest, urgency}), until: until}
+          end
+
+        %{send: Enum.sort(sends), omit: Enum.sort(omissions)}
+      end
+
+    # Distinct internal options must remain distinguishable on the wire.
+    require_valid(Enum.uniq(outcomes) == outcomes)
+    audiences = actions |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> Enum.sort()
+    require_valid(is_binary(profile.provider_id) and profile.provider_id != "")
+
+    descriptor =
+      {profile.provider_id, generation, menu.group_ids, roles, outcomes, reasons, profile.context}
+
+    stamp = :crypto.hash(:sha256, :erlang.term_to_binary(descriptor, [:deterministic]))
+    %{permission: {:menu, stamp}, outcomes: outcomes, audiences: audiences, reasons: reasons}
+  end
+
+  @doc "Return encoded JSON and a separate local binding. Time is supplied by the offline caller."
+  def prepare(menu, profile, permissions, evidence, now, deadline) do
+    require_valid(DateTime.diff(deadline, now, :microsecond) in 1..2_000_000)
+    review = review(menu, profile)
+
+    allowed =
+      Enum.reduce(review.audiences, permissions.provider, fn id, acc ->
+        MapSet.intersection(acc, Map.fetch!(permissions.audiences, id))
+      end)
+
+    require_valid(review.permission in allowed)
+
+    deadline =
+      Enum.reduce(review.outcomes, deadline, fn option, limit ->
+        Enum.reduce(option.omit, limit, fn
+          %{until: seconds}, limit when is_integer(seconds) ->
+            Enum.min([limit, DateTime.add(now, seconds)], DateTime)
+
+          _, limit ->
+            limit
+        end)
+      end)
+
+    facts = NotificationProviderFacts.project!(menu, profile.context, allowed, evidence, deadline)
+    id = Ecto.UUID.generate()
+    choices = ["fallback" | Enum.map(menu.alternatives, & &1.id)]
+    handles = Enum.map(choices, fn _ -> Ecto.UUID.generate() end)
+
+    outcomes =
+      Enum.zip_with(review.outcomes, handles, fn outcome, handle ->
+        omit =
+          Enum.map(outcome.omit, fn o ->
+            until =
+              case o.until do
+                :material_change -> "material_change"
+                seconds -> DateTime.add(now, seconds) |> DateTime.to_iso8601()
+              end
+
+            %{action: o.action, until: until}
+          end)
+
+        %{handle: handle, send: outcome.send, omit: omit}
+      end)
+
+    body =
+      Jason.encode!(%{
+        version: 1,
+        purpose: "notification",
+        request_id: id,
+        expires_at: DateTime.to_iso8601(deadline),
+        facts: facts,
+        fallback: hd(handles),
+        outcomes: outcomes,
+        reason_codes: review.reasons
+      })
+
+    require_valid(byte_size(body) <= @max_request)
+
+    binding = %{
+      id: id,
+      key: menu.key,
+      deadline: deadline,
+      choices:
+        Map.new(Enum.zip(outcomes, choices), fn {o, choice} -> {o.handle, {choice, o.omit}} end),
+      reasons: review.reasons
+    }
+
+    {:ok, body, binding}
+  rescue
+    _ in [ArgumentError, BadMapError, KeyError, FunctionClauseError, MatchError] ->
+      {:fallback, :not_permitted}
+  end
+
+  @doc "Only accept one exact, timely reply. Never include untrusted bytes in errors."
+  def reply(binding, bytes, now) when is_binary(bytes) and byte_size(bytes) <= @max_reply do
+    with :lt <- DateTime.compare(now, binding.deadline),
+         {:ok, %Jason.OrderedObject{values: pairs}} when length(pairs) == 4 <-
+           Jason.decode(bytes, objects: :ordered_objects),
+         %{"version" => 1, "request_id" => id, "choice" => choice, "reason" => reason} <-
+           Map.new(pairs),
+         true <- id == binding.id and reason in binding.reasons,
+         true <- choice == "abstain" or Map.has_key?(binding.choices, choice) do
+      case choice do
+        "abstain" ->
+          {:fallback, :abstained}
+
+        _ ->
+          {id, omissions} = Map.fetch!(binding.choices, choice)
+          {:ok, %{binding.key => id}, reason, omissions}
+      end
+    else
+      _ -> {:fallback, :invalid_reply}
+    end
+  end
+
+  def reply(_, _, _), do: {:fallback, :invalid_reply}
+
+  defp require_valid(true), do: :ok
+  defp require_valid(false), do: raise(ArgumentError, "Unapproved notification projection")
+end

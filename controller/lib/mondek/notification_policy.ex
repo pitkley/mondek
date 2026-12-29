@@ -67,6 +67,10 @@ defmodule Mondek.NotificationPolicy do
 
   def install(manifest, review_token, expected_revision, actor, opts \\ [])
 
+  # Offline menus have no live executor. Reject even an otherwise valid
+  # preview token before touching capacity, snapshots or endpoint bindings.
+  def install(%{"version" => 2}, _, _, _, _), do: {:error, :invalid_project}
+
   def install(manifest, review_token, expected_revision, actor, opts)
       when is_binary(review_token) do
     live = Keyword.get(opts, :live, false)

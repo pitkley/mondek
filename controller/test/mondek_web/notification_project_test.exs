@@ -79,6 +79,189 @@ defmodule MondekWeb.NotificationProjectTest do
     result
   end
 
+  defp choice_manifest do
+    project = manifest()
+    [checks, _] = project["mappings"]
+
+    group = %{
+      "id" => "response",
+      "routes" => ["page"],
+      "selectable" => [%{checks | "id" => "backup-checks", "recipient" => "backup"}],
+      "alternatives" => [
+        %{
+          "id" => "notify-backup",
+          "sends" => [%{"recipient" => "backup", "destination" => "c", "urgency" => "routine"}],
+          "omissions" => [
+            %{"recipient" => "ops", "destination" => "b", "disposition" => "replaced"}
+          ]
+        },
+        %{
+          "id" => "wait",
+          "sends" => [],
+          "omissions" => [
+            %{
+              "recipient" => "ops",
+              "destination" => "b",
+              "disposition" => "defer",
+              "seconds" => 300
+            }
+          ]
+        }
+      ]
+    }
+
+    project
+    |> Map.put("version", 2)
+    |> Map.put("choice_groups", [group])
+    |> put_in(["routes", Access.at(0), "destinations"], ["b"])
+    |> put_in(["operator", "destination"], "a")
+    |> put_in(["recipients", Access.at(0), "destinations"], ~w(a b))
+    |> Map.update!(
+      "recipients",
+      &(&1 ++ [%{"id" => "backup", "destinations" => ["c"], "fallback" => "c"}])
+    )
+  end
+
+  test "reviewed choices are preview-only and do not route directly to selectable recipients" do
+    connect()
+    before = snapshot()
+    project = choice_manifest()
+    preview = request(project)
+    assert preview["valid"]
+    assert preview["status"] =~ "cannot apply"
+    assert preview["missed_immediate"] == 0
+    assert Enum.any?(preview["rules"], &(&1["id"] == "backup-checks" and &1["type"] == "mapping"))
+    assert preview["proposed_selection"] == ~w(a b c)
+
+    rows = Enum.filter(preview["rows"], &(&1["selector"]["kind"] == "health"))
+    assert rows != []
+
+    for row <- rows do
+      assert "backup-checks" in row["mapping_ids"]
+      refute "backup" in row["excluded_recipients"]
+      refute Enum.any?(row["actions"], &(&1["recipient"] == "backup"))
+
+      assert [
+               %{
+                 "id" => "response",
+                 "severity" => "CRIT",
+                 "selectable" => ["backup"],
+                 "status" => "ready",
+                 "decision_required" => true,
+                 "fallback" => [
+                   %{"recipient" => "ops", "destination" => "b", "urgency" => "immediate"}
+                 ],
+                 "alternatives" => alternatives
+               }
+             ] = row["choice_groups"]
+
+      assert %{
+               "sends" => [
+                 %{
+                   "recipient" => "backup",
+                   "destination" => "c",
+                   "requested_urgency" => "immediate",
+                   "receiver_text" => "Immediate requested · Routine selected",
+                   "urgency" => "routine",
+                   "batch_window_seconds" => nil,
+                   "exact_case_eligible" => false
+                 }
+               ]
+             } = Enum.find(alternatives, &(&1["id"] == "notify-backup"))
+
+      assert %{"sends" => [], "omissions" => [%{"disposition" => "defer", "seconds" => 300}]} =
+               Enum.find(alternatives, &(&1["id"] == "wait"))
+    end
+
+    token = preview["review_token"]
+    revision = preview["revision"]
+    apply = %{manifest: project, review_token: token, revision: revision}
+    assert command("apply", apply, 422)["error"]["code"] == "invalid_request"
+
+    assert {:error, :invalid_project} =
+             Mondek.NotificationPolicy.install(project, token, revision, "operator", live: true)
+
+    assert Mondek.NotificationPolicy.active_revision!() == revision
+    assert snapshot() == before
+  end
+
+  test "choice preview rejects unaccounted pages and flags an unavailable alternative endpoint" do
+    connect()
+    path = ["choice_groups", Access.at(0), "alternatives", Access.at(0)]
+    project = choice_manifest()
+    request(put_in(project, path ++ ["omissions"], []), %{}, 422)
+    request(Map.put(project, "version", 1), %{}, 422)
+    request(Map.delete(project, "choice_groups"), %{}, 422)
+
+    changed =
+      project
+      |> put_in(["recipients", Access.at(1), "destinations"], ~w(c spare))
+      |> put_in(path ++ ["sends", Access.at(0), "destination"], "spare")
+
+    preview = request(changed)
+    refute preview["valid"]
+    assert preview["missing_destinations"] == ["spare"]
+    assert "spare" in preview["proposed_selection"]
+
+    assert Enum.any?(preview["rows"], fn row ->
+             match?(
+               [
+                 %{
+                   "status" => "fallback",
+                   "reason" => "unavailable_destination",
+                   "alternatives" => []
+                 }
+               ],
+               row["choice_groups"]
+             )
+           end)
+  end
+
+  test "a scope denial removes selectable alternatives only for that output" do
+    Mondek.NotificationPolicyFixture.reset!()
+    on_exit(&Mondek.NotificationPolicyFixture.reset!/0)
+    connect()
+    project = choice_manifest()
+
+    initial = request(project)
+    id = Ecto.UUID.generate()
+
+    [target | others] =
+      Enum.filter(initial["rows"], &(&1["selector"]["kind"] == "health"))
+
+    assert others != []
+
+    assert {:ok, "pending"} =
+             Mondek.NotificationRestrictions.deny(
+               id,
+               "backup",
+               target["scope"],
+               "operator"
+             )
+
+    request(project, %{"review_token" => initial["review_token"], "page" => 2}, 409)
+    denied = request(project)
+    rows = Map.new(denied["rows"], &{&1["scope"], &1})
+    assert "backup" in rows[target["scope"]]["excluded_recipients"]
+    refute "backup-checks" in rows[target["scope"]]["mapping_ids"]
+
+    assert [%{"status" => "fallback", "decision_required" => false, "alternatives" => []}] =
+             rows[target["scope"]]["choice_groups"]
+
+    for row <- others do
+      assert [%{"status" => "ready", "decision_required" => true}] =
+               rows[row["scope"]]["choice_groups"]
+    end
+
+    assert {:ok, review} = Mondek.NotificationRestrictions.review_restore(id)
+
+    assert {:ok, "cancelled"} =
+             Mondek.NotificationRestrictions.cancel(id, review.review_token, "operator")
+
+    request(project, %{"review_token" => denied["review_token"], "page" => 2}, 409)
+    assert request(project, %{"review_token" => initial["review_token"]})["valid"]
+  end
+
   test "reviewed HTTP apply opts into and removes Routine grouping" do
     Mondek.NotificationPolicyFixture.reset!()
     budget = Application.get_env(:mondek, :notification_max_attempts, 100)

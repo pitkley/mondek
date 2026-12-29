@@ -18,13 +18,13 @@ defmodule Mondek.NotificationProjectPreview do
   @salt "notification-project-preview-v1"
 
   def review(%{"manifest" => manifest} = request) do
-    project = NotificationProject.compile!(manifest)
+    project = NotificationProject.compile_preview!(manifest)
     page = page!(request, "page")
     work_page = page!(request, "work_page")
     file = Application.get_env(:mondek, :notification_destinations)
     mounted = mounted_file()
 
-    with {:ok, inventory} <- NotificationReviewInventory.read(work_page, page) do
+    with {:ok, inventory} <- NotificationReviewInventory.read(work_page, page, project) do
       build(project, manifest, inventory, file, mounted, page, request["review_token"])
     end
   rescue
@@ -74,6 +74,22 @@ defmodule Mondek.NotificationProjectPreview do
     state =
       {inventory.revision, manifest, scopes, inventory.generation, identity(file),
        identity(mounted), mounted == :invalid, NotificationDelivery.enabled?()}
+
+    # An offline review spans pages. Bind the permissions used to build
+    # every menu, including pages that have not yet been displayed.
+    state =
+      case manifest do
+        %{"version" => 2} ->
+          denied =
+            Enum.map(inventory.scopes, fn scope ->
+              Map.get(scope, :denied, []) |> Enum.uniq() |> Enum.sort()
+            end)
+
+          {state, denied}
+
+        _ ->
+          state
+      end
 
     state =
       if is_map(manifest) and
@@ -158,7 +174,11 @@ defmodule Mondek.NotificationProjectPreview do
 
       report =
         Map.merge(review, %{
-          status: "Preview only · not active",
+          status:
+            if(manifest["version"] == 2,
+              do: "Offline choices · cannot apply",
+              else: "Preview only · not active"
+            ),
           live: live,
           missed: if(live, do: Mondek.NotificationMisses.list(page), else: []),
           routing_health: if(live, do: Mondek.NotificationRoutingHealth.status()),

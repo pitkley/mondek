@@ -1,6 +1,6 @@
 # Review notification routing against inventory
 
-Preview an operator proposal against published outputs, monitoring-loss scopes and configured receivers. Preview sends nothing and leaves delivery unchanged. To activate a reviewed proposal, [apply the same manifest with its revision and review token](NOTIFICATION-CUTOVER.md#apply-a-preview). Until then the [destination file](NOTIFICATION-DESTINATIONS.md) or legacy settings determine delivery.
+Preview an operator proposal against published outputs, monitoring-loss scopes and configured receivers. Preview sends nothing and leaves delivery unchanged. To activate a reviewed version 1 proposal, [apply the same manifest with its revision and review token](NOTIFICATION-CUTOVER.md#apply-a-preview). Until then the [destination file](NOTIFICATION-DESTINATIONS.md) or legacy settings determine delivery.
 
 ## Try a review
 
@@ -86,3 +86,24 @@ Read each inventory page for matching runner and source IDs, shared targets, int
 The project preview API adds `context_validity` to output rows with recorded evidence from the authorized generation. Each entry gives the declared key, status (`current` or `unknown`) and effective UTC expiry (`expires_at`, null when unknown). An absent entry supplies no evidence. The preview omits values. A fresh measurement or expiry can change this annotation while the same review token remains valid.
 
 Local evaluation uses only supporters and recipient grants captured with the event. Current restrictions can narrow that set. Shared evidence requires matching codes from every remaining pinned contribution on its original generation and uses the earliest deadline. A measured recovery removes that contribution. A new contribution cannot replace it. Missing required evidence, disagreement or an unexplained withdrawal selects fallback. Acknowledgement and maintenance remain delivery controls. No provider receives context and these evaluations do not change dispatch.
+
+## Preview offline choices with version 2
+
+**Version 2 accepts preview requests only.** It does not activate a policy, contact a decisions provider, send a message or schedule a reminder. Use the same preview endpoint with [the backup example](../examples/notification-urgency/choices.json). Replace the installation, source, check and receiver IDs with your own. A valid review token still cannot authorize version 2 apply.
+
+In the example, an Immediate restore failure normally pages operations. The backup team has access only through this choice group for the restore check. It receives no default message. Preview compares four complete outcomes.
+
+| Outcome | Delivery | What happens to the operations page |
+| --- | --- | --- |
+| Fallback | Page operations | Send immediately |
+| Email | Email the backup team at Routine urgency | Replaced for unchanged evidence, with no automatic page if email fails |
+| Wait | None now | Page operations once after 1,800 seconds if still failing, eligible and authorized, without another decision |
+| Silent | None | No automatic reminder until a material change |
+
+Each group names ordinary health route IDs in `routes`. Those routes must win together for the same scenario, with an explicit Routine or Immediate urgency and one route per recipient. An Immediate route must include an interrupting destination. A route belongs to at most one group. Outside direct actions remain independent. Unspecified urgency uses ordinary deterministic routing.
+
+Add other participants through `selectable`, using the same scoped health mapping format as ordinary grants. Each grant belongs to one group and must be used. A recipient's selectable and ordinary grants must be disjoint. Two groups can offer the same team on the same check when each route pair has different explicit urgencies or has the same baseline recipient and different explicit severities. Different recipients can match different severities on one shared impact. A denied recipient, unavailable endpoint or incompatible disclosure scope can prevent a choice. The ordinary authorized actions remain visible independently. If restrictions remove every baseline recipient, the row is blocked with reason `restricted` and any uncovered Immediate scenario counts as missed. Inspect `choice_groups` on each output row for the fallback, alternatives, reason and `decision_required`. A single outcome needs no decision. Capacity planning includes every endpoint that could receive Immediate delivery across groups.
+
+Declare up to 16 groups and up to 15 alternatives per group. Include both `sends` and `omissions` on every alternative, even when empty. List the complete set of sends with recipient, owned destination and urgency. Each omitted fallback destination needs exactly one disposition. Use `replaced` with a substitute send, `until_change` for silence, or `defer` with a whole number of seconds from 1 to 86,400. To lower urgency, choose a different destination and account for the original page. An unchanged Routine send keeps its ordinary grouping eligibility. New sends bypass collection. The preview's receiver text distinguishes requested from selected urgency.
+
+Inventory preview shows hypothetical scenarios separately. The [offline comparison](NOTIFICATION-COMPARISON.md#offline-choice-partitions) also handles simultaneous facts from one failure episode. Neither path contacts a provider or executes a timed replay.

@@ -1,0 +1,44 @@
+{
+  "manifest": {
+    "version": 2,
+    "defaults": {"warn": "routine", "crit": "immediate"},
+    "recipients": [
+      {"id": "ops", "destinations": ["pager", "inbox"], "fallback": "inbox", "interrupting": ["pager"]},
+      {"id": "backup", "destinations": ["mail", "on-call"], "fallback": "mail", "interrupting": ["on-call"]}
+    ],
+    "operator": {"recipient": "ops", "destination": "inbox"},
+    "mappings": [
+      {"id": "operations", "recipient": "ops", "match": {"kind": "health", "runner_id": "9dc1b64b-712b-46c1-8c28-b16f0e2b3543", "source_id": "backups"}},
+      {"id": "observer", "recipient": "ops", "match": {"kind": "runner", "runner_id": "9dc1b64b-712b-46c1-8c28-b16f0e2b3543"}}
+    ],
+    "routes": [
+      {"id": "page", "priority": 10, "recipient": "ops", "match": {"kind": "health", "urgency": "immediate"}, "destinations": ["pager"], "protected": true}
+    ],
+    "choice_groups": [
+      {
+        "id": "restore",
+        "routes": ["page"],
+        "selectable": [
+          {"id": "restore-only", "recipient": "backup", "match": {"kind": "health", "runner_id": "9dc1b64b-712b-46c1-8c28-b16f0e2b3543", "source_id": "backups", "check_key": "restore"}}
+        ],
+        "alternatives": [
+          {
+            "id": "email",
+            "sends": [{"recipient": "backup", "destination": "mail", "urgency": "routine"}],
+            "omissions": [{"recipient": "ops", "destination": "pager", "disposition": "replaced"}]
+          },
+          {
+            "id": "wait",
+            "sends": [],
+            "omissions": [{"recipient": "ops", "destination": "pager", "disposition": "defer", "seconds": 1800}]
+          },
+          {
+            "id": "silent",
+            "sends": [],
+            "omissions": [{"recipient": "ops", "destination": "pager", "disposition": "until_change"}]
+          }
+        ]
+      }
+    ]
+  }
+}

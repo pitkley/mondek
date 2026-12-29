@@ -86,7 +86,7 @@ defmodule Mondek.NotificationBatchPolicy do
       Map.merge(review, %{
         rows: rows,
         batching: %{
-          live_apply: true,
+          live_apply: not Map.has_key?(project, :choice_groups),
           unmapped_targets: Enum.count(publishers, fn {key, _} -> !project.batch_hosts[key] end),
           unused_mappings: map_size(Map.drop(project.batch_hosts, Map.keys(publishers))),
           warnings: [
