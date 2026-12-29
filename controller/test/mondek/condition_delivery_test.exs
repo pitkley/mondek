@@ -1434,6 +1434,248 @@ defmodule Mondek.ConditionDeliveryTest do
     refute body =~ a.source_key
   end
 
+  for retrying <- [true, false] do
+    @tag :tmp_dir
+    test "ending a selected WARN preserves CRIT delivery (retrying #{retrying})", %{tmp_dir: dir} do
+      [crit, warn] = routed_checks(dir, "routine")
+      on_exit(fn -> Mondek.NotificationTransactions.reserve(false) end)
+
+      project =
+        Mondek.NotificationPolicy.snapshot!(1).manifest
+        |> put_in(["routes", Access.at(0), "match", "urgency"], "routine")
+
+      {:ok, preview} = Mondek.NotificationProjectPreview.review(%{"manifest" => project})
+
+      {:ok, 2} =
+        Mondek.NotificationPolicy.install(project, preview.review_token, 1, "operator",
+          live: true
+        )
+
+      send_sample(warn, "WARN", 1, at())
+      event = shared_sample(crit, "CRIT", 1)
+      omit = %{"recipient" => "ops", "destination" => "b", "disposition" => "until_change"}
+
+      group = %{
+        "id" => "shared",
+        "routes" => ["page"],
+        "selectable" => [],
+        "alternatives" => [%{"id" => "silent", "sends" => [], "omissions" => [omit]}]
+      }
+
+      assert {:ok, [_]} = Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+      [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
+
+      assert {:ok, :ok} =
+               Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, nil) end)
+
+      assert {:ok, rows} = NotificationQualification.stage(event)
+
+      pages =
+        for o <- rows,
+            o.destination == "webhook:b",
+            into: %{},
+            do: {Repo.get!(ConditionFact, o.condition_fact_id).key, o}
+
+      assert %{"WARN" => warning, "CRIT" => critical} = pages
+
+      if unquote(retrying) do
+        assert {:ok, {_, attempt, _}} = NotificationQualification.admit_routed(critical.id)
+        assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :failed)
+      end
+
+      send_sample(warn, "OK", 2, DateTime.add(at(), 1))
+      assert {:ok, :blocked} = NotificationQualification.admit_routed(warning.id)
+      assert {:ok, {_, _, _}} = NotificationQualification.admit_routed(critical.id)
+    end
+  end
+
+  @tag :tmp_dir
+  test "a recipient returning to an open condition reuses the choice with a new obligation", %{
+    tmp_dir: dir
+  } do
+    [first, peer] = routed_checks(dir, "routine")
+    on_exit(fn -> Mondek.NotificationTransactions.reserve(false) end)
+
+    route = %{
+      "id" => "limited-page",
+      "recipient" => "limited",
+      "match" => %{"kind" => "health", "urgency" => "routine"},
+      "priority" => 1,
+      "destinations" => ["c"]
+    }
+
+    project =
+      Mondek.NotificationPolicy.snapshot!(1).manifest |> Map.update!("routes", &[route | &1])
+
+    {:ok, preview} = Mondek.NotificationProjectPreview.review(%{"manifest" => project})
+
+    {:ok, 2} =
+      Mondek.NotificationPolicy.install(project, preview.review_token, 1, "operator", live: true)
+
+    omit = %{"recipient" => "limited", "destination" => "c", "disposition" => "until_change"}
+
+    group = %{
+      "id" => "shared",
+      "routes" => ["limited-page"],
+      "selectable" => [],
+      "alternatives" => [%{"id" => "silent", "sends" => [], "omissions" => [omit]}]
+    }
+
+    stage = fn event -> Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1) end
+    send_sample(peer, "WARN", 1, at())
+    event = shared_sample(first, "WARN", 1)
+    assert {:ok, _} = stage.(event)
+    [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
+    assert {:ok, :ok} = Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, nil) end)
+    assert {:ok, rows} = stage.(event)
+    original = Enum.find(rows, &(&1.destination == "webhook:c"))
+    assert {:ok, {_, attempt, _}} = NotificationQualification.admit_routed(original.id)
+    assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
+    ended = shared_sample(first, "OK", 2)
+    assert {:ok, _} = NotificationQualification.stage(ended)
+    returned = shared_sample(first, "WARN", 3)
+    assert {:ok, rows} = stage.(returned)
+    [next] = Enum.filter(rows, &(&1.destination == "webhook:c" and &1.kind == "firing"))
+    refute next.projection["cycle"] == original.projection["cycle"]
+    refute next.id == original.id
+
+    assert [[^id, 2]] =
+             Repo.query!(
+               "SELECT selection_id,count(*) FROM notification_choice_obligations GROUP BY selection_id"
+             ).rows
+  end
+
+  for timing <- [
+        :queued,
+        :in_flight,
+        :changed,
+        :queued_unstaged,
+        :in_flight_unstaged,
+        :covered_warn
+      ] do
+    @tag :tmp_dir
+    @tag timing: timing
+    test "provider checks the latest claimed condition event #{timing}", %{
+      tmp_dir: dir,
+      timing: timing
+    } do
+      [first, peer] = routed_checks(dir, "routine")
+      on_exit(fn -> Mondek.NotificationTransactions.reserve(false) end)
+
+      project =
+        Mondek.NotificationPolicy.snapshot!(1).manifest
+        |> put_in(["routes", Access.at(0), "match", "urgency"], "routine")
+
+      {:ok, preview} = Mondek.NotificationProjectPreview.review(%{"manifest" => project})
+
+      {:ok, 2} =
+        Mondek.NotificationPolicy.install(project, preview.review_token, 1, "operator",
+          live: true
+        )
+
+      omit = %{"recipient" => "ops", "destination" => "b", "disposition" => "until_change"}
+
+      group = %{
+        "id" => "shared",
+        "routes" => ["page"],
+        "selectable" => [],
+        "alternatives" => [%{"id" => "silent", "sends" => [], "omissions" => [omit]}]
+      }
+
+      stage = fn event -> Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1) end
+      event = shared_sample(first, if(timing == :covered_warn, do: "CRIT", else: "WARN"), 1)
+      assert {:ok, _} = stage.(event)
+
+      c =
+        Mondek.ChoiceFixture.provider(event, [group], %{{"ops", "b", "routine"} => "notify_owner"})
+
+      join = fn ->
+        next = shared_sample(peer, if(timing == :changed, do: "CRIT", else: "WARN"), 1)
+
+        unless timing in [:queued_unstaged, :in_flight_unstaged, :covered_warn],
+          do: assert({:ok, _} = stage.(next))
+
+        next
+      end
+
+      queued = if timing in [:queued, :queued_unstaged], do: join.()
+      task = Task.async(fn -> Mondek.NotificationDispatch.run(c.id, c.source) end)
+      assert_receive {:request, pid, _, _}, 1000
+      current = queued || join.()
+      send(pid, {:reply, 1})
+      Task.await(task)
+
+      [[result]] =
+        Repo.query!("SELECT outcome FROM notification_selections WHERE id=$1", [c.id]).rows
+
+      if timing == :changed do
+        refute result == "silent"
+      else
+        assert result == "silent"
+        assert {:ok, rows} = NotificationQualification.stage(current)
+        refute Enum.any?(rows, &(&1.destination == "webhook:b"))
+        assert [[1]] = Repo.query!("SELECT count(*) FROM notification_selections").rows
+      end
+
+      refute_receive {:request, _, _, _}
+    end
+  end
+
+  @tag :tmp_dir
+  test "an older condition claim cannot keep a transferred warning pending", %{tmp_dir: dir} do
+    [first, peer] = routed_checks(dir, "routine")
+    on_exit(fn -> Mondek.NotificationTransactions.reserve(false) end)
+
+    project =
+      Mondek.NotificationPolicy.snapshot!(1).manifest
+      |> put_in(["routes", Access.at(0), "match", "urgency"], "routine")
+
+    {:ok, preview} = Mondek.NotificationProjectPreview.review(%{"manifest" => project})
+
+    {:ok, 2} =
+      Mondek.NotificationPolicy.install(project, preview.review_token, 1, "operator", live: true)
+
+    earlier = shared_sample(first, "WARN", 1)
+    latest = shared_sample(peer, "WARN", 1)
+
+    [[episode]] =
+      Repo.query!("SELECT owner_id::text FROM notification_condition_heads WHERE event_id=$1", [
+        Ecto.UUID.dump!(latest)
+      ]).rows
+
+    reserve = fn event, severity ->
+      set = %{
+        identity: {2, :condition, episode, [event]},
+        levels: %{"disk" => %{"severity" => severity, "impact_key" => "disk"}}
+      }
+
+      menu = %{
+        fact_ids: ["disk"],
+        fallback: [%{recipient: "ops", destination: "b"}],
+        alternatives: [%{id: "silent"}]
+      }
+
+      Mondek.NotificationSelection.reserve!(
+        set,
+        menu,
+        "shared",
+        0,
+        1,
+        Mondek.NotificationScheduler.now(),
+        2000
+      )
+    end
+
+    Repo.transaction(fn ->
+      warning = reserve.(earlier, "WARN")
+      assert warning == reserve.(latest, "WARN")
+      refute warning == reserve.(latest, "CRIT")
+
+      assert [["superseded"]] =
+               Repo.query!("SELECT outcome FROM notification_selections WHERE id=$1", [warning]).rows
+    end)
+  end
+
   defp shared_stage(dir) do
     [first, peer] = routed_checks(dir)
     send_sample(first, "WARN", 1, at())

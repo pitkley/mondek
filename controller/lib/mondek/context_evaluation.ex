@@ -124,7 +124,8 @@ defmodule Mondek.ContextEvaluation do
 
   def supports?(_, _), do: false
 
-  defp contributions(supporters) do
+  @doc false
+  def contributions(supporters) do
     ids = supporters |> Enum.map(& &1["incident_id"]) |> Enum.reject(&is_nil/1)
 
     Repo.all(

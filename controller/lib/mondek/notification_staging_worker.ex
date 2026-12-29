@@ -90,6 +90,70 @@ defmodule Mondek.NotificationStagingWorker do
     )
   end
 
+  # Only in-process fixtures can supply reviewed menus during development.
+  # Oban arguments and installed manifests cannot activate this path.
+  @doc false
+  def stage_choices(event, groups, material, controls, wait_ms \\ 2000) when wait_ms in 1..2000 do
+    NotificationQualification.stage_choices(event, {groups, material, controls, wait_ms})
+  end
+
+  @doc false
+  def reserve_choices!(c, episode, candidates, {groups, material, controls, wait_ms}) do
+    project = Mondek.NotificationChoiceGroup.compile!(c.project, groups)
+    kind = if c.kind == "individual", do: :individual, else: :condition
+    input = %{kind: kind, episode_id: episode, event_ids: [c.id], facts: c.evidence["facts"]}
+    [set] = Mondek.NotificationPartitions.plan(c.revision, project, project, [input], c.available)
+    keys = MapSet.new(candidates, fn {p, _} -> {p["fact"], p["recipient"], p["destination"]} end)
+
+    for menu <- set.decisions do
+      required =
+        for fact <- menu.fact_ids, a <- menu.fallback, do: {fact, a.recipient, a.destination}
+
+      if Enum.any?(required, &(&1 in keys)) do
+        partition = partition(set, menu, groups)
+
+        Mondek.NotificationSelection.reserve!(
+          set,
+          menu,
+          partition,
+          material,
+          controls,
+          c.at,
+          wait_ms,
+          Enum.all?(required, &(&1 in keys))
+        )
+      end
+    end
+  end
+
+  @doc false
+  def inherit!(set, menu, groups, scope) do
+    Mondek.NotificationSelection.inherit!(set, menu, partition(set, menu, groups), scope)
+  end
+
+  defp partition(set, menu, groups) do
+    kind = elem(set.identity, 1)
+
+    grants =
+      for group <- groups,
+          group["id"] in menu.group_ids,
+          grant <- group["selectable"],
+          do: Map.delete(grant, "id")
+
+    owners =
+      Enum.sort(for action <- menu.fallback, do: {action.recipient, action.destination})
+
+    group =
+      if kind == :individual, do: menu.id, else: Mondek.NotificationPartitions.effects(menu)
+
+    :crypto.hash(
+      :sha256,
+      :erlang.term_to_binary({group, owners, Enum.sort(Enum.uniq(grants))}, [
+        :deterministic
+      ])
+    )
+  end
+
   @impl true
   def perform(%Oban.Job{id: job, args: %{"event_id" => event}}) do
     id = Ecto.UUID.dump!(event)
