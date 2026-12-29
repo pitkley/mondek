@@ -2,6 +2,8 @@
 
 The controller keeps ordinary receipts for seven days and trims unprotected receipts beyond the newest 100,000. Terminal incident, maintenance and abandoned configuration history becomes eligible after thirty days. These are eligibility boundaries, not strict storage caps: current/confirmed measurements, unresolved incidents, unfinished or exhausted delivery, retained evidence references and configuration authority remain protected. Policy apply receipts have a separate lifetime and are not changed here.
 
+An active job recording an individual or group receipt protects every corresponding incident, including superseded peers whose IDs are absent from the job arguments. After settlement and job completion, ordinary eligibility applies again. An abandoned attempt alone does not extend retention indefinitely. Frozen members remain protected until window repair finishes. Settled windows can be removed after the history cutoff once member and attempt references are gone.
+
 Consumer state has [separate quotas and TTL/lifecycle cleanup](CONSUMER-STATE.md). It is not observation history and is not exported into configuration Git. Assignment-local values become inaccessible at retirement; source-wide values survive publication retirement.
 
 ## Configure the policy

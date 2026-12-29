@@ -10,6 +10,12 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Routine notification work after 0.0.19
+
+Back up PostgreSQL and the corresponding destination configuration and stop all old controllers and workers first. Packaged startup runs migrations `20261228010000` and `20261229010000` before workers start. They add the collection tables, indexes and exclusive claims for existing reservations, current started attempts and pending individual or group receipts. Allow for scans of delivery history and active jobs. Monitoring loss keeps its own admission mechanism. Existing messages keep their job and delivery history and do not enter new collection windows.
+
+Startup stops on a conflicting claim, an invalid reservation budget, a missing nonlegacy credit or a pending receipt with no corresponding attempt or group. A replacement can hold the credit while the original message still owns the receipt. Preserve the data and inspect the reservation epoch, credit, attempts and pending receipt before retrying. Do not clear jobs, receipts or claims to bypass the check. The failed migration rolls back, while earlier migrations can remain applied. Restore the matching backup for a binary rollback. See the [populated upgrade rehearsal](ACCEPTANCE-COVERAGE.md#populated-notification-upgrades).
+
 ## Routine admission health
 
 Back up PostgreSQL and stop older controllers and workers before upgrading. Packaged startup runs migration `20261231010000` automatically. It adds a nullable array of up to three admission timeout timestamps per notification window and a partial index on the newest timestamp. Allow time for the index build on existing window history. No backfill is required. The [routing health warning](NOTIFICATION-CUTOVER.md) only covers events recorded after upgrade. This migration leaves delivery permissions, job identity and existing receipts unchanged.
