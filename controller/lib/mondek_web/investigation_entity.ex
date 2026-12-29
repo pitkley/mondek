@@ -170,7 +170,9 @@ defmodule MondekWeb.InvestigationEntity do
           |> Map.put("grouping_override_editable", standalone? && !is_nil(override))
         end
       else
-        MonitoringLoss.detail(id, now, %{"members_page" => filters["member_page"]})
+        if loss = MonitoringLoss.detail(id, now, %{"members_page" => filters["member_page"]}) do
+          Mondek.Inspection.preview_attempts(loss)
+        end
       end
 
     incident = if kind == "health", do: detail && detail["incident"], else: detail
