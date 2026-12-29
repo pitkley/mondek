@@ -2079,7 +2079,30 @@ defmodule Mondek.Inspection do
             where: m.occurrence_id == ^Ecto.UUID.dump!(id) and m.oversized == true
         )
 
-      Map.put(detail, "oversized", oversized)
+      ids = Enum.map(detail["attempts"], &Ecto.UUID.dump!(&1["id"]))
+
+      summaries =
+        Repo.all(
+          from l in "notification_burst_links", where: l.attempt_id in ^ids, select: l.attempt_id
+        )
+        |> MapSet.new()
+
+      mark = fn
+        nil ->
+          nil
+
+        attempt ->
+          Map.put(
+            attempt,
+            "routine_summary",
+            MapSet.member?(summaries, Ecto.UUID.dump!(attempt["id"]))
+          )
+      end
+
+      detail
+      |> Map.put("oversized", oversized)
+      |> update_in(["attempts"], &Enum.map(&1, mark))
+      |> update_in(["occurrence", "latest_attempt"], mark)
     end
   end
 

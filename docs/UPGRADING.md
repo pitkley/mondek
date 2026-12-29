@@ -30,6 +30,10 @@ If an earlier receipt and a replacement both own work, keep 0.0.19 and let its w
 
 For unreleased development databases that ran an earlier version of `20261229010000`, restore a pre-migration backup or recreate a disposable database before testing. Those databases can lack the receipt view and validated claims even though the migration is marked applied. Do not edit the migration ledger. Published 0.0.19 does not contain this migration.
 
+## Routine summary size warnings
+
+Startup migration `20270101010000` adds a boolean `oversized` to notification window members. Existing rows default to false. Historical deliveries do not gain retroactive size warnings. The flag is recorded when the closer returns a message to its individual job because its one-member summary exceeds a limit. The migration does not enable batching or requeue work.
+
 ## Routine admission health
 
 Back up PostgreSQL and stop older controllers and workers before upgrading. Packaged startup runs migration `20261231010000` automatically. It adds a nullable array of up to three admission timeout timestamps per notification window and a partial index on the newest timestamp. Allow time for the index build on existing window history. No backfill is required. The [routing health warning](NOTIFICATION-CUTOVER.md) only covers events recorded after upgrade. This migration leaves delivery permissions, job identity and existing receipts unchanged.

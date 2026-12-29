@@ -1871,6 +1871,7 @@ defmodule Mondek.NotificationCollectionTest do
   end
 
   @tag reboot: true, loopback: true
+  @endpoint MondekWeb.Endpoint
   test "only an oversized singleton records a warning and the original job still delivers" do
     {job, _} = sealed()
     assert {:ok, :changed} = admit_setup(job, 0, 1)
@@ -1895,6 +1896,29 @@ defmodule Mondek.NotificationCollectionTest do
     assert :ok = perform_setup(closer())
     assert_receive {:received, _, body}
     assert %{"count" => 11} = Jason.decode!(body)
+
+    import Phoenix.ConnTest, only: [get: 2]
+    import Phoenix.LiveViewTest
+
+    [[peer]] =
+      Repo.query!(
+        "SELECT occurrence_id::text FROM notification_window_members WHERE frozen LIMIT 1"
+      ).rows
+
+    for {suffix, surface} <- [{"", "#overview-panel"}, {"/full", "#notification-page"}] do
+      {:ok, view, _} = live(Phoenix.ConnTest.build_conn(), "/notifications/#{peer}#{suffix}")
+      scope = surface <> " [data-notification-body]"
+
+      assert has_element?(
+               view,
+               scope <> " .notification-attempt-table td",
+               "Accepted · Routine summary"
+             )
+
+      assert has_element?(view, scope <> " [data-delivery-event] li", "Routine summary")
+      refute has_element?(view, scope <> " [data-batch-size-warning]")
+      refute has_element?(view, scope, "SMTP relay")
+    end
 
     assert [[1]] =
              Repo.query!("SELECT count(*) FROM notification_window_members WHERE oversized").rows

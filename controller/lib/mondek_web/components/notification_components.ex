@@ -54,11 +54,17 @@ defmodule MondekWeb.NotificationComponents do
     do: "This notification is waiting for its first eligible delivery attempt."
 
   def attempt_result(attempt) do
-    "#{badge_text(attempt["status"])} · #{attempt_response(attempt)}"
+    [
+      badge_text(attempt["status"]),
+      attempt_response(attempt),
+      attempt["routine_summary"] && "Routine summary"
+    ]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join(" · ")
   end
 
   defp attempt_response(%{"http_status" => status}) when is_integer(status), do: "HTTP #{status}"
-  defp attempt_response(%{"status" => "accepted"}), do: "SMTP relay accepted"
+  defp attempt_response(%{"status" => "accepted"}), do: nil
   defp attempt_response(attempt), do: attempt["error"] || "No receiver response yet"
 
   def retry_time(value, now) do
