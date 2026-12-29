@@ -7,7 +7,7 @@ defmodule Mondek.NotificationRoutingPreview do
   title or shared condition summary into an action.
   """
   import Mondek.NotificationRoute, only: [matches?: 2]
-  alias Mondek.{NotificationProject, NotificationRoute}
+  alias Mondek.{NotificationChoices, NotificationProject, NotificationRoute}
   alias Mondek.NotificationUrgency, as: Urgency
 
   @dynamic ~w(impact_key severity urgency)
@@ -33,7 +33,7 @@ defmodule Mondek.NotificationRoutingPreview do
       |> Enum.reduce(initial, fn {scope, index}, state ->
         {row, marks} = review_scope(project, scope, available)
 
-        evaluations = state.evaluations + length(row.actions)
+        evaluations = state.evaluations + length(row.actions) + choice_cost(row)
 
         if evaluations > 100_000,
           do: raise(ArgumentError, "Preview exceeds 100000 action scenarios")
@@ -76,8 +76,7 @@ defmodule Mondek.NotificationRoutingPreview do
   def issues(project, scopes, available) do
     for scope <- scopes,
         {row, _} = review_scope(project, scope, available),
-        row.status == "blocked",
-        {reason, urgent} <- failures(row),
+        {reason, urgent} <- failures(row) ++ choice_failures(row),
         into: %{} do
       key =
         :crypto.hash(
@@ -89,7 +88,16 @@ defmodule Mondek.NotificationRoutingPreview do
     end
   end
 
-  defp failures(%{reason: "unmapped"} = row), do: [{"unmapped", row.missed_immediate > 0}]
+  # Alternative-only destinations have no ordinary action to report drift.
+  # Losing one disables the menu, but never counts as a missed baseline page.
+  defp choice_failures(row) do
+    for group <- Map.get(row, :choice_groups, []),
+        group.reason == "unavailable_destination",
+        do: {{:choice, group.id, group.severity, group.impact_key}, false}
+  end
+
+  defp failures(%{reason: reason} = row) when reason in ~w(unmapped restricted),
+    do: [{reason, row.missed_immediate > 0}]
 
   defp failures(row) do
     for action <- row.actions, action.status == "blocked", not action.hypothetical_impact do
@@ -101,16 +109,65 @@ defmodule Mondek.NotificationRoutingPreview do
   defp count(true), do: 1
   defp count(false), do: 0
 
+  defp choice_cost(%{choice_groups: groups}) do
+    Enum.sum(
+      for g <- groups,
+          do:
+            length(g.fallback) +
+              Enum.sum(for a <- g.alternatives, do: length(a.sends) + length(a.omissions))
+    )
+  end
+
+  defp choice_cost(_), do: 0
+
+  defp with_choices(row, %{choice_groups: _} = project, scope, available) do
+    supporters = [%{"selector" => scope.selector, "denied" => Map.get(scope, :denied, [])}]
+
+    groups =
+      row.actions
+      |> Enum.group_by(&{&1.severity, &1.impact_key})
+      |> Enum.sort()
+      |> Enum.flat_map(fn {_, actions} ->
+        NotificationChoices.menus(project, project, actions, supporters, available)
+      end)
+
+    selectable = Enum.flat_map(groups, & &1.selectable)
+
+    ready = MapSet.new(for g <- groups, g.status == "ready", do: g.id)
+
+    grants =
+      for group <- project.choice_groups,
+          group["id"] in ready,
+          grant <- group["selectable"],
+          do: grant["id"]
+
+    row
+    |> Map.put(:choice_groups, groups)
+    |> Map.update!(:excluded_recipients, &(&1 -- Enum.uniq(selectable)))
+    |> Map.update!(:mapping_ids, &(&1 ++ grants))
+  end
+
+  defp with_choices(row, _, _, _), do: row
+
   defp review_scope(project, scope, available) do
     fact = scope.selector
-    mappings = Enum.filter(project.mappings, &matches?(fact, &1["match"]))
+    granted = Enum.filter(project.mappings, &matches?(fact, &1["match"]))
+    mappings = Enum.reject(granted, &(&1["recipient"] in Map.get(scope, :denied, [])))
     routes = Enum.filter(project.routes, &matches?(fact, Map.drop(&1["match"], @dynamic)))
     recipients = mappings |> Enum.map(& &1["recipient"]) |> Enum.uniq() |> Enum.sort()
     block = NotificationProject.block_selector(scope)
     excluded = MapSet.member?(project.blocks, block)
+    restricted = not excluded and granted != [] and mappings == []
     source = scope[:source_urgency]
     {choices, marks, warnings} = preferences(project, fact, recipients, scope.impacts, source)
     marks = Enum.reduce(mappings, marks, &MapSet.put(&2, {&1["id"], :winner}))
+
+    marks =
+      for grant <- NotificationChoices.grants(project) ++ granted,
+          matches?(fact, grant["match"]),
+          reduce: marks do
+        seen -> MapSet.put(seen, {grant["id"], :inventory})
+      end
 
     marks =
       Enum.reduce(routes, marks, fn rule, seen ->
@@ -135,7 +192,8 @@ defmodule Mondek.NotificationRoutingPreview do
         for recipient <- recipients, reduce: {[], marks} do
           acc ->
             rules = Enum.filter(routes, &(&1["recipient"] == recipient))
-            scenarios = scenarios(fact, choices, recipient, rules, scope.impacts)
+            scenario_rules = if Map.has_key?(project, :choice_groups), do: routes, else: rules
+            scenarios = scenarios(fact, choices, recipient, scenario_rules, scope.impacts)
 
             Enum.reduce(scenarios, acc, fn scenario, {actions, seen} ->
               {action, seen} =
@@ -175,7 +233,12 @@ defmodule Mondek.NotificationRoutingPreview do
       open: scope.open,
       mapping_ids: Enum.map(mappings, & &1["id"]),
       missed_immediate: missed,
-      reason: if(recipients == [] and !excluded, do: "unmapped"),
+      reason:
+        cond do
+          restricted -> "restricted"
+          recipients == [] and !excluded -> "unmapped"
+          true -> nil
+        end,
       actions: Enum.reverse(actions),
       excluded_recipients:
         Map.keys(project.recipients)
@@ -184,6 +247,8 @@ defmodule Mondek.NotificationRoutingPreview do
     }
 
     row = if source, do: Map.put(row, :source_urgency, source), else: row
+    row = with_choices(row, project, scope, available)
+    marks = Enum.reduce(row.mapping_ids, marks, &MapSet.put(&2, {&1, :winner}))
     {Map.merge(row, Map.take(scope, [:context_validity])), marks}
   end
 
@@ -346,7 +411,7 @@ defmodule Mondek.NotificationRoutingPreview do
 
   defp diagnostics(project, seen) do
     groups = [
-      {"mapping", project.mappings},
+      {"mapping", project.mappings ++ NotificationChoices.grants(project)},
       {"route", project.routes},
       {"override", project.overrides},
       {"loss_override", project.losses}
@@ -366,6 +431,9 @@ defmodule Mondek.NotificationRoutingPreview do
 
           {id, :inventory} not in seen ->
             "no_inventory"
+
+          type == "mapping" ->
+            "no_authorized_match"
 
           type in ["route", "loss_override"] and {id, :authorized} not in seen ->
             "no_authorized_match"

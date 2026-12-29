@@ -38,7 +38,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
 
     S.record(
       %{
-        version: S.integer(),
+        version: %{S.integer() | enum: [1]},
         defaults: S.object(),
         overrides: S.array(S.object()),
         loss_overrides: S.array(S.object()),
@@ -53,10 +53,109 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
     )
   end
 
+  # Version 2 is deliberately limited to preview. The apply contract uses
+  # manifest/0 directly and therefore cannot admit a choice group.
+  defp preview_manifest do
+    baseline = manifest()
+
+    selectable =
+      S.record(
+        %{id: S.string(), recipient: S.string(), match: S.object()},
+        ~w(id recipient match)a
+      )
+
+    send =
+      S.record(
+        %{recipient: S.string(), destination: S.string(), urgency: S.enum(~w(routine immediate))},
+        ~w(recipient destination urgency)a
+      )
+
+    group =
+      S.record(
+        %{
+          id: S.string(),
+          routes: %{S.array(S.string()) | minItems: 1, maxItems: 16, uniqueItems: true},
+          selectable: %{S.array(selectable) | maxItems: 15},
+          alternatives: alternatives(send)
+        },
+        ~w(id routes alternatives)a
+      )
+
+    properties =
+      Map.merge(baseline.properties, %{
+        version: %{S.integer() | enum: [2]},
+        choice_groups: %{S.array(group) | minItems: 1, maxItems: 16}
+      })
+
+    offline = S.record(properties, [:choice_groups | baseline.required])
+    %OpenApiSpex.Schema{oneOf: [baseline, offline]}
+  end
+
+  defp alternatives(send) do
+    omission = %{recipient: S.string(), destination: S.string()}
+    keys = ~w(recipient destination disposition)a
+
+    permanent =
+      S.record(Map.put(omission, :disposition, S.enum(~w(replaced until_change))), keys)
+
+    deferred =
+      S.record(
+        Map.merge(omission, %{
+          disposition: S.enum(["defer"]),
+          seconds: %{S.integer() | minimum: 1, maximum: 86_400}
+        }),
+        [:seconds | keys]
+      )
+
+    alternative =
+      S.record(
+        %{
+          id: S.string(),
+          sends: %{S.array(send) | maxItems: 16},
+          omissions: %{S.array(%OpenApiSpex.Schema{oneOf: [permanent, deferred]}) | maxItems: 16}
+        },
+        ~w(id sends omissions)a
+      )
+
+    %{S.array(alternative) | maxItems: 15}
+  end
+
+  defp choice_group do
+    send =
+      S.record(
+        %{
+          recipient: S.string(),
+          destination: S.string(),
+          requested_urgency: S.enum(~w(immediate routine)),
+          urgency: S.enum(~w(immediate routine)),
+          protected: S.boolean(),
+          exact_case_eligible: S.boolean(),
+          batch_window_seconds: S.nullable(S.integer()),
+          receiver_text: S.string()
+        },
+        ~w(recipient destination requested_urgency urgency protected exact_case_eligible batch_window_seconds receiver_text)a
+      )
+
+    S.record(
+      %{
+        id: S.string(),
+        severity: S.enum(~w(WARN CRIT)),
+        impact_key: S.nullable(S.string()),
+        selectable: S.array(S.string()),
+        fallback: S.array(send),
+        alternatives: alternatives(send),
+        decision_required: S.boolean(),
+        status: S.enum(~w(ready fallback)),
+        reason: S.nullable(S.string())
+      },
+      ~w(id severity impact_key selectable fallback alternatives decision_required status reason)a
+    )
+  end
+
   def request do
     S.record(
       %{
-        manifest: manifest(),
+        manifest: preview_manifest(),
         page: S.integer(),
         work_page: S.integer(),
         review_token: S.string()
@@ -130,6 +229,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
 
     row =
       S.record(%{
+        choice_groups: S.array(choice_group()),
         context_validity:
           S.array(
             S.record(

@@ -22,7 +22,7 @@ defmodule Mondek.NotificationReviewInventory do
   @limit 5000
   @work_page 10
 
-  def read(page, context_page \\ nil) do
+  def read(page, context_page \\ nil, project \\ nil) do
     Mondek.Investigation.read(fn ->
       at = Monitoring.now()
 
@@ -32,8 +32,22 @@ defmodule Mondek.NotificationReviewInventory do
       boundary(true)
       |> Map.put(:work, work(page, at))
       |> include_context(context_page)
+      |> include_restrictions(project)
     end)
   end
+
+  defp include_restrictions(inventory, %{choice_groups: _} = project) do
+    denied = Mondek.NotificationRestrictions.by_scope(Map.keys(project.recipients))
+
+    update_in(inventory.scopes, fn scopes ->
+      for scope <- scopes do
+        key = Mondek.NotificationRestrictions.scope_key(scope.id, scope.selector)
+        Map.put(scope, :denied, Map.get(denied, "*", []) ++ Map.get(denied, key, []))
+      end
+    end)
+  end
+
+  defp include_restrictions(inventory, _), do: inventory
 
   # Only the operator's visible page needs expiry data. Keep volatile values
   # out of the signed policy boundary, capacity checks and receiver actions.

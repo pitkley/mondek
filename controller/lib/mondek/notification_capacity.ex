@@ -21,6 +21,19 @@ defmodule Mondek.NotificationCapacity do
 
   def immediate(nil), do: []
 
+  def immediate(%{choice_groups: groups} = project) do
+    # Reserve a lane on every endpoint that can page, even if it is silent
+    # in the fallback. Different groups can become eligible together.
+    alternatives =
+      for group <- groups,
+          option <- group["alternatives"],
+          send <- option["sends"],
+          send["urgency"] == "immediate",
+          do: send["destination"]
+
+    Enum.uniq(immediate(Map.delete(project, :choice_groups)) ++ alternatives)
+  end
+
   def immediate(project) do
     for route <- project.routes,
         route["match"]["urgency"] in [nil, "immediate"],
@@ -79,14 +92,30 @@ defmodule Mondek.NotificationCapacity do
           end),
           do: mapping["recipient"]
 
+    retained = Map.new(Map.get(project, :choice_groups, []), &{&1["id"], &1["selectable"]})
+
+    removed =
+      for group <- Map.get(old, :choice_groups, []),
+          grant <- group["selectable"],
+          not Enum.any?(Map.get(retained, group["id"], []), fn next ->
+            next["recipient"] == grant["recipient"] and
+              Map.take(grant["match"], Map.keys(next["match"])) == next["match"]
+          end),
+          do: grant["recipient"]
+
     owners = for {id, owner} <- old.endpoints, project.endpoints[id] != owner, do: owner
 
     excluded =
       for block <- MapSet.difference(project.blocks, old.blocks),
-          recipient <- NotificationDecision.recipients(old, selector(block)),
+          recipient <- disclosure_recipients(old, selector(block)),
           do: recipient
 
-    Enum.sort(Enum.uniq(mappings ++ owners ++ excluded))
+    Enum.sort(Enum.uniq(mappings ++ removed ++ owners ++ excluded))
+  end
+
+  defp disclosure_recipients(old, selector) do
+    mappings = old.mappings ++ Mondek.NotificationChoices.grants(old)
+    NotificationDecision.recipients(%{old | mappings: mappings}, selector)
   end
 
   defp selector("runner:" <> id), do: %{"kind" => "runner", "runner_id" => id}

@@ -48,6 +48,18 @@ defmodule Mondek.NotificationDecision do
     end
   end
 
+  @doc "Compare complete offline menus alongside ordinary actions, one frozen fact at a time."
+  def compare(pinned, current, facts, available) do
+    for fact <- Enum.sort_by(facts, & &1["id"]) do
+      actions = evaluate(pinned, current, [fact], available)
+
+      groups =
+        Mondek.NotificationChoices.menus(pinned, current, actions, fact["supporters"], available)
+
+      %{fact_id: fact["id"], actions: actions, choice_groups: groups}
+    end
+  end
+
   defp authorized(fact, pinned, current) do
     fact["supporters"]
     |> Enum.flat_map(fn supporter ->

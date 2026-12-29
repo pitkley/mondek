@@ -110,14 +110,19 @@ defmodule Mondek.ContextEvaluation do
 
   defp current_support("condition", fact, contributions) do
     Map.filter(contributions, fn {_, i} ->
-      i.status == "closed" or
-        if fact["impact_key"] do
-          Enum.any?(i.impacts, &(&1["key"] == fact["impact_key"]))
-        else
-          i.health == fact["severity"]
-        end
+      i.status == "closed" or supports?(fact, i)
     end)
   end
+
+  @doc "Check one shared fact independently of other facts linked to this incident."
+  def supports?(%{"impact_key" => key}, %{impacts: impacts})
+      when not is_nil(key) and is_list(impacts),
+      do: Enum.any?(impacts, &(&1["key"] == key))
+
+  def supports?(fact, %{health: health}) when is_binary(health),
+    do: is_nil(fact["impact_key"]) and health == fact["severity"]
+
+  def supports?(_, _), do: false
 
   defp contributions(supporters) do
     ids = supporters |> Enum.map(& &1["incident_id"]) |> Enum.reject(&is_nil/1)
@@ -172,18 +177,22 @@ defmodule Mondek.ContextEvaluation do
     Enum.all?(recipients, &(&1 in allowed and &1 not in blocked))
   end
 
+  @doc "Remove only measured recoveries before reducing pinned evidence."
+  def remaining(pins, contributions) do
+    Enum.reject(pins, fn pin ->
+      match?(
+        %{status: "closed", closure_reason: "measured_recovery"},
+        contributions[pin["incident_id"]]
+      )
+    end)
+  end
+
   @doc """
   Pure reduction over already-authorized supporters and their current rows.
   Until project mappings exist, only identical declared codes can agree.
   """
   def evaluate(pins, contributions, evidence_by_key, required, optional, now) do
-    remaining =
-      Enum.reject(pins, fn pin ->
-        match?(
-          %{status: "closed", closure_reason: "measured_recovery"},
-          contributions[pin["incident_id"]]
-        )
-      end)
+    remaining = remaining(pins, contributions)
 
     values =
       for key <- Enum.uniq(required ++ optional),
