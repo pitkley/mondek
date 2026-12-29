@@ -16,6 +16,20 @@ Back up PostgreSQL and the corresponding destination configuration and stop all 
 
 Startup stops on a conflicting claim, an invalid reservation budget, a missing nonlegacy credit or a pending receipt with no corresponding attempt or group. A replacement can hold the credit while the original message still owns the receipt. Preserve the data and inspect the reservation epoch, credit, attempts and pending receipt before retrying. Do not clear jobs, receipts or claims to bypass the check. The failed migration rolls back, while earlier migrations can remain applied. Restore the matching backup for a binary rollback. See the [populated upgrade rehearsal](ACCEPTANCE-COVERAGE.md#populated-notification-upgrades).
 
+### Check a stopped 0.0.19 database
+
+Pause ingestion and operator changes, stop the 0.0.19 controllers and workers cleanly, and use an account with read access to the controller database. From the new source checkout, run the [read-only preflight](../scripts/notification_upgrade_check.sql) against that database with your normal PostgreSQL connection settings.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -f scripts/notification_upgrade_check.sql
+```
+
+Zero rows means no known conflict. A pending receipt alone is supported. The check lists one row per direct attempt or group member. It cannot reconstruct missing members of a partially retained group. Treat a query failure, an invalid credit, missing receipt evidence or a conflicting claim as a reason to postpone the upgrade.
+
+If an earlier receipt and a replacement both own work, keep 0.0.19 and let its workers finish pending receipts under the existing delivery policy. Normal delivery can resume while the workers run. Stop them again and repeat the check. If migration has already started, restore the matching pre-upgrade backup and configuration before starting 0.0.19. Take a new backup after the check passes. Investigate persistent errors with the job, attempt and obligation IDs returned by the check.
+
+For unreleased development databases that ran an earlier version of `20261229010000`, restore a pre-migration backup or recreate a disposable database before testing. Those databases can lack the receipt view and validated claims even though the migration is marked applied. Do not edit the migration ledger. Published 0.0.19 does not contain this migration.
+
 ## Routine admission health
 
 Back up PostgreSQL and stop older controllers and workers before upgrading. Packaged startup runs migration `20261231010000` automatically. It adds a nullable array of up to three admission timeout timestamps per notification window and a partial index on the newest timestamp. Allow time for the index build on existing window history. No backfill is required. The [routing health warning](NOTIFICATION-CUTOVER.md) only covers events recorded after upgrade. This migration leaves delivery permissions, job identity and existing receipts unchanged.
