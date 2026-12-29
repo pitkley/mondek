@@ -158,6 +158,19 @@ The parent owns a fresh database and the loopback sink throughout. Each run star
 For the delayed two-destination rehearsal, run each checkpoint separately from the repository root with the same isolated PostgreSQL service on port 55433. The relay covers both controller VMs. Subtract the direct cached median from the relay cached median in the result to check the added delay.
 
 ```sh
-MONDEK_RESTART=sealed MONDEK_RELAY_US=750 devenv shell -- python3 tests/performance/notification_latency.py
-MONDEK_RESTART=accepted MONDEK_RELAY_US=750 devenv shell -- python3 tests/performance/notification_latency.py
+devenv shell -- env MONDEK_RESTART=sealed MONDEK_RELAY_US=750 python3 tests/performance/notification_latency.py
+devenv shell -- env MONDEK_RESTART=accepted MONDEK_RELAY_US=750 python3 tests/performance/notification_latency.py
 ```
+
+### Populated notification upgrades
+
+Use an isolated PostgreSQL service on port 55433. From the repository root run these commands separately. Set the variables inside the devenv shell so the requested checkpoint reaches the relay.
+
+```sh
+devenv shell -- env MONDEK_UPGRADE=1 MONDEK_RESTART=sealed MONDEK_RELAY_US=600 python3 tests/performance/notification_latency.py
+devenv shell -- env MONDEK_UPGRADE=1 MONDEK_RESTART=accepted MONDEK_RELAY_US=600 python3 tests/performance/notification_latency.py
+```
+
+Each run creates a database at the last 0.0.19 migration and inserts nine synthetic messages, including paused and exhausted work, a live reservation, an abandoned attempt, a pending direct receipt whose credit moved to a successor, a pending grouped receipt and monitoring loss. It checks that an epoch mismatch, competing claims, missing direct or grouped receipt evidence and a missing successor credit each roll back the claims migration, repairs only the injected faults, runs the release migrator twice and checks five historical claims. No historical message may enter a new window. The fixture schedules historical work in the future and postpones unrelated operator summaries. It verifies preservation, not receiver compatibility for old payloads.
+
+The same database then undergoes the selected crash with 20 new messages. Retention runs between controller processes and after repair. Require `upgraded_occurrences` of 9, two calls, 20 new acceptances, unchanged historical jobs and evidence, and no new outstanding claims. The diagnostic totals include the five historical claims. This exercises the native migrator and real worker processes with synthetic published-schema data. Packaged binary upgrade and rollback remain separate checks.
