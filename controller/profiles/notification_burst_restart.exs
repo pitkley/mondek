@@ -221,6 +221,10 @@ defmodule NotificationBurstRestart do
       if history do
         {:ok, _} = Mondek.RetentionSweeper.sweep(Mondek.Monitoring.now())
         NotificationUpgradeHistory.verify!(history)
+        # Both child startups fenced this parent. Start a fresh generation
+        # through the ordinary supervision tree before executing old work.
+        :ok = Application.stop(:mondek)
+        {:ok, _} = Application.ensure_all_started(:mondek)
         NotificationUpgradeHistory.settle!(history)
 
         receive do
