@@ -6,11 +6,13 @@ defmodule Mondek.NotificationEvidence do
   reject stale support but never reconstruct a transition from current state.
   """
   import Ecto.Query
+  require Mondek.NotificationUrgency
 
   alias Mondek.{
     Assignment,
     ConditionFact,
     ConditionIncident,
+    Configuration,
     Incident,
     MonitoringIncident,
     NotificationDecision,
@@ -118,13 +120,17 @@ defmodule Mondek.NotificationEvidence do
 
     mixed = length(variants) > 1
 
-    {s, a} =
+    {s, a, declarations} =
       Repo.one!(
         from s in ResultStream,
           join: a in Assignment,
           on: a.id == s.assignment_id,
+          left_join: c in Configuration,
+          on:
+            c.assignment_id == s.assignment_id and
+              c.generation == fragment("(?->>'confirmed_generation')::integer", s.current),
           where: s.id == ^stream,
-          select: {s, a}
+          select: {s, a, Mondek.NotificationUrgency.declarations(c.definition, s.result_key)}
       )
 
     # The reducer's transition is independent of every legacy recipient's
@@ -169,7 +175,7 @@ defmodule Mondek.NotificationEvidence do
 
     severity = payload["health"]
     impacts = Enum.map(payload["impacts"] || [], & &1["key"])
-    supporter = support(s, a, payload["incident_id"])
+    supporter = support(s, a, declarations, payload["incident_id"])
     # These are variants of the same observation, not independent messages.
     supporters = for impact <- [nil | impacts], do: Map.put(supporter, :impact_key, impact)
     source = Enum.find(ids, &String.starts_with?(&1, "observation:"))
@@ -199,9 +205,13 @@ defmodule Mondek.NotificationEvidence do
           on: i.stream_id == s.id,
           join: a in Assignment,
           on: a.id == i.assignment_id,
+          left_join: c in Configuration,
+          on:
+            c.assignment_id == s.assignment_id and
+              c.generation == fragment("(?->>'confirmed_generation')::integer", s.current),
           where: i.condition_incident_id == ^id and i.status == "open",
           order_by: i.id,
-          select: {i, s, a}
+          select: {i, s, a, Mondek.NotificationUrgency.declarations(c.definition, s.result_key)}
       )
 
     active =
@@ -214,8 +224,8 @@ defmodule Mondek.NotificationEvidence do
     facts =
       for fact <- active do
         supporters =
-          for {i, s, a} <- members, supports?(i, fact) do
-            Map.put(support(s, a, i.id), :severity, i.health)
+          for {i, s, a, declarations} <- members, supports?(i, fact) do
+            Map.put(support(s, a, declarations, i.id), :severity, i.health)
           end
 
         %{
@@ -253,9 +263,10 @@ defmodule Mondek.NotificationEvidence do
     }
   end
 
-  defp support(s, a, incident) do
+  defp support(s, a, declarations, incident) do
     %{
       id: "output:" <> s.id,
+      declarations: declarations,
       incident_id: incident,
       selector:
         NotificationReviewInventory.health_selector(

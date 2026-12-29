@@ -117,7 +117,13 @@ defmodule Mondek.NotificationDecision do
     if severity in ~w(WARN CRIT) do
       selector = Map.put(selector, "severity", severity)
       selector = if impact, do: Map.put(selector, "impact_key", impact), else: selector
-      choice = NotificationUrgency.health(policy, selector)[String.downcase(severity)]
+      field = String.downcase(severity)
+      declarations = supporter["declarations"] || %{}
+      check = declarations["check"] || %{}
+      output = declarations["output"] || %{}
+      choice = NotificationUrgency.health(policy, selector, check, output)[field]
+      choice = if check[field], do: Map.put(choice, :source_check, check[field]), else: choice
+      choice = if output[field], do: Map.put(choice, :source_output, output[field]), else: choice
       {Map.put(selector, "urgency", choice.urgency), choice}
     end
   end
