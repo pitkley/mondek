@@ -345,8 +345,14 @@ defmodule MondekWeb.NotificationsLive do
           <div :if={@routing_health} id="notification-routing-health" class="notification-list-note">
             <strong>Recipient routing active</strong>
             <span :if={@routing_health.count > 0 || @routing_health.status == "unavailable"}>
-              · {@routing_health.count} routing issues · Operator notice {@routing_health.status}
+              · {@routing_health.count} {if @routing_health.count == 1,
+                do: "routing issue",
+                else: "routing issues"} · Operator notice {@routing_health.status}
             </span>
+            <p :if={@routing_health.admission_timeouts} id="notification-admission-timeouts">
+              Routine batching timed out or was cancelled at least three times in five minutes.
+              Messages may arrive individually. Check controller load and database latency.
+            </p>
           </div>
           <MondekWeb.DestinationTests.panel
             :if={@panel}

@@ -18,7 +18,7 @@ defmodule Mondek.NotificationCollectionTest do
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} = context do
-    Repo.query!("TRUNCATE notification_windows, notification_collection_changes CASCADE")
+    Repo.query!("TRUNCATE notification_collection_changes CASCADE")
 
     if context[:loopback] do
       sink =
@@ -852,6 +852,7 @@ defmodule Mondek.NotificationCollectionTest do
   test "budget failure and successful re-admission count separately for the same window" do
     {job, _} = sealed()
     key = Ecto.UUID.dump!(job.args["burst_id"])
+
     handler = make_ref()
 
     :ok =
@@ -867,6 +868,19 @@ defmodule Mondek.NotificationCollectionTest do
       assert {:ok, :contended} = Mondek.NotificationBurst.admit(job)
       assert Mondek.NotificationTransactions.status().admission.budget == prior + 1
       assert_received {:admission, :budget, ^key}
+
+      for hits <- [2, 3, 3] do
+        Process.delete(:delayed_first_lock)
+        assert {:ok, :contended} = Mondek.NotificationBurst.admit(job)
+        assert_received {:admission, :budget, ^key}
+
+        assert [[^hits]] =
+                 Repo.query!(
+                   "SELECT cardinality(admission_timeouts) FROM notification_windows WHERE id=$1",
+                   [key]
+                 ).rows
+      end
+
       refute Repo.exists?(Attempt)
       assert {:ok, {:send, _}} = admit_setup(job)
       assert_received {:admission, :frozen, ^key}

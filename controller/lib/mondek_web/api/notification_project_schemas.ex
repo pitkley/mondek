@@ -169,6 +169,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
         routing_health:
           S.nullable(
             S.record(%{
+              admission_timeouts: S.boolean(),
               exhausted: S.integer(),
               status: S.string(),
               count: S.integer(),

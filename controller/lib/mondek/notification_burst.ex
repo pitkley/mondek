@@ -71,10 +71,10 @@ defmodule Mondek.NotificationBurst do
                freeze(snapshot)
              end) do
           {:error, {:owners, busy}} ->
-            contention(snapshot, busy, backoff_us)
+            contention(snapshot, busy, backoff_us, false)
 
           {:error, why} when why in [:budget, :server_cancel, :notification_lock_timeout] ->
-            contention(snapshot, [], backoff_us)
+            contention(snapshot, [], backoff_us, why in [:budget, :server_cancel])
 
           result ->
             Process.delete({__MODULE__, :acquisition})
@@ -630,7 +630,7 @@ defmodule Mondek.NotificationBurst do
     :done
   end
 
-  defp contention(s, busy, backoff_us) do
+  defp contention(s, busy, backoff_us, timed_out) do
     elapsed =
       backoff_us + System.monotonic_time(:microsecond) -
         Process.delete({__MODULE__, :acquisition})
@@ -643,10 +643,12 @@ defmodule Mondek.NotificationBurst do
           Repo.cached_query!(
             """
               UPDATE notification_windows SET contention_generation=generation,
+                admission_timeouts=CASE WHEN $3 THEN array_prepend(statement_timestamp(), admission_timeouts[1:2])
+                                        ELSE admission_timeouts END,
                 contention_us=CASE WHEN contention_generation=generation THEN contention_us ELSE 0 END + $2
               WHERE id=$1 RETURNING contention_us>=5000000
             """,
-            [s.key, elapsed]
+            [s.key, elapsed, timed_out]
           ).rows
 
         result =

@@ -96,6 +96,76 @@ defmodule MondekWeb.ExhaustedNotificationsTest do
     result
   end
 
+  test "repeated batch timeouts produce one stable health issue until the rolling window clears",
+       %{project: project} do
+    import Phoenix.LiveViewTest
+    alias Mondek.NotificationRoutingHealth, as: Health
+    Repo.query!("UPDATE notification_routing_health SET state='{}'")
+    ids = for _ <- 1..3, do: Ecto.UUID.bingenerate()
+
+    on_exit(fn ->
+      Repo.query!("UPDATE notification_routing_health SET state='{}'")
+    end)
+
+    [first, second, third] = ids
+
+    Repo.query!(
+      """
+        INSERT INTO notification_windows(id,partition_key,definition,closes_at,state,admission_timeouts)
+        SELECT id,'key','{}',now(),'empty',ARRAY[now(),now()-interval '6 minutes']
+        FROM unnest($1::uuid[]) id
+      """,
+      [[first, second]]
+    )
+
+    assert :ok = Health.perform(nil)
+    assert %{count: 0, admission_timeouts: false} = Health.status()
+
+    Repo.query!(
+      """
+        INSERT INTO notification_windows(id,partition_key,definition,closes_at,state,admission_timeouts)
+        VALUES($1,'key','{}',now(),'empty',ARRAY[now()])
+      """,
+      [third]
+    )
+
+    assert :ok = Health.perform(nil)
+    assert %{count: 1, admission_timeouts: true, due: due} = Health.status()
+
+    conn =
+      build_conn()
+      |> put_req_header("content-type", "application/json")
+      |> post("/api/v1/notification-project/preview", Jason.encode!(%{"manifest" => project}))
+
+    assert %{"routing_health" => %{"admission_timeouts" => true}} = json_response(conn, 200)
+    assert_operation_response(conn)
+
+    {:ok, list, _} = live(build_conn(), "/notifications")
+    assert has_element?(list, "#notification-admission-timeouts", "Routine batching timed out")
+
+    Repo.query!("UPDATE notification_windows SET admission_timeouts=NULL WHERE id=ANY($1)", [
+      [second, third]
+    ])
+
+    Repo.query!(
+      "UPDATE notification_windows SET admission_timeouts=ARRAY[now(),now(),now()] WHERE id=$1",
+      [first]
+    )
+
+    assert :ok = Health.perform(nil)
+    assert %{count: 1, admission_timeouts: true, due: ^due} = Health.status()
+
+    Repo.query!(
+      "UPDATE notification_windows SET admission_timeouts=ARRAY[now()-interval '5 minutes'] WHERE id=$1",
+      [first]
+    )
+
+    assert :ok = Health.perform(nil)
+    assert %{count: 0, admission_timeouts: false, status: "clear"} = Health.status()
+    send(list.pid, :tick)
+    refute has_element?(list, "#notification-admission-timeouts")
+  end
+
   test "routing health counts every exhausted message and the filtered list isolates destinations",
        %{a: a, b: b} do
     alias Mondek.NotificationRoutingHealth, as: Health
