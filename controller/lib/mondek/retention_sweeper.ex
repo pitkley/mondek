@@ -267,7 +267,8 @@ defmodule Mondek.RetentionSweeper do
 
   defp prune_incidents!(history_cutoff, limit) do
     # Keep unresolved incidents and unfinished/exhausted delivery work regardless
-    # of age. Only terminal history is eligible for deletion.
+    # of age. A superseded opening can still await a receipt on another
+    # incident's leader job, so check the attempt as well as the job argument.
     terminal = """
     SELECT i.id FROM incidents i WHERE i.status = 'closed' AND i.closed_at < $1 AND i.condition_incident_id IS NULL
     AND NOT EXISTS (SELECT 1 FROM result_streams s WHERE s.id=i.stream_id AND s.retired_at IS NULL
@@ -283,6 +284,9 @@ defmodule Mondek.RetentionSweeper do
     AND NOT EXISTS (SELECT 1 FROM correlation_relationships r WHERE r.subject_incident_id=i.id OR r.target_incident_id=i.id)
     AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.incident_id=i.id AND o.status NOT IN ('delivered','superseded','suppressed', 'expired'))
     AND NOT EXISTS (SELECT 1 FROM oban_jobs j JOIN occurrences o ON j.args->>'occurrence_id'=o.id::text WHERE o.incident_id=i.id AND j.state NOT IN ('completed','cancelled','discarded'))
+    AND NOT EXISTS (SELECT FROM notification_pending_receipts p
+      JOIN attempts a ON a.id=p.attempt_id JOIN occurrences o ON o.id=a.occurrence_id
+      WHERE o.incident_id=i.id)
     ORDER BY i.closed_at,i.id LIMIT $2
     """
 
@@ -310,6 +314,9 @@ defmodule Mondek.RetentionSweeper do
     AND NOT EXISTS (SELECT 1 FROM correlation_relationships r WHERE r.subject_condition_id=g.id OR r.target_condition_id=g.id)
     AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.condition_incident_id=g.id AND o.status NOT IN ('delivered','superseded','suppressed', 'expired'))
     AND NOT EXISTS (SELECT 1 FROM oban_jobs j JOIN occurrences o ON j.args->>'occurrence_id'=o.id::text WHERE o.condition_incident_id=g.id AND j.state NOT IN ('completed','cancelled','discarded'))
+    AND NOT EXISTS (SELECT FROM notification_pending_receipts p
+      JOIN attempts a ON a.id=p.attempt_id JOIN occurrences o ON o.id=a.occurrence_id
+      WHERE o.condition_incident_id=g.id)
     ORDER BY g.closed_at,g.id LIMIT $2
     """
 

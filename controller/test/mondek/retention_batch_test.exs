@@ -4,6 +4,57 @@ defmodule Mondek.RetentionBatchTest do
   use Mondek.DataCase, async: false
   alias Mondek.Sweeper
 
+  test "a delayed group receipt retains superseded peers even after their own jobs finish" do
+    [leader, peer] = terminal_episodes(2)
+    group = Ecto.UUID.generate()
+    future = DateTime.add(at(), 40 * 86_400)
+
+    # Recreate the interval between a closure superseding both openings and
+    # the leader recording the group's accepted response.
+    [first, second] =
+      for %{attempts: [id]} <- [leader, peer] do
+        attempt = Repo.get!(Attempt, id)
+        opening = Repo.get!(Occurrence, attempt.occurrence_id)
+        Monitoring.change(opening, %{status: "superseded", delivered_at: nil})
+        Monitoring.change(attempt, %{status: "started", finished_at: nil, http_status: nil})
+      end
+
+    job =
+      Oban.insert!(
+        Mondek.RoutedNotificationWorker.new(%{
+          "occurrence_id" => first.occurrence_id,
+          "receipt" => %{
+            "group" => group,
+            "class" => "routine",
+            "message" => first.occurrence_id,
+            "accepted" => true
+          }
+        })
+      )
+
+    links =
+      Enum.with_index([first, second], fn attempt, index ->
+        %{
+          attempt_id: Ecto.UUID.dump!(attempt.id),
+          envelope_id: Ecto.UUID.dump!(group),
+          leader_job_id: job.id,
+          position: index,
+          digest: <<0::256>>
+        }
+      end)
+
+    Repo.insert_all("notification_envelope_members", links)
+    assert {:ok, %{deleted: %{incidents: 0}}} = Sweeper.sweep(future)
+    assert Repo.get!(Incident, peer.id)
+    assert Repo.get!(Attempt, second.id).status == "started"
+
+    assert :ok = Mondek.RoutedNotificationWorker.perform(job)
+    assert Repo.get!(Attempt, second.id).status == "accepted"
+    Monitoring.change(job, %{state: "completed", completed_at: at()})
+    assert {:ok, %{deleted: %{incidents: 2}}} = Sweeper.sweep(future)
+    refute Repo.get(Attempt, second.id)
+  end
+
   test "monitoring parent batches keep unselected attempts and pending delivery intact" do
     episodes =
       for index <- 1..3 do

@@ -60,6 +60,37 @@ defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
 
     execute "CREATE TRIGGER claim_reservation AFTER INSERT OR UPDATE OF status ON correlation_reservations FOR EACH ROW EXECUTE FUNCTION mondek_reservation_claim()"
 
+    # Receipt recording can outlive the opening, including for peers whose
+    # occurrence id is absent from the leader job. Keep retention in sync.
+    execute """
+    CREATE VIEW notification_pending_receipts AS
+    WITH pending AS (
+      SELECT args->'receipt' AS receipt FROM oban_jobs
+      WHERE state IN ('available','scheduled','executing','retryable')
+        AND worker IN ('Mondek.RoutedNotificationWorker','Mondek.NotificationCaseProbe')
+        AND args ? 'receipt'
+    )
+    SELECT (receipt->>'attempt')::uuid AS attempt_id FROM pending WHERE receipt ? 'attempt'
+    UNION ALL
+    SELECT m.attempt_id FROM pending p JOIN notification_envelope_members m
+      ON m.envelope_id=(p.receipt->>'group')::uuid
+    """
+
+    execute """
+    DO $$
+    BEGIN
+      IF EXISTS (
+        SELECT FROM correlation_reservations r
+        JOIN occurrences o ON o.id=r.occurrence_id
+        LEFT JOIN correlation_credits c ON c.occurrence_id=r.occurrence_id
+        WHERE r.status='reserved' AND o.monitoring_incident_id IS NULL
+          AND (c.epoch IS DISTINCT FROM r.epoch OR c.spent >= c."limit")
+      ) THEN
+        RAISE EXCEPTION 'invalid reserved notification budget at upgrade';
+      END IF;
+    END $$
+    """
+
     execute """
     INSERT INTO notification_claims
       SELECT o.obligation_id,o.id,o.message_version,r.epoch,r.batch_id,'reservation',r.batch_id
@@ -67,16 +98,26 @@ defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
       WHERE r.status='reserved' AND o.monitoring_incident_id IS NULL
     """
 
+    # Abandoned attempts can remain started. Only the newest admission of
+    # each delivering occurrence and explicitly pending receipts still own
+    # work. UNION deduplicates the same attempt, never distinct owners.
+    # A primary key collision must roll back this entire migration.
     execute """
     INSERT INTO notification_claims
-      SELECT DISTINCT ON(o.obligation_id) o.obligation_id,o.id,o.message_version,coalesce(c.epoch,1),a.id,
+      WITH active AS (
+        (SELECT DISTINCT ON (a.occurrence_id) a.id FROM attempts a
+         JOIN occurrences o ON o.id=a.occurrence_id
+         WHERE o.status='delivering' AND a.status='started' AND o.monitoring_incident_id IS NULL
+         ORDER BY a.occurrence_id,a.started_at DESC,a.id)
+        UNION SELECT attempt_id FROM notification_pending_receipts
+      )
+      SELECT o.obligation_id,o.id,o.message_version,coalesce(c.epoch,1),a.id,
         CASE WHEN m.envelope_id IS NOT NULL THEN 'case' WHEN o.projection IS NULL THEN 'native' ELSE 'direct' END,
         coalesce(m.envelope_id,a.id)
-      FROM occurrences o JOIN attempts a ON a.occurrence_id=o.id
+      FROM active JOIN attempts a ON a.id=active.id JOIN occurrences o ON o.id=a.occurrence_id
       LEFT JOIN correlation_credits c ON c.occurrence_id=o.id
       LEFT JOIN notification_envelope_members m ON m.attempt_id=a.id
-      WHERE o.status='delivering' AND a.status='started' AND o.monitoring_incident_id IS NULL
-      ORDER BY o.obligation_id,a.started_at DESC,a.id ON CONFLICT DO NOTHING
+      WHERE a.status='started' AND o.monitoring_incident_id IS NULL
     """
 
     execute """
@@ -112,6 +153,7 @@ defmodule Mondek.Repo.Migrations.ArbitrateNotificationDispatch do
   end
 
   def down do
+    execute "DROP VIEW notification_pending_receipts"
     execute "DROP TABLE notification_burst_links,notification_bursts"
     execute "DROP INDEX sealed_notification_repair"
 
