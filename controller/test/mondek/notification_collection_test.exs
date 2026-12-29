@@ -1871,6 +1871,36 @@ defmodule Mondek.NotificationCollectionTest do
   end
 
   @tag reboot: true, loopback: true
+  test "only an oversized singleton records a warning and the original job still delivers" do
+    {job, _} = sealed()
+    assert {:ok, :changed} = admit_setup(job, 0, 1)
+
+    [[id, job_id]] =
+      Repo.query!(
+        "SELECT occurrence_id::text,job_id FROM notification_window_members WHERE oversized AND state='direct'"
+      ).rows
+
+    assert Repo.aggregate(Attempt, :count) == 0
+    direct = Repo.get!(Oban.Job, job_id)
+    assert direct.state == "available"
+    assert :ok = Mondek.RoutedNotificationWorker.perform(direct)
+    assert_receive {:received, ^id, _}
+
+    assert [[true, 1, "delivered"]] =
+             Repo.query!(
+               "SELECT m.oversized,c.spent,o.status FROM notification_window_members m JOIN correlation_credits c USING(occurrence_id) JOIN occurrences o ON o.id=m.occurrence_id WHERE m.job_id=$1",
+               [job_id]
+             ).rows
+
+    assert :ok = perform_setup(closer())
+    assert_receive {:received, _, body}
+    assert %{"count" => 11} = Jason.decode!(body)
+
+    assert [[1]] =
+             Repo.query!("SELECT count(*) FROM notification_window_members WHERE oversized").rows
+  end
+
+  @tag reboot: true, loopback: true
   test "byte splitting preserves the ordered set across two admissions" do
     {job, _} = sealed()
     assert {:ok, {:send, encoded}} = admit_setup(job, 0, 4000)
@@ -1890,6 +1920,8 @@ defmodule Mondek.NotificationCollectionTest do
         assert %{"count" => ^count, "members" => items} = Jason.decode!(body)
         Enum.map(items, & &1["fact_id"])
       end
+
+    assert [] == Repo.query!("SELECT FROM notification_window_members WHERE oversized").rows
 
     assert List.flatten(members) ==
              Enum.map(

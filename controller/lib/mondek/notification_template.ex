@@ -15,19 +15,31 @@ defmodule Mondek.NotificationTemplate do
   end
 
   def render!(template, document) do
+    case render_bounded!(template, document) do
+      :overflow ->
+        raise ArgumentError, "Invalid notification template or rendered body exceeds limits"
+
+      bytes ->
+        bytes
+    end
+  end
+
+  @doc false
+  def render_bounded!(template, document) do
     {value, _} = node(template, document, 0, 10_000)
     bytes = Jason.encode!(value)
-    if byte_size(bytes) > @limit, do: invalid!()
-    bytes
+    if byte_size(bytes) > @limit, do: :overflow, else: bytes
   rescue
     _ -> raise ArgumentError, "Invalid notification template or rendered body exceeds limits"
+  catch
+    :template_overflow -> :overflow
   end
 
   defp node(_, _, depth, budget) when depth > 20 or budget <= 0, do: invalid!()
 
   defp node(%{"$ref" => path} = value, context, _, budget) when map_size(value) == 1 do
     result = lookup!(context, path)
-    if byte_size(Jason.encode!(result)) > @limit, do: invalid!()
+    if byte_size(Jason.encode!(result)) > @limit, do: throw(:template_overflow)
     {result, budget - cost(result)}
   end
 
@@ -36,7 +48,7 @@ defmodule Mondek.NotificationTemplate do
     {parts, budget} = children(parts, context, depth, budget - 1)
     unless Enum.all?(parts, &is_binary/1), do: invalid!()
     result = Enum.join(parts)
-    if byte_size(result) > @limit, do: invalid!()
+    if byte_size(result) > @limit, do: throw(:template_overflow)
     {result, budget}
   end
 

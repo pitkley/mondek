@@ -138,18 +138,18 @@ defmodule Mondek.NotificationBurst do
     fit(target, Enum.map(rows, & &1.projection["body"]), direction, limit)
   end
 
-  defp fit(_, [_], _, _), do: :direct
+  defp fit(target, [item], direction, limit) do
+    if Mondek.NotificationDelivery.oversized_singleton?(
+         target,
+         summary(target, [item], direction),
+         limit
+       ),
+       do: :oversized,
+       else: :direct
+  end
 
   defp fit(target, items, direction, limit) do
-    canonical =
-      NotificationProjection.body(%{
-        "version" => 1,
-        "id" => target.id,
-        "kind" => "routine_burst",
-        "direction" => direction,
-        "members" => items,
-        "count" => length(items)
-      })
+    canonical = summary(target, items, direction)
 
     with true <- byte_size(canonical) <= limit,
          {:ok, encoded} <- Mondek.NotificationDelivery.render_group(target, canonical),
@@ -162,6 +162,17 @@ defmodule Mondek.NotificationBurst do
       {:error, why} when why != :projection_too_large -> :unsupported
       _ -> fit(target, Enum.drop(items, -1), direction, limit)
     end
+  end
+
+  defp summary(target, items, direction) do
+    NotificationProjection.body(%{
+      "version" => 1,
+      "id" => target.id,
+      "kind" => "routine_burst",
+      "direction" => direction,
+      "members" => items,
+      "count" => length(items)
+    })
   end
 
   defp lock_window!(s) do
@@ -258,9 +269,9 @@ defmodule Mondek.NotificationBurst do
         Mondek.NotificationBurstWorker.schedule!(s.key)
         :changed
 
-      s.message in [:direct, :unsupported] ->
+      s.message in [:direct, :unsupported, :oversized] ->
         [id, job, _] = hd(s.rows)
-        NotificationCollection.release(checks[id], job, "direct")
+        NotificationCollection.release(checks[id], job, "direct", s.message == :oversized)
         Mondek.NotificationBurstWorker.schedule!(s.key)
         :changed
 

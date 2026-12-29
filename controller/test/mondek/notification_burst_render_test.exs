@@ -67,6 +67,34 @@ defmodule Mondek.NotificationBurstRenderTest do
     {byte_size(body), title["text"], summary["text"], Enum.map(facts["facts"], & &1["value"])}
   end
 
+  test "singleton measurement checks actual rendered sizes without allowing a one-member send" do
+    bytes = fn padding -> Mondek.NotificationProjection.body(doc(1, padding, "failure")) end
+    small = bytes.("")
+    refute NotificationDelivery.oversized_singleton?(row(:json), small, byte_size(small))
+    assert NotificationDelivery.oversized_singleton?(row(:json), small, byte_size(small) - 1)
+    assert NotificationDelivery.oversized_singleton?(row(:email), small, byte_size(small))
+    refute NotificationDelivery.oversized_singleton?(row(:teams), small, 262_144)
+
+    for padding <- [String.duplicate("x", 4001), String.duplicate("👨‍👩‍👧‍👦", 1000)] do
+      body = bytes.(padding)
+      assert NotificationDelivery.oversized_singleton?(row(:teams), body, 262_144)
+      assert {:error, :unsafe_projection} = NotificationDelivery.render_group(row(:teams), body)
+    end
+  end
+
+  test "rendered overflow stays distinct from a broken template" do
+    doc = doc(1, String.duplicate("x", 3000), "failure")
+    body = Mondek.NotificationProjection.body(doc)
+    large = List.duplicate(%{"$ref" => "notification.summary"}, 90)
+    target = put_in(row(:teams), [:payload, "webhook_delivery", "template"], large)
+    assert NotificationDelivery.oversized_singleton?(target, body, 262_144)
+    invalid = put_in(target, [:payload, "webhook_delivery", "template"], %{"$ref" => "missing"})
+    refute NotificationDelivery.oversized_singleton?(invalid, body, 262_144)
+
+    assert {:error, :webhook_template_failed} =
+             NotificationDelivery.render_group(invalid, Jason.encode!(doc(2, "", "failure")))
+  end
+
   test "email and JSON include every distinct selector beyond 20 members" do
     for n <- [21, 100] do
       doc = doc(n, String.duplicate("é", 210), "failure")

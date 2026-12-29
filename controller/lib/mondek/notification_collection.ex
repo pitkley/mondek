@@ -485,7 +485,7 @@ defmodule Mondek.NotificationCollection do
     direct
   end
 
-  def release(check, job_id, state) do
+  def release(check, job_id, state, oversized \\ false) do
     id = dump(check.row.id)
     job = Repo.one!(from j in Oban.Job, where: j.id == ^job_id, lock: "FOR UPDATE")
 
@@ -495,8 +495,8 @@ defmodule Mondek.NotificationCollection do
 
     [[window]] =
       Repo.cached_query!(
-        "UPDATE notification_window_members SET state=$2,due_at=NULL,release_pending=false WHERE occurrence_id=$1 RETURNING window_id",
-        [id, state]
+        "UPDATE notification_window_members SET state=$2,due_at=NULL,release_pending=false,oversized=$3 WHERE occurrence_id=$1 RETURNING window_id",
+        [id, state, oversized]
       ).rows
 
     Repo.cached_query!(
