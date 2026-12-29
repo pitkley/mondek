@@ -86,13 +86,23 @@ defmodule MondekWeb.API.V1.RunnerController do
 
   defp control_reply(conn, {:ok, receipt}) do
     if Inventory.urgency_enabled?() do
-      reply(conn, Map.put(receipt, "features", ["notification_urgency_v1"]))
+      reply(conn, with_urgency_hint(receipt))
     else
       reply(conn, receipt)
     end
   end
 
   defp control_reply(conn, error), do: respond(conn, error)
+
+  # Previously accepted inventories can leave no room for an optional hint.
+  @doc false
+  def with_urgency_hint(receipt) do
+    hinted = Map.put(receipt, "features", ["notification_urgency_v1"])
+
+    if :erlang.iolist_size(Jason.encode_to_iodata!(hinted)) <= 4_194_304,
+      do: hinted,
+      else: receipt
+  end
 
   defp control_wait_seconds(params, {:ok, response}) do
     desired = Map.new(response["assignments"], &{&1["id"], &1["generation"]})
