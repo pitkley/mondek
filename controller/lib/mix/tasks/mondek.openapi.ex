@@ -84,7 +84,7 @@ defmodule Mix.Tasks.Mondek.Openapi do
         :acknowledge -> "/api/v1/incidents/:id/acknowledge"
         :monitoring_incidents -> "/api/v1/monitoring-incidents"
         :monitoring_incident -> "/api/v1/monitoring-incidents/:id"
-        a when a in [:evidence, :observation, :result_inspection] -> nil
+        a when a in [:evidence, :observation, :result_inspection, :urgency_inventory] -> nil
         _ -> current
       end
 

@@ -50,12 +50,16 @@ defmodule MondekWeb.IngressTest do
   end
 
   test "machine traffic is scoped by path, method and credential", %{port: port} do
-    path = "/api/v1/runner/control"
     invalid_json = ["Content-Type: application/json", "Content-Length: 1"]
-    assert request(port, "POST", path, hop(:runner) ++ invalid_json, "{") =~ "HTTP/1.1 400"
-    assert request(port, "GET", path, hop(:runner)) =~ "HTTP/1.1 405"
-    assert request(port, "POST", path, hop(:policy) ++ invalid_json, "{") =~ "HTTP/1.1 403"
-    assert request(port, "POST", path, hop(:runner) ++ hop(:runner)) =~ "HTTP/1.1 401"
+
+    for path <- ["/api/v1/runner/control", "/api/v1/runner/inventory/urgency-v1"] do
+      assert request(port, "POST", path, hop(:runner) ++ invalid_json, "{") =~ "HTTP/1.1 400"
+      assert request(port, "GET", path, hop(:runner)) =~ "HTTP/1.1 405"
+      assert request(port, "POST", path, hop(:policy) ++ invalid_json, "{") =~ "HTTP/1.1 403"
+      assert request(port, "POST", path, hop(:runner) ++ hop(:runner)) =~ "HTTP/1.1 401"
+    end
+
+    assert request(port, "POST", "/api/v1/runner/inventory/other", hop(:runner)) =~ "HTTP/1.1 403"
     assert request(port, "POST", "/api/v1/%72unner/control", hop(:runner)) =~ "HTTP/1.1 403"
     assert request(port, "POST", "/api/v1/runner//control", hop(:runner)) =~ "HTTP/1.1 403"
 

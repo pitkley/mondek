@@ -16,7 +16,7 @@ defmodule MondekWeb.Ingress do
     :service_identity_mismatch,
     :service_audience_unconfigured
   ]
-  @runner ~w(control inventory observations state)
+  @runner [~w(control), ~w(inventory), ~w(inventory urgency-v1), ~w(observations), ~w(state)]
   @policy_reads ~w(export values)
   @policy_writes ~w(plan apply)
   @git_writes ~w(git-upload-pack git-receive-pack)
@@ -132,9 +132,9 @@ defmodule MondekWeb.Ingress do
 
   defp surface(["mcp"], _), do: :mcp
   defp surface(["mcp" | _], _), do: :denied
-  defp surface(["api", "v1", "runner", operation], "POST") when operation in @runner, do: :runner
+  defp surface(["api", "v1", "runner" | operation], "POST") when operation in @runner, do: :runner
 
-  defp surface(["api", "v1", "runner", operation], method)
+  defp surface(["api", "v1", "runner" | operation], method)
        when operation in @runner and method in ["GET", "HEAD"],
        do: :runner_probe
 

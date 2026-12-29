@@ -397,49 +397,23 @@ defmodule MondekWeb.API.Schemas do
             assignments_authoritative: boolean(),
             assignments: %Schema{type: :array, maxItems: 512, items: ref("RunnerAssignment")},
             authorized: %Schema{type: :object, additionalProperties: integer()},
+            features: array(string()),
             inventory_refresh: object()
           },
           [:version, :assignments_authoritative, :assignments, :authorized]
         ),
-      "InventoryRequest" => %Schema{
-        type: :object,
-        required: [
-          :version,
-          :installation_id,
-          :session_id,
-          :boot,
-          :source_id,
-          :inventory_revision,
-          :source_revision,
-          :complete,
-          :checks
-        ],
-        properties: %{
-          version: %Schema{type: :integer, enum: [1]},
-          installation_id: uuid(),
-          session_id: uuid(),
-          boot: integer(),
-          source_id: string(),
-          inventory_revision: integer(),
-          source_revision: string(),
-          complete: %Schema{type: :boolean, enum: [true]},
-          checks: %Schema{type: :array, maxItems: 512, items: ref("InventoryCheck")},
-          coverage: ref("CoverageCatalogue"),
-          runner_label: nullable(string()),
-          restoration_revision: integer()
-        },
-        additionalProperties: true
-      },
-      "InventoryReceipt" =>
-        record(
-          %{
-            version: integer(),
-            source_id: string(),
-            inventory_revision: integer(),
-            accepted_checks: integer()
-          },
-          [:version, :source_id, :inventory_revision, :accepted_checks]
-        ),
+      "InventoryRequest" => inventory_request("InventoryCheck"),
+      "UrgencyInventoryRequest" => inventory_request("UrgencyInventoryCheck"),
+      "InventoryReceipt" => inventory_receipt(%{}),
+      "UrgencyInventoryReceipt" =>
+        inventory_receipt(%{
+          admitted_features: %Schema{
+            type: :array,
+            minItems: 1,
+            maxItems: 1,
+            items: enum(["notification_urgency_v1"])
+          }
+        }),
       "CanonicalReport" => %Schema{
         type: :object,
         required: [
@@ -473,6 +447,53 @@ defmodule MondekWeb.API.Schemas do
     |> Map.merge(MondekWeb.API.RunnerSchemas.definitions())
     |> Map.merge(MondekWeb.API.ConsumerStateSchemas.definitions())
     |> Map.merge(MondekWeb.API.CorrelationSchemas.definitions())
+  end
+
+  defp inventory_request(check_schema) do
+    %Schema{
+      type: :object,
+      required: [
+        :version,
+        :installation_id,
+        :session_id,
+        :boot,
+        :source_id,
+        :inventory_revision,
+        :source_revision,
+        :complete,
+        :checks
+      ],
+      properties: %{
+        version: %Schema{type: :integer, enum: [1]},
+        installation_id: uuid(),
+        session_id: uuid(),
+        boot: integer(),
+        source_id: string(),
+        inventory_revision: integer(),
+        source_revision: string(),
+        complete: %Schema{type: :boolean, enum: [true]},
+        checks: %Schema{type: :array, maxItems: 512, items: ref(check_schema)},
+        coverage: ref("CoverageCatalogue"),
+        runner_label: nullable(string()),
+        restoration_revision: integer()
+      },
+      additionalProperties: true
+    }
+  end
+
+  defp inventory_receipt(extra) do
+    record(
+      Map.merge(
+        %{
+          version: integer(),
+          source_id: string(),
+          inventory_revision: integer(),
+          accepted_checks: integer()
+        },
+        extra
+      ),
+      [:version, :source_id, :inventory_revision, :accepted_checks] ++ Map.keys(extra)
+    )
   end
 
   # Inline nullable references are represented with allOf for OpenAPI 3.0 consumers.
@@ -548,6 +569,9 @@ defmodule MondekWeb.API.Schemas do
 
         :inventory ->
           ref("InventoryReceipt")
+
+        :urgency_inventory ->
+          ref("UrgencyInventoryReceipt")
 
         action when action in [:notification_project_apply, :notification_project_remove] ->
           record(%{revision: integer(), live: boolean()}, [:revision, :live])

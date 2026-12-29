@@ -100,6 +100,7 @@ defmodule MondekWeb.API.Contract do
           monitoring_incident: "getMonitoringLossIncident",
           acknowledge_loss: "acknowledgeMonitoringLossIncident",
           inventory: "publishRunnerInventory",
+          urgency_inventory: "publishRunnerUrgencyInventory",
           schema_migration_preview: "previewSchemaMigration",
           control: "exchangeRunnerControl",
           observations: "submitRunnerObservations",
@@ -126,9 +127,13 @@ defmodule MondekWeb.API.Contract do
     do:
       "Durable session/configuration exchange. Waits at most 10 seconds outside any database transaction. Authoritative membership, preparation and activation are distinct. Response budget is 4 MiB."
 
+  defp description(:urgency_inventory),
+    do:
+      "Atomic complete inventory with at least one nonempty check or output urgency preference. Requires explicit admission in the receipt. Never retry via ordinary inventory. Request budget is 4 MiB."
+
   defp description(:inventory),
     do:
-      "Complete source-owned inventory. Admission is atomic; stale, conflicting and fenced publications cannot remove accepted membership. Request budget is 4 MiB."
+      "Complete source-owned inventory without urgency declarations. Admission is atomic; stale, conflicting and fenced publications cannot remove accepted membership. Request budget is 4 MiB."
 
   defp description(:schema_migration_preview),
     do:
@@ -370,6 +375,9 @@ defmodule MondekWeb.API.Contract do
 
       :control ->
         S.ref("ControlRequest")
+
+      :urgency_inventory ->
+        S.ref("UrgencyInventoryRequest")
 
       a when a in [:inventory, :schema_migration_preview] ->
         S.ref("InventoryRequest")
