@@ -272,6 +272,78 @@ defmodule MondekWeb.NotificationsLiveTest do
              json_response(response, 200)["data"]["occurrence"]["delivery_events"]
   end
 
+  @tag :tmp_dir
+  test "delivery explains which urgency won over check and output preferences", %{tmp_dir: dir} do
+    alias Mondek.{NotificationComparisonFixture, NotificationPolicy, NotificationProjectPreview}
+
+    Mondek.NotificationFanout.configure(dir, "http://127.0.0.1:4567")
+    connect()
+    NotificationComparisonFixture.install!()
+    on_exit(fn -> Mondek.NotificationTransactions.reserve(false) end)
+
+    id = report()["assignment_id"]
+    config = Repo.get_by!(Mondek.Configuration, assignment_id: id, generation: 1)
+
+    definition =
+      config.definition
+      |> Map.put("urgency_admitted", true)
+      |> Map.put("urgency", %{"crit" => "immediate"})
+      |> put_in(["outputs", Access.at(0), "urgency"], %{"crit" => "routine"})
+
+    Monitoring.change(config, %{definition: definition})
+
+    override = %{
+      "id" => "page-disk",
+      "source_id" => "controller-fixture-source",
+      "check_key" => id,
+      "priority" => 10,
+      "crit" => "immediate"
+    }
+
+    manifest = Map.put(NotificationPolicy.snapshot!(1).manifest, "overrides", [override])
+    {:ok, preview} = NotificationProjectPreview.review(%{"manifest" => manifest})
+    {:ok, 2} = NotificationPolicy.install(manifest, preview.review_token, 1, "tester", live: true)
+    ingest(measurement("CRIT"))
+
+    Repo.all(from j in Oban.Job, where: j.worker == "Mondek.NotificationStagingWorker")
+    |> Enum.each(&Mondek.NotificationStagingWorker.perform/1)
+
+    NotificationComparisonFixture.compare!()
+    notice = Repo.get_by!(Occurrence, destination: "webhook:a")
+
+    for {suffix, scope} <- [{"", "#overview-panel"}, {"/full", "#notification-page"}] do
+      {:ok, view, _} = live(build_conn(), "/notifications/#{notice.id}#{suffix}")
+
+      assert has_element?(
+               view,
+               scope <> " [data-routing-recipient=ops]",
+               "Immediate · Controller override · page-disk · Check requested Immediate · Output requested Routine"
+             )
+    end
+
+    response = get(build_conn(), "/api/v1/notifications/#{notice.id}")
+    OpenApiSpex.TestAssertions.assert_operation_response(response)
+
+    assert [
+             %{
+               "comparison" => %{
+                 "recipients" => [%{"groups" => [%{"choice" => choice, "result" => result}]} | _]
+               }
+             }
+           ] =
+             json_response(response, 200)["data"]["occurrence"]["delivery_events"]
+
+    for route <- [choice, result] do
+      assert %{
+               "origin" => "controller_override",
+               "override_id" => "page-disk",
+               "urgency" => "immediate",
+               "source_check" => "immediate",
+               "source_output" => "routine"
+             } = route
+    end
+  end
+
   defp assert_routes(view, scope) do
     for {recipient, id} <- [{"ops", "a"}, {"support", "b"}] do
       node = scope <> " [data-routing-recipient=#{recipient}]"

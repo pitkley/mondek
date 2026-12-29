@@ -314,6 +314,8 @@ defmodule MondekWeb.API.WorkflowSchemas do
         S.record(
           %{
             urgency: n(S.enum(~w(unspecified routine immediate))),
+            source_check: S.enum(~w(routine immediate)),
+            source_output: S.enum(~w(routine immediate)),
             origin: n(S.string()),
             rule_id: n(S.string()),
             override_id: n(S.string()),
