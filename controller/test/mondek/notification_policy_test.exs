@@ -160,7 +160,34 @@ defmodule Mondek.NotificationPolicyTest do
     )
   end
 
-  test "batch review binds host mapping and is comparison-only" do
+  # Reproduce the comparison-only review boundary used before live opt-in.
+  defp legacy_batch_token(manifest) do
+    {:ok, inventory} = Mondek.NotificationReviewInventory.read(1)
+    file = Application.fetch_env!(:mondek, :notification_destinations)
+
+    identity = %{
+      revision: file.revision,
+      active: file.active_ids,
+      endpoints: NotificationActivation.endpoint_identities(file)
+    }
+
+    scopes = Enum.map(inventory.scopes, &{&1.id, &1.selector})
+
+    state =
+      {inventory.revision, manifest, scopes, inventory.generation, identity,
+       %{revision: nil, active: [], endpoints: %{}}, false,
+       Mondek.NotificationDelivery.enabled?()}
+
+    renderers =
+      for id <- Enum.sort(Map.keys(file.destinations)),
+          do: {id, Mondek.NotificationBatchPolicy.renderer(file, id)}
+
+    legacy = {state, renderers, Enum.map(inventory.scopes, &Map.get(&1, :interval_seconds))}
+    digest = :crypto.hash(:sha256, :erlang.term_to_binary(legacy, [:deterministic]))
+    Phoenix.Token.sign(MondekWeb.Endpoint, "notification-project-preview-v1", digest)
+  end
+
+  test "batch review binds host mapping for comparison and live apply" do
     connect()
 
     route = %{
@@ -188,7 +215,14 @@ defmodule Mondek.NotificationPolicyTest do
       })
 
     preview = review(proposal)
-    refute preview.batching.live_apply
+    assert preview.batching.live_apply
+
+    assert {:error, {:conflict, _}} =
+             NotificationPolicy.install(proposal, legacy_batch_token(proposal), 0, "ops",
+               live: true
+             )
+
+    refute NotificationPolicy.ever_live?()
 
     assert Enum.any?(preview.rows, fn row ->
              Enum.any?(row.actions, &(&1.batch["window_seconds"] == 30))
@@ -202,12 +236,19 @@ defmodule Mondek.NotificationPolicyTest do
                "review_token" => preview.review_token
              })
 
-    assert {:error, :invalid_project} =
-             NotificationPolicy.install(proposal, preview.review_token, 0, "ops", live: true)
+    assert {:error, {:conflict, _}} =
+             NotificationPolicy.install(changed, preview.review_token, 0, "ops", live: true)
 
     assert {:ok, 1} = install(proposal)
     assert NotificationPolicy.snapshot!(1).manifest == proposal
     refute NotificationPolicy.live?()
+    fresh = review(proposal)
+
+    assert {:ok, 2} =
+             NotificationPolicy.install(proposal, fresh.review_token, 1, "ops", live: true)
+
+    assert NotificationPolicy.live?()
+    assert NotificationPolicy.snapshot!(2).manifest == proposal
 
     for invalid <- [nil, 0, 301, 1.5, true, "30"] do
       assert_raise ArgumentError, fn ->

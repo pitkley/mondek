@@ -12867,6 +12867,34 @@
                   "manifest": {
                     "additionalProperties": false,
                     "properties": {
+                      "batch_hosts": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "environment": {
+                              "type": "string"
+                            },
+                            "host": {
+                              "type": "string"
+                            },
+                            "target_key": {
+                              "type": "string"
+                            },
+                            "target_kind": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "environment",
+                            "target_kind",
+                            "target_key",
+                            "host"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 5000,
+                        "type": "array"
+                      },
                       "defaults": {
                         "additionalProperties": true,
                         "type": "object"
@@ -12995,6 +13023,17 @@
                         "items": {
                           "additionalProperties": false,
                           "properties": {
+                            "batch": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "window_seconds": {
+                                  "maximum": 300,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "type": "object"
+                            },
                             "destinations": {
                               "items": {
                                 "type": "string"
@@ -13257,6 +13296,27 @@
                     "file_mode": {
                       "type": "boolean"
                     },
+                    "batching": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "live_apply": {
+                          "type": "boolean"
+                        },
+                        "unmapped_targets": {
+                          "type": "integer"
+                        },
+                        "unused_mappings": {
+                          "type": "integer"
+                        },
+                        "warnings": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "type": "object"
+                    },
                     "mounted_active": {
                       "items": {
                         "type": "string"
@@ -13287,6 +13347,56 @@
                             "items": {
                               "additionalProperties": false,
                               "properties": {
+                                "batch": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "bypass": {
+                                      "nullable": true,
+                                      "type": "string"
+                                    },
+                                    "environment": {
+                                      "nullable": true,
+                                      "type": "string"
+                                    },
+                                    "host": {
+                                      "nullable": true,
+                                      "type": "string"
+                                    },
+                                    "interval_exceeds_window": {
+                                      "type": "boolean"
+                                    },
+                                    "paths": {
+                                      "additionalProperties": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "bypass": {
+                                            "nullable": true,
+                                            "type": "string"
+                                          },
+                                          "byte_limit": {
+                                            "nullable": true,
+                                            "type": "integer"
+                                          },
+                                          "renderer": {
+                                            "type": "string"
+                                          },
+                                          "retry_may_not_fit": {
+                                            "type": "boolean"
+                                          }
+                                        },
+                                        "type": "object"
+                                      },
+                                      "type": "object"
+                                    },
+                                    "rule": {
+                                      "type": "string"
+                                    },
+                                    "window_seconds": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "type": "object"
+                                },
                                 "conflicts": {
                                   "items": {
                                     "type": "string"
@@ -13406,6 +13516,10 @@
                             },
                             "type": "array"
                           },
+                          "interval_seconds": {
+                            "nullable": true,
+                            "type": "number"
+                          },
                           "mapping_ids": {
                             "items": {
                               "type": "string"
@@ -13430,6 +13544,9 @@
                           "selector": {
                             "additionalProperties": true,
                             "type": "object"
+                          },
+                          "shared_target": {
+                            "type": "boolean"
                           },
                           "status": {
                             "type": "string"
@@ -25307,6 +25424,34 @@
                   "manifest": {
                     "additionalProperties": false,
                     "properties": {
+                      "batch_hosts": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "environment": {
+                              "type": "string"
+                            },
+                            "host": {
+                              "type": "string"
+                            },
+                            "target_key": {
+                              "type": "string"
+                            },
+                            "target_kind": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "environment",
+                            "target_kind",
+                            "target_key",
+                            "host"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 5000,
+                        "type": "array"
+                      },
                       "defaults": {
                         "additionalProperties": true,
                         "type": "object"
@@ -25435,6 +25580,17 @@
                         "items": {
                           "additionalProperties": false,
                           "properties": {
+                            "batch": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "window_seconds": {
+                                  "maximum": 300,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "type": "object"
+                            },
                             "destinations": {
                               "items": {
                                 "type": "string"

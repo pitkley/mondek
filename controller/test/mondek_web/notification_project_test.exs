@@ -79,6 +79,71 @@ defmodule MondekWeb.NotificationProjectTest do
     result
   end
 
+  test "reviewed HTTP apply opts into and removes Routine grouping" do
+    Mondek.NotificationPolicyFixture.reset!()
+    budget = Application.get_env(:mondek, :notification_max_attempts, 100)
+
+    on_exit(fn ->
+      Application.put_env(:mondek, :notification_max_attempts, budget)
+      Mondek.NotificationTransactions.reserve(false)
+      Mondek.NotificationPolicyFixture.reset!()
+    end)
+
+    connect()
+
+    route = %{
+      "id" => "services",
+      "recipient" => "ops",
+      "priority" => 1,
+      "match" => %{"kind" => "health", "urgency" => "routine"},
+      "destinations" => ["a"],
+      "batch" => %{}
+    }
+
+    Repo.update_all(ResultStream, set: [environment: "prod"])
+    target = hd(Repo.all(ResultStream)).target
+
+    host = %{
+      "environment" => "prod",
+      "target_kind" => target["kind"],
+      "target_key" => target["key"],
+      "host" => "web"
+    }
+
+    project = manifest() |> Map.update!("routes", &[route | &1]) |> Map.put("batch_hosts", [host])
+    preview = request(project)
+    assert preview["batching"]["live_apply"]
+    assert preview["transitions"]["timing"] =~ "wait for collection"
+
+    apply = %{
+      manifest: project,
+      revision: preview["revision"],
+      review_token: preview["review_token"]
+    }
+
+    Application.put_env(:mondek, :notification_max_attempts, 1)
+    command("apply", apply, 409)
+
+    assert Enum.any?(request(project)["rows"], fn row ->
+             Enum.any?(
+               row["actions"],
+               &(get_in(&1, ["batch", "paths", "a", "bypass"]) == "insufficient_attempt_budget")
+             )
+           end)
+
+    Application.put_env(:mondek, :notification_max_attempts, budget)
+    assert %{"revision" => 1, "live" => true} = command("apply", apply)
+
+    assert %{"revision" => 2, "live" => true} =
+             command("apply", %{
+               manifest: manifest(),
+               revision: 1,
+               review_token: request(manifest())["review_token"]
+             })
+
+    refute request(manifest())["batching"]
+  end
+
   test "activation requires review, denial persists separately and removal is reviewed" do
     Mondek.NotificationPolicyFixture.reset!()
 
@@ -341,6 +406,27 @@ defmodule MondekWeb.NotificationProjectTest do
     preview = request(manifest())
     assert preview["mounted_status"] == "compatible"
     assert preview["operator_notice"]["mounted_available"]
+
+    batch = %{
+      "id" => "services",
+      "recipient" => "ops",
+      "priority" => 1,
+      "match" => %{"kind" => "health", "urgency" => "routine"},
+      "destinations" => ["a"],
+      "batch" => %{}
+    }
+
+    project = Map.update!(manifest(), "routes", &[batch | &1])
+    before = request(project)
+    write.([Map.put(a, "template", "teams"), b, c])
+    request(project, %{"review_token" => before["review_token"]}, 409)
+    drift = request(project)
+    refute drift["valid"]
+    assert drift["mounted_status"] == "changed"
+    assert drift["changed_destinations"] == ["a"]
+    assert Enum.any?(drift["batching"]["warnings"], &(&1 =~ "from json to teams"))
+    assert request(manifest())["mounted_status"] == "compatible"
+
     write.([a, %{b | "url" => "https://example.invalid/never-expose/replaced"}])
     request(manifest(), %{"review_token" => preview["review_token"]}, 409)
     changed = request(manifest())

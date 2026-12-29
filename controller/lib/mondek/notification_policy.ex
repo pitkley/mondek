@@ -72,12 +72,11 @@ defmodule Mondek.NotificationPolicy do
     live = Keyword.get(opts, :live, false)
     validate_actor!(actor)
 
-    with {:ok, %{valid: true, revision: ^expected_revision} = reviewed} <-
+    with {:ok, %{valid: true, revision: ^expected_revision}} <-
            NotificationProjectPreview.review(%{
              "manifest" => manifest,
              "review_token" => review_token
-           }),
-         false <- live and Map.has_key?(reviewed, :batching) do
+           }) do
       project = NotificationProject.compile!(manifest)
       file = Application.fetch_env!(:mondek, :notification_destinations)
       mounted = NotificationProjectPreview.mounted_file()
@@ -110,7 +109,6 @@ defmodule Mondek.NotificationPolicy do
         end
       end)
     else
-      true -> {:error, :invalid_project}
       {:ok, %{valid: false}} -> {:error, :invalid_project}
       {:ok, _} -> {:error, :stale_revision}
       {:error, _} = error -> error
