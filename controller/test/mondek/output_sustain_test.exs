@@ -549,9 +549,13 @@ defmodule Mondek.OutputSustainTest do
     end
   end
 
-  defp defer_start do
-    check = declaration("link", %{"sustain_seconds" => 2}) |> Map.put("freshness_seconds", 15)
-    assert {:ok, _} = Monitoring.inventory(inventory([check]), @base)
+  defp defer_start(output \\ %{}) do
+    check =
+      declaration("link", Map.put(output, "sustain_seconds", 2))
+      |> Map.put("freshness_seconds", 15)
+
+    mode = if output["urgency"], do: :urgency_v1, else: :ordinary
+    assert {:ok, _} = Inventory.reconcile(inventory([check]), @base, mode)
     assignment = Repo.one!(Assignment)
     assert {:ok, _} = activate([assignment], @base)
 
@@ -627,7 +631,7 @@ defmodule Mondek.OutputSustainTest do
     manifest
   end
 
-  defp install_policy(manifest, revision) do
+  defp install_policy(manifest, revision, opts \\ []) do
     assert {:ok, %{valid: true} = preview} =
              Mondek.NotificationProjectPreview.review(%{"manifest" => manifest})
 
@@ -636,7 +640,8 @@ defmodule Mondek.OutputSustainTest do
                manifest,
                preview.review_token,
                revision,
-               "operator"
+               "operator",
+               opts
              )
 
     assert next == revision + 1
@@ -671,6 +676,41 @@ defmodule Mondek.OutputSustainTest do
     assert [
              {"webhook:c", %{"kind" => "flapping_started", "flap_event" => "started"}},
              {"webhook:d", %{"kind" => "firing", "flap_event" => "active"}}
+           ] = staged_boundary(id)
+  end
+
+  @tag :tmp_dir
+  test "live deferred boundaries use the prior override while the firing honors source timing", %{
+    tmp_dir: dir
+  } do
+    on_exit(fn -> Mondek.NotificationTransactions.reserve(false) end)
+
+    project =
+      deferred_project(dir)
+      |> put_in(["recipients", Access.at(0), "interrupting"], ["c"])
+      |> put_in(["defaults", "crit"], "immediate")
+
+    override = %{
+      "id" => "urgent",
+      "priority" => 1,
+      "source_id" => "network",
+      "check_key" => "link",
+      "crit" => "immediate"
+    }
+
+    install_policy(Map.put(project, "overrides", [override]), 1, live: true)
+    assignment = defer_start(%{"urgency" => %{"crit" => "routine"}})
+    id = Repo.one!(ResultStream).flap_delivery["deferred_event_id"]
+
+    install_policy(put_in(project, ["routes", Access.at(0), "destinations"], ["d"]), 2,
+      live: true
+    )
+
+    assert disposition(send_result(assignment, 11, 10, "CRIT")) == "current"
+
+    assert [
+             {"webhook:c", %{"kind" => "flapping_started", "urgency" => "immediate"}},
+             {"webhook:d", %{"kind" => "firing", "urgency" => "routine"}}
            ] = staged_boundary(id)
   end
 
