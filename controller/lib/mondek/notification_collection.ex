@@ -355,7 +355,13 @@ defmodule Mondek.NotificationCollection do
             if not pending and MapSet.member?(eligible, id) do
               [{id, state, deadline, size, definition}]
             else
-              release(check, job, "direct")
+              release(
+                check,
+                job,
+                "direct",
+                if(pending, do: "contention", else: "credit_exhausted")
+              )
+
               []
             end
 
@@ -368,14 +374,15 @@ defmodule Mondek.NotificationCollection do
                 _ -> "ended"
               end
 
-            release(check, job, disposition)
+            reason = if disposition == "direct", do: "projection_changed", else: disposition
+            release(check, job, disposition, reason)
             []
         end
       end)
 
     at = clock.()
     overdue = assign_windows(key, ready, at)
-    for id <- overdue, do: release(checks[id], hd(members[id]), "direct")
+    for id <- overdue, do: release(checks[id], hd(members[id]), "direct", "deadline")
     retained = for {id, _, _, _, _} <- ready, id not in overdue, do: dump(id)
 
     if retained != [] do
@@ -419,7 +426,7 @@ defmodule Mondek.NotificationCollection do
 
   defp seal(key, at) do
     Repo.cached_query!(
-      "UPDATE notification_windows SET state='sealed',generation=generation+1 WHERE partition_key=$1 AND state='open' AND closes_at<=$2 RETURNING id,generation",
+      "UPDATE notification_windows SET state='sealed',generation=generation+1,sealed_at=statement_timestamp(),seal_reason='deadline' WHERE partition_key=$1 AND state='open' AND closes_at<=$2 RETURNING id,generation",
       [key, at]
     ).rows
     |> Enum.each(fn [id, g] -> Mondek.NotificationBurstWorker.enqueue!(id, g) end)
@@ -459,19 +466,24 @@ defmodule Mondek.NotificationCollection do
       window = group.id || Ecto.UUID.bingenerate()
       state = if group.sealed, do: "sealed", else: "open"
 
-      Repo.cached_query!(
-        """
-        INSERT INTO notification_windows(id,partition_key,definition,closes_at,state)
-        VALUES ($1,$2,$3,$4,$5)
-        ON CONFLICT(id) DO UPDATE SET generation=notification_windows.generation+1,
-          closes_at=excluded.closes_at,state=excluded.state
-        """,
-        [window, key, definition, group.close, state]
-      )
+      # A full window can seal on the same join that creates it.
+      [[joined_at]] =
+        Repo.cached_query!(
+          """
+          INSERT INTO notification_windows(id,partition_key,definition,closes_at,state,sealed_at,seal_reason)
+          VALUES ($1,$2,$3,$4,$5,CASE WHEN $5='sealed' THEN statement_timestamp() END,
+            CASE WHEN $5='sealed' THEN 'capacity' END)
+          ON CONFLICT(id) DO UPDATE SET generation=notification_windows.generation+1,
+            closes_at=excluded.closes_at,state=excluded.state,
+            sealed_at=excluded.sealed_at,seal_reason=excluded.seal_reason
+          RETURNING statement_timestamp()
+          """,
+          [window, key, definition, group.close, state]
+        ).rows
 
       Repo.cached_query!(
-        "UPDATE notification_window_members SET window_id=$2,state='waiting' WHERE occurrence_id=ANY($1)",
-        [Enum.map(group.joined, &dump/1), window]
+        "UPDATE notification_window_members SET window_id=$2,state='waiting',first_joined_at=coalesce(first_joined_at,$3) WHERE occurrence_id=ANY($1)",
+        [Enum.map(group.joined, &dump/1), window, joined_at]
       )
 
       if group.sealed do
@@ -485,7 +497,7 @@ defmodule Mondek.NotificationCollection do
     direct
   end
 
-  def release(check, job_id, state, oversized \\ false) do
+  def release(check, job_id, state, reason) do
     id = dump(check.row.id)
     job = Repo.one!(from j in Oban.Job, where: j.id == ^job_id, lock: "FOR UPDATE")
 
@@ -495,8 +507,12 @@ defmodule Mondek.NotificationCollection do
 
     [[window]] =
       Repo.cached_query!(
-        "UPDATE notification_window_members SET state=$2,due_at=NULL,release_pending=false,oversized=$3 WHERE occurrence_id=$1 RETURNING window_id",
-        [id, state, oversized]
+        """
+        UPDATE notification_window_members SET state=$2,due_at=NULL,release_pending=false,oversized=$3,
+          released_at=coalesce(released_at,statement_timestamp()),release_reason=coalesce(release_reason,$4)
+        WHERE occurrence_id=$1 RETURNING window_id
+        """,
+        [id, state, reason == "oversized", reason]
       ).rows
 
     Repo.cached_query!(

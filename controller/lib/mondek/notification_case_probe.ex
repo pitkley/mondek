@@ -217,7 +217,8 @@ defmodule Mondek.NotificationCaseProbe do
     moved =
       Repo.query!(
         """
-          UPDATE notification_window_members SET state='ended',case_taken=true,due_at=NULL
+          UPDATE notification_window_members SET state='ended',case_taken=true,due_at=NULL,
+            released_at=statement_timestamp(),release_reason='case'
           WHERE occurrence_id=ANY($1) AND due_at IS NOT NULL AND NOT release_pending AND NOT frozen
           RETURNING window_id,job_id,occurrence_id
         """,

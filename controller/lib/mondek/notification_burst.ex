@@ -265,13 +265,16 @@ defmodule Mondek.NotificationBurst do
 
     cond do
       bad != [] ->
-        for {check, job, reason} <- bad, do: NotificationCollection.release(check, job, reason)
+        for {check, job, {state, reason}} <- bad,
+            do: NotificationCollection.release(check, job, state, reason)
+
         Mondek.NotificationBurstWorker.schedule!(s.key)
         :changed
 
       s.message in [:direct, :unsupported, :oversized] ->
         [id, job, _] = hd(s.rows)
-        NotificationCollection.release(checks[id], job, "direct", s.message == :oversized)
+        reason = %{direct: "singleton", unsupported: "template", oversized: "oversized"}
+        NotificationCollection.release(checks[id], job, "direct", Map.fetch!(reason, s.message))
         Mondek.NotificationBurstWorker.schedule!(s.key)
         :changed
 
@@ -292,21 +295,28 @@ defmodule Mondek.NotificationBurst do
       {:ok, p}
       when p == o.projection and record.projection == p and record.payload == o.payload and
              record.destination == o.destination ->
-        if not (MapSet.member?(credit, o.id) and
-                  NotificationProjection.matches?(p["manifest"], p["body"])),
-           do: "direct"
+        cond do
+          not MapSet.member?(credit, o.id) ->
+            {"direct", "credit_exhausted"}
+
+          not NotificationProjection.matches?(p["manifest"], p["body"]) ->
+            {"direct", "projection_changed"}
+
+          true ->
+            nil
+        end
 
       {:ok, _} ->
-        "direct"
+        {"direct", "projection_changed"}
 
       :held ->
-        "held"
+        {"held", "held"}
 
       :blocked ->
-        "blocked"
+        {"blocked", "blocked"}
 
       _ ->
-        "ended"
+        {"ended", "ended"}
     end
   end
 
@@ -314,7 +324,7 @@ defmodule Mondek.NotificationBurst do
     id = Ecto.UUID.bingenerate()
 
     Repo.cached_query!(
-      "INSERT INTO notification_windows(id,partition_key,definition,closes_at,state) SELECT $2,partition_key,definition,closes_at,'sealed' FROM notification_windows WHERE id=$1",
+      "INSERT INTO notification_windows(id,partition_key,definition,closes_at,state,sealed_at,seal_reason) SELECT $2,partition_key,definition,closes_at,'sealed',statement_timestamp(),'split' FROM notification_windows WHERE id=$1",
       [key, id]
     )
 
@@ -329,10 +339,19 @@ defmodule Mondek.NotificationBurst do
   defp persist!(s, ids, bytes, at) do
     Repo.cached_query!(
       """
-      INSERT INTO notification_bursts(id,generation,attempt_id,job_id,body,digest,admitted_at)
-      VALUES($1,$2,gen_random_uuid(),$3,$4,$5,$6)
+      INSERT INTO notification_bursts(id,generation,attempt_id,job_id,body,digest,admitted_at,queued_at,picked_up_at)
+      VALUES($1,$2,gen_random_uuid(),$3,$4,$5,$6,$7,$8)
       """,
-      [s.key, s.gen, s.job, bytes, :crypto.hash(:sha256, bytes), at]
+      [
+        s.key,
+        s.gen,
+        s.job,
+        bytes,
+        :crypto.hash(:sha256, bytes),
+        at,
+        s.execution.scheduled_at,
+        s.execution.attempted_at
+      ]
     )
 
     debit!(s.key, ids, at, 1)
@@ -567,7 +586,11 @@ defmodule Mondek.NotificationBurst do
           )
 
           Repo.cached_query!(
-            "UPDATE notification_window_members SET state=$2 WHERE occurrence_id=ANY($1)",
+            """
+            UPDATE notification_window_members SET state=$2,released_at=statement_timestamp(),
+              release_reason=CASE WHEN $2='ended' THEN 'burst_accepted' ELSE 'burst_fallback' END
+            WHERE occurrence_id=ANY($1)
+            """,
             [ids, if(success, do: "ended", else: "direct")]
           )
 
@@ -672,6 +695,8 @@ defmodule Mondek.NotificationBurst do
               )
               UPDATE notification_window_members m SET busy_generation=$2,busy_count=c.n,
                 release_pending=$3 OR c.n>=3,
+                released_at=CASE WHEN $3 OR c.n>=3 THEN statement_timestamp() ELSE released_at END,
+                release_reason=CASE WHEN $3 OR c.n>=3 THEN 'contention' ELSE release_reason END,
                 state=CASE WHEN $3 OR c.n>=3 THEN 'candidate' ELSE m.state END,
                 window_id=CASE WHEN $3 OR c.n>=3 THEN NULL ELSE window_id END,
                 due_at=CASE WHEN $3 OR c.n>=3 THEN statement_timestamp() ELSE due_at END
