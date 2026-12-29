@@ -126,8 +126,21 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
         exact_case_eligible: S.boolean()
       })
 
+    declarations = S.record(%{check: S.ref("SourceUrgency"), output: S.ref("SourceUrgency")})
+
     row =
       S.record(%{
+        source_urgency:
+          S.record(
+            %{
+              authorized_generation: S.nullable(S.integer()),
+              desired_generation: S.integer(),
+              pending: S.boolean(),
+              current: declarations,
+              desired: declarations
+            },
+            ~w(authorized_generation desired_generation pending current desired)a
+          ),
         interval_seconds: S.nullable(S.number()),
         shared_target: S.boolean(),
         scope: S.string(),

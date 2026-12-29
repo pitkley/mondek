@@ -106,7 +106,8 @@ defmodule Mondek.NotificationRoutingPreview do
     recipients = mappings |> Enum.map(& &1["recipient"]) |> Enum.uniq() |> Enum.sort()
     block = NotificationProject.block_selector(scope)
     excluded = MapSet.member?(project.blocks, block)
-    {choices, marks, warnings} = preferences(project, fact, recipients, scope.impacts)
+    source = scope[:source_urgency]
+    {choices, marks, warnings} = preferences(project, fact, recipients, scope.impacts, source)
     marks = Enum.reduce(mappings, marks, &MapSet.put(&2, {&1["id"], :winner}))
 
     marks =
@@ -167,7 +168,7 @@ defmodule Mondek.NotificationRoutingPreview do
       scope: scope.id,
       block_selector: block,
       selector: fact,
-      warnings: warnings,
+      warnings: pending_warnings(source) ++ warnings,
       status: status,
       open: scope.open,
       mapping_ids: Enum.map(mappings, & &1["id"]),
@@ -180,8 +181,17 @@ defmodule Mondek.NotificationRoutingPreview do
         |> Enum.sort()
     }
 
+    row = if source, do: Map.put(row, :source_urgency, source), else: row
     {row, marks}
   end
+
+  defp pending_warnings(%{authorized_generation: nil}),
+    do: ["Awaiting first authorization. Preview uses the desired generation."]
+
+  defp pending_warnings(%{pending: true}),
+    do: ["Desired generation pending. Preview uses the authorized generation."]
+
+  defp pending_warnings(_), do: []
 
   defp unassigned_immediate(_, %{"kind" => "health"}, choices, observed) do
     Enum.count(~w(warn crit), fn field ->
@@ -192,7 +202,7 @@ defmodule Mondek.NotificationRoutingPreview do
   defp unassigned_immediate(project, fact, _, _),
     do: count(Urgency.loss(project.urgency, fact, nil).urgency == "immediate")
 
-  defp preferences(project, %{"kind" => "health"} = fact, _, observed) do
+  defp preferences(project, %{"kind" => "health"} = fact, _, observed, source) do
     matching =
       Enum.filter(
         project.overrides,
@@ -208,10 +218,17 @@ defmodule Mondek.NotificationRoutingPreview do
           else: seen
       end)
 
+    check = source[:current]["check"] || %{}
+    output = source[:current]["output"] || %{}
+
     choices =
       Map.new([nil | observed ++ Enum.map(matching, & &1["impact_key"])] |> Enum.uniq(), fn
-        nil -> {nil, Urgency.health(project.urgency, fact)}
-        impact -> {impact, Urgency.health(project.urgency, Map.put(fact, "impact_key", impact))}
+        nil ->
+          {nil, Urgency.health(project.urgency, fact, check, output)}
+
+        impact ->
+          {impact,
+           Urgency.health(project.urgency, Map.put(fact, "impact_key", impact), check, output)}
       end)
 
     fields = Map.values(choices)
@@ -219,7 +236,7 @@ defmodule Mondek.NotificationRoutingPreview do
     {choices, marks, fields |> Enum.flat_map(&Urgency.warnings/1) |> Enum.uniq()}
   end
 
-  defp preferences(project, fact, recipients, _) do
+  defp preferences(project, fact, recipients, _, _) do
     seen =
       for rule <- project.losses,
           matches?(fact, Map.take(rule, ~w(runner_id coverage_source_id))),

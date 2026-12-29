@@ -5654,6 +5654,20 @@
             "nullable": true,
             "type": "string"
           },
+          "source_check": {
+            "enum": [
+              "routine",
+              "immediate"
+            ],
+            "type": "string"
+          },
+          "source_output": {
+            "enum": [
+              "routine",
+              "immediate"
+            ],
+            "type": "string"
+          },
           "status": {
             "enum": [
               "direct",
@@ -13859,6 +13873,53 @@
                           },
                           "shared_target": {
                             "type": "boolean"
+                          },
+                          "source_urgency": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "authorized_generation": {
+                                "nullable": true,
+                                "type": "integer"
+                              },
+                              "current": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "check": {
+                                    "$ref": "#/components/schemas/SourceUrgency"
+                                  },
+                                  "output": {
+                                    "$ref": "#/components/schemas/SourceUrgency"
+                                  }
+                                },
+                                "type": "object"
+                              },
+                              "desired": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "check": {
+                                    "$ref": "#/components/schemas/SourceUrgency"
+                                  },
+                                  "output": {
+                                    "$ref": "#/components/schemas/SourceUrgency"
+                                  }
+                                },
+                                "type": "object"
+                              },
+                              "desired_generation": {
+                                "type": "integer"
+                              },
+                              "pending": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "authorized_generation",
+                              "desired_generation",
+                              "pending",
+                              "current",
+                              "desired"
+                            ],
+                            "type": "object"
                           },
                           "status": {
                             "type": "string"

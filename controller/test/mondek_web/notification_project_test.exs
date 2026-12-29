@@ -246,7 +246,7 @@ defmodule MondekWeb.NotificationProjectTest do
     assert snapshot() == before
   end
 
-  test "live incidents, impacts, acknowledgement, closure and parameter edits preserve review" do
+  test "live incidents, impacts, acknowledgement and closure preserve review until generation changes" do
     connect()
     project = manifest()
     preview = request(project)
@@ -287,13 +287,134 @@ defmodule MondekWeb.NotificationProjectTest do
     ingest(measurement("OK", 2))
     refute Enum.any?(request(project, paging)["rows"], & &1["open"])
     Repo.update_all(Assignment, inc: [desired_generation: 1])
-    assert request(project, paging)["valid"]
+    request(project, paging, 409)
+    paging = %{"review_token" => request(project)["review_token"]}
     Repo.update_all(ResultStream, set: [environment: "production"])
     request(project, paging, 409)
     Repo.update_all(ResultStream, set: [retired_at: at()])
     empty = request(project)
     Repo.update_all(ResultStream, set: [retired_at: nil])
     request(project, %{"review_token" => empty["review_token"]}, 409)
+  end
+
+  test "review binds both generations and admitted declarations, using desired only before authorization" do
+    a = hd(Repo.all(Assignment))
+    project = manifest()
+
+    row = fn preview ->
+      Enum.find(preview["rows"], &(&1["selector"]["check_key"] == a.source_key))
+    end
+
+    initial = request(project)
+    assert %{"authorized_generation" => nil, "pending" => true} = row.(initial)["source_urgency"]
+    definition = urgency_definition(a)
+    config = Repo.get_by!(Mondek.Configuration, assignment_id: a.id, generation: 1)
+    config = Monitoring.change(config, %{definition: Map.delete(definition, "urgency_admitted")})
+
+    assert row.(request(project, Map.take(initial, ["review_token"])))["source_urgency"][
+             "current"
+           ] == %{}
+
+    config = Monitoring.change(config, %{definition: definition})
+    request(project, Map.take(initial, ["review_token"]), 409)
+    admitted = request(project)
+
+    assert [
+             %{"preference" => %{"origin" => "source_check"}},
+             %{"preference" => %{"origin" => "source_output"}}
+           ] = row.(admitted)["actions"]
+
+    assert row.(admitted)["warnings"] != []
+
+    Monitoring.change(config, %{definition: put_in(definition, ["urgency", "warn"], "routine")})
+    request(project, Map.take(admitted, ["review_token"]), 409)
+    before_auth = request(project)
+    Monitoring.change(a, %{authorized_generation: 1})
+    request(project, Map.take(before_auth, ["review_token"]), 409)
+    refute row.(request(project))["source_urgency"]["pending"]
+  end
+
+  defp urgency_definition(a) do
+    Mondek.Inventory.definition(a)
+    |> Map.put("urgency_admitted", true)
+    |> Map.put("urgency", %{"warn" => "immediate"})
+    |> put_in(["outputs", Access.at(0), "urgency"], %{"crit" => "routine"})
+  end
+
+  test "routing health follows authorization through a newly blocked Immediate and removal" do
+    alias Mondek.NotificationRoutingHealth
+    Mondek.NotificationPolicyFixture.reset!()
+    Repo.query!("UPDATE notification_routing_health SET state='{}'")
+
+    on_exit(fn ->
+      Repo.query!("UPDATE notification_routing_health SET state='{}'")
+      Mondek.NotificationTransactions.reserve(false)
+      Mondek.NotificationPolicyFixture.reset!()
+    end)
+
+    connect()
+    project = manifest() |> put_in(["defaults", "crit"], "routine") |> Map.put("routes", [])
+    preview = request(project)
+
+    command("apply", %{
+      manifest: project,
+      revision: preview["revision"],
+      review_token: preview["review_token"]
+    })
+
+    a = hd(Repo.all(Assignment))
+
+    for {generation, definition} <- [
+          {2, urgency_definition(a)},
+          {3, Mondek.Inventory.definition(a)}
+        ] do
+      Repo.insert!(%Mondek.Configuration{
+        assignment_id: a.id,
+        generation: generation,
+        params: a.params,
+        definition: definition,
+        saved_at: at()
+      })
+    end
+
+    a = Monitoring.change(a, %{desired_generation: 2})
+    pending = request(project)
+    row = Enum.find(pending["rows"], &(&1["selector"]["check_key"] == a.source_key))
+
+    assert %{
+             "authorized_generation" => 1,
+             "desired_generation" => 2,
+             "pending" => true,
+             "current" => current,
+             "desired" => %{"check" => %{"warn" => "immediate"}}
+           } = row["source_urgency"]
+
+    assert current == %{}
+    assert [warning] = row["warnings"]
+    assert warning =~ "authorized generation"
+    assert :ok = NotificationRoutingHealth.perform(nil)
+    assert NotificationRoutingHealth.status().status == "clear"
+
+    a = Monitoring.change(a, %{authorized_generation: 2})
+
+    command(
+      "apply",
+      %{manifest: project, revision: pending["revision"], review_token: pending["review_token"]},
+      409
+    )
+
+    assert request(project)["missed_immediate"] == 1
+    assert :ok = NotificationRoutingHealth.perform(nil)
+    assert %{count: 1, status: "pending"} = NotificationRoutingHealth.status()
+    a = Monitoring.change(a, %{desired_generation: 3})
+    assert request(project)["missed_immediate"] == 1
+    assert :ok = NotificationRoutingHealth.perform(nil)
+    assert NotificationRoutingHealth.status().count == 1
+
+    Monitoring.change(a, %{authorized_generation: 3})
+    assert request(project)["missed_immediate"] == 0
+    assert :ok = NotificationRoutingHealth.perform(nil)
+    assert NotificationRoutingHealth.status().status == "clear"
   end
 
   test "assignments without active outputs never introduce a runner loss scope" do
