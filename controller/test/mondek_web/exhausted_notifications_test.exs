@@ -96,7 +96,7 @@ defmodule MondekWeb.ExhaustedNotificationsTest do
     result
   end
 
-  test "repeated batch timeouts produce one stable health issue until the rolling window clears",
+  test "repeated batch timeouts warn locally and only count toward notices after a release",
        %{project: project} do
     import Phoenix.LiveViewTest
     alias Mondek.NotificationRoutingHealth, as: Health
@@ -130,7 +130,7 @@ defmodule MondekWeb.ExhaustedNotificationsTest do
     )
 
     assert :ok = Health.perform(nil)
-    assert %{count: 1, admission_timeouts: true, due: due} = Health.status()
+    assert %{count: 0, admission_timeouts: true, due: nil, status: "clear"} = Health.status()
 
     conn =
       build_conn()
@@ -153,7 +153,18 @@ defmodule MondekWeb.ExhaustedNotificationsTest do
     )
 
     assert :ok = Health.perform(nil)
-    assert %{count: 1, admission_timeouts: true, due: ^due} = Health.status()
+    assert %{count: 0, admission_timeouts: true, due: nil} = Health.status()
+
+    Repo.query!("UPDATE notification_windows SET degraded=true WHERE id=$1", [second])
+    assert :ok = Health.perform(nil)
+    assert %{count: 0, admission_timeouts: true, due: nil} = Health.status()
+
+    Repo.query!("UPDATE notification_windows SET degraded=true WHERE id=$1", [first])
+    assert :ok = Health.perform(nil)
+    assert %{count: 1, admission_timeouts: true, due: due} = Health.status()
+    assert is_integer(due)
+    assert :ok = Health.perform(nil)
+    assert %{count: 1, due: ^due} = Health.status()
 
     Repo.query!(
       "UPDATE notification_windows SET admission_timeouts=ARRAY[now()-interval '5 minutes'] WHERE id=$1",
