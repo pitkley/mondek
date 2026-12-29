@@ -558,9 +558,9 @@ defmodule Mondek.NotificationCapacityTest do
     NotificationTransactions.reserve(true)
     parent = self()
 
-    hold = fn ids ->
+    hold = fn kind, ids ->
       Task.async(fn ->
-        NotificationTransactions.transaction({:rescue, MapSet.new(ids)}, fn ->
+        NotificationTransactions.transaction({kind, MapSet.new(ids)}, fn ->
           send(parent, {:admitted, self()})
 
           receive do
@@ -570,25 +570,27 @@ defmodule Mondek.NotificationCapacityTest do
       end)
     end
 
-    first = hold.([1, 2])
-    assert_receive {:admitted, first_pid}, 1000
-    assert first_pid == first.pid
-    blocked = hold.([2, 3])
-    wait_for(fn -> length(:sys.get_state(NotificationTransactions).waiting) == 1 end)
-    others = for n <- [4, 5], do: hold.([n])
+    for {first_kind, waiting_kind} <- [rescue: :rescue, collect: :rescue, rescue: :collect] do
+      first = hold.(first_kind, [1, 2])
+      assert_receive {:admitted, first_pid}, 1000
+      assert first_pid == first.pid
+      blocked = hold.(waiting_kind, [2, 3])
+      wait_for(fn -> length(:sys.get_state(NotificationTransactions).waiting) == 1 end)
+      others = for n <- [4, 5], do: hold.(:rescue, [n])
 
-    for _ <- others do
-      assert_receive {:admitted, pid}, 1000
-      assert pid != blocked.pid
+      for _ <- others do
+        assert_receive {:admitted, pid}, 1000
+        assert pid != blocked.pid
+      end
+
+      assert %{routine: 3, reserved: true} = NotificationTransactions.status()
+      assert {:ok, :page} = NotificationTransactions.transaction(:immediate, fn -> :page end)
+      Task.shutdown(first, :brutal_kill)
+      assert_receive {:admitted, next}, 1000
+      assert next == blocked.pid
+      for t <- [blocked | others], do: send(t.pid, :release)
+      assert [{:ok, :ok}, {:ok, :ok}, {:ok, :ok}] = Task.await_many([blocked | others])
     end
-
-    assert %{routine: 3, reserved: true} = NotificationTransactions.status()
-    assert {:ok, :page} = NotificationTransactions.transaction(:immediate, fn -> :page end)
-    Task.shutdown(first, :brutal_kill)
-    assert_receive {:admitted, next}, 1000
-    assert next == blocked.pid
-    for t <- [blocked | others], do: send(t.pid, :release)
-    assert [{:ok, :ok}, {:ok, :ok}, {:ok, :ok}] = Task.await_many([blocked | others])
   end
 
   test "reserved admission and receipt bypass four Routine callers, and lock timeouts roll back" do

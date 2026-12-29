@@ -35,7 +35,9 @@ defmodule Mondek.NotificationTransactions do
   def transaction(fun), do: run(:routine, fun)
 
   def transaction(class, fun) when class in [:routine, :immediate], do: timed(class, fun)
-  def transaction({:rescue, %MapSet{}} = class, fun), do: timed(class, fun)
+
+  def transaction({kind, %MapSet{}} = class, fun) when kind in [:rescue, :collect],
+    do: timed(class, fun)
 
   defp timed(class, fun) do
     run(class, fn ->
@@ -127,9 +129,9 @@ defmodule Mondek.NotificationTransactions do
         _ when reserved ->
           false
 
-        {_, _, {:rescue, incidents}} ->
+        {_, _, {kind, incidents}} ->
           Enum.all?(state.active, fn
-            {_, {:rescue, held}} -> MapSet.disjoint?(held, incidents)
+            {_, {other, held}} when :rescue in [kind, other] -> MapSet.disjoint?(held, incidents)
             _ -> true
           end)
 
