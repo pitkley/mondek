@@ -101,6 +101,8 @@ defmodule MondekWeb.API.Contract do
           acknowledge_loss: "acknowledgeMonitoringLossIncident",
           inventory: "publishRunnerInventory",
           urgency_inventory: "publishRunnerUrgencyInventory",
+          context_inventory: "publishRunnerContextInventory",
+          context_observations: "submitRunnerContextObservations",
           schema_migration_preview: "previewSchemaMigration",
           control: "exchangeRunnerControl",
           observations: "submitRunnerObservations",
@@ -122,6 +124,15 @@ defmodule MondekWeb.API.Contract do
   defp description(:observations),
     do:
       "Accepted envelopes contain 1–32 report objects. Report validation is independent: invalid reports receive rejected dispositions beside valid reports. Invalid report IDs are null; receipt order follows input order. CanonicalReport documents producer output, not a whole-batch validation gate. Exact replay retains identity and original age."
+
+  defp description(:context_inventory),
+    do:
+      "Complete inventory declaring typed output context, optionally with urgency. Require admitted_features for every declaration. Never downgrade. Request budget is 4 MiB."
+
+  defp description(:context_observations),
+    do:
+      "Reports for context-declaring generations only, even when evidence is absent. Validate each report independently against its submitted generation. Require a context receipt. " <>
+        description(:observations)
 
   defp description(:control),
     do:
@@ -375,6 +386,12 @@ defmodule MondekWeb.API.Contract do
 
       :control ->
         S.ref("ControlRequest")
+
+      :context_inventory ->
+        S.ref("ContextInventoryRequest")
+
+      :context_observations ->
+        S.ref("ObservationEnvelope")
 
       :urgency_inventory ->
         S.ref("UrgencyInventoryRequest")

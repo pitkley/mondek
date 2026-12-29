@@ -46,6 +46,7 @@ def body_limit(url: str) -> int:
             "/api/v1/runner/inventory",
             "/api/v1/runner/control",
             "/api/v1/runner/inventory/urgency-v1",
+            "/api/v1/runner/inventory/context-v1",
         )
         else MAX_BODY
     )

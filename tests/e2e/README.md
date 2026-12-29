@@ -8,6 +8,17 @@ Reconnect samples the runner's bounded spool throughout controller restart while
 
 `devenv shell -- python tests/e2e/output_sustain.py` recreates the packaged controller while an installed runner reports a pending failure. It checks the candidate’s identity after restart, the observation that qualifies the incident, and delivery to the local recording receiver.
 
+## Output context upgrade
+
+Use a local candidate controller and wheel. The manual test installs the published 0.0.21 wheel and needs the pinned 0.0.21 controller image. It uses two disposable Compose projects on loopback. It checks ordinary traffic in both directions, migration, refused feature paths across discovery and submission, a lost receipt, journal downgrade refusal and duplicate identity after restart.
+
+```sh
+wheels=$(mktemp -d)
+docker build -f controller/Dockerfile -t mondek:context-test .
+devenv shell -- uv build runner --wheel --out-dir "$wheels"
+devenv shell -- python tests/e2e/context_upgrade.py mondek:context-test "$wheels"/*.whl
+```
+
 ## Source urgency rehearsals
 
 Run these manually from the repository root in the development environment. The two suites use separate disposable Compose projects, loopback ports, installed wheels and local receivers. Docker needs the pinned 0.0.20 controller and fixture images. The wheel installer needs access to the released 0.0.20 package. Use a fresh wheel directory so the wildcard selects exactly one artifact.

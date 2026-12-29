@@ -16,7 +16,15 @@ defmodule MondekWeb.Ingress do
     :service_identity_mismatch,
     :service_audience_unconfigured
   ]
-  @runner [~w(control), ~w(inventory), ~w(inventory urgency-v1), ~w(observations), ~w(state)]
+  @runner [
+    ~w(control),
+    ~w(inventory),
+    ~w(inventory urgency-v1),
+    ~w(inventory context-v1),
+    ~w(observations context-v1),
+    ~w(observations),
+    ~w(state)
+  ]
   @policy_reads ~w(export values)
   @policy_writes ~w(plan apply)
   @git_writes ~w(git-upload-pack git-receive-pack)

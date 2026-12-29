@@ -161,6 +161,8 @@ defmodule Mondek.PublisherLifecycle do
                 })
               end
 
+            if p["action"] == "restore", do: Monitoring.ensure_control_bound!(source.runner_id)
+
             snapshot = %{
               "before" => before,
               "after" => publisher(changed),

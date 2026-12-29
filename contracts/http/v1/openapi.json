@@ -33,6 +33,53 @@
         ],
         "type": "object"
       },
+      "OutputContext": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "properties": {
+            "max_age_seconds": {
+              "maximum": 86400,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "transitions": {
+              "items": {
+                "items": {
+                  "pattern": "^(?!unknown$)[a-z][a-z0-9_]{0,31}$",
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "maxItems": 240,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "values": {
+              "items": {
+                "pattern": "^(?!unknown$)[a-z][a-z0-9_]{0,31}$",
+                "type": "string"
+              },
+              "maxItems": 16,
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "values",
+            "max_age_seconds",
+            "transitions"
+          ],
+          "type": "object"
+        },
+        "description": "Keys follow the same identifier rules as codes. Only declared keys and values are permitted.",
+        "maxProperties": 8,
+        "minProperties": 1,
+        "type": "object"
+      },
       "ConfigurationRule": {
         "additionalProperties": false,
         "properties": {
@@ -460,6 +507,45 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "ContextInventoryReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted_checks": {
+            "type": "integer"
+          },
+          "admitted_features": {
+            "description": "Includes notification_context_v1 and any declared urgency feature.",
+            "items": {
+              "enum": [
+                "notification_context_v1",
+                "notification_urgency_v1"
+              ],
+              "type": "string"
+            },
+            "maxItems": 2,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "inventory_revision": {
+            "type": "integer"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "source_id",
+          "inventory_revision",
+          "accepted_checks",
+          "admitted_features"
+        ],
         "type": "object"
       },
       "JSONValue": {
@@ -2196,6 +2282,98 @@
         ],
         "type": "object"
       },
+      "ContextInventoryOutput": {
+        "additionalProperties": true,
+        "properties": {
+          "condition": {
+            "additionalProperties": false,
+            "nullable": true,
+            "properties": {
+              "key": {
+                "description": "UTF-8 byte budget also enforced by domain validation.",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "label": {
+                "description": "UTF-8 byte budget also enforced by domain validation.",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "namespace": {
+                "description": "UTF-8 byte budget also enforced by domain validation.",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "label"
+            ],
+            "type": "object"
+          },
+          "context": {
+            "$ref": "#/components/schemas/OutputContext"
+          },
+          "correlation_hints": {
+            "items": {
+              "$ref": "#/components/schemas/CorrelationHint"
+            },
+            "maxItems": 16,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "group": {
+            "additionalProperties": false,
+            "nullable": true,
+            "properties": {
+              "key": {
+                "description": "UTF-8 byte budget also enforced by domain validation.",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "label": {
+                "description": "UTF-8 byte budget also enforced by domain validation.",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "label"
+            ],
+            "type": "object"
+          },
+          "key": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "label": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/Target"
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/SourceUrgency"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "target"
+        ],
+        "type": "object"
+      },
       "InventoryOutput": {
         "additionalProperties": true,
         "properties": {
@@ -2817,6 +2995,101 @@
         },
         "type": "object"
       },
+      "ContextInventoryCheck": {
+        "additionalProperties": true,
+        "properties": {
+          "definition_revision": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "environment": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 128,
+            "minLength": 1,
+            "nullable": true,
+            "type": "string"
+          },
+          "environment_label": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 200,
+            "minLength": 1,
+            "nullable": true,
+            "type": "string"
+          },
+          "freshness_seconds": {
+            "maximum": 691200,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "interval_seconds": {
+            "maximum": 86400,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "key": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "label": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "outputs": {
+            "items": {
+              "$ref": "#/components/schemas/ContextInventoryOutput"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "parameter_contract": {
+            "description": "UTF-8 byte budget also enforced by domain validation.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "parameter_schema": {
+            "$ref": "#/components/schemas/ParameterSchema"
+          },
+          "params": {
+            "$ref": "#/components/schemas/ParameterValues"
+          },
+          "params_owner": {
+            "enum": [
+              "source",
+              "ui"
+            ],
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "maximum": 300,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/SourceUrgency"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "definition_revision",
+          "params_owner",
+          "parameter_schema",
+          "params",
+          "interval_seconds",
+          "timeout_seconds",
+          "freshness_seconds",
+          "outputs"
+        ],
+        "type": "object"
+      },
       "CorrelationAutomaticEvaluation": {
         "additionalProperties": false,
         "properties": {
@@ -2852,6 +3125,31 @@
           "evidence",
           "evaluated_at"
         ],
+        "type": "object"
+      },
+      "ResultContext": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "properties": {
+            "valid_until": {
+              "description": "UTC Z, up to six fractional digits, strictly after source time within max_age_seconds.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "value": {
+              "pattern": "^(?!unknown$)[a-z][a-z0-9_]{0,31}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "value",
+            "valid_until"
+          ],
+          "type": "object"
+        },
+        "description": "Keys follow the same identifier rules as codes. Only declared keys and values are permitted.",
+        "maxProperties": 8,
+        "minProperties": 1,
         "type": "object"
       },
       "RuleProposal": {
@@ -3476,6 +3774,12 @@
           "boot": {
             "minimum": 1,
             "type": "integer"
+          },
+          "features": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "installation_id": {
             "format": "uuid",
@@ -4206,6 +4510,72 @@
         ],
         "type": "object"
       },
+      "ContextInventoryRequest": {
+        "additionalProperties": true,
+        "properties": {
+          "boot": {
+            "type": "integer"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/ContextInventoryCheck"
+            },
+            "maxItems": 512,
+            "type": "array"
+          },
+          "complete": {
+            "enum": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/CoverageCatalogue"
+          },
+          "installation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "inventory_revision": {
+            "type": "integer"
+          },
+          "restoration_revision": {
+            "type": "integer"
+          },
+          "runner_label": {
+            "nullable": true,
+            "type": "string"
+          },
+          "session_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "source_revision": {
+            "type": "string"
+          },
+          "version": {
+            "enum": [
+              1
+            ],
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "installation_id",
+          "session_id",
+          "boot",
+          "source_id",
+          "inventory_revision",
+          "source_revision",
+          "complete",
+          "checks"
+        ],
+        "type": "object"
+      },
       "Evidence": {
         "additionalProperties": false,
         "properties": {
@@ -4433,6 +4803,12 @@
       "RunnerAssignment": {
         "additionalProperties": false,
         "properties": {
+          "context_admitted": {
+            "enum": [
+              true
+            ],
+            "type": "boolean"
+          },
           "definition_revision": {
             "description": "UTF-8 byte budget also enforced by domain validation.",
             "maxLength": 64,
@@ -6155,6 +6531,9 @@
         "additionalProperties": true,
         "description": "Canonical producer result. Environment overrides are forbidden by admission. Text limits are UTF-8 bytes; unknown extension fields retain their existing semantics.",
         "properties": {
+          "context": {
+            "$ref": "#/components/schemas/ResultContext"
+          },
           "deferral": {
             "$ref": "#/components/schemas/DeferredOutputOwner"
           },
@@ -7062,6 +7441,75 @@
           "installation_id",
           "session_id",
           "reports"
+        ],
+        "type": "object"
+      },
+      "ContextObservationReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "admitted_features": {
+            "items": {
+              "enum": [
+                "notification_context_v1"
+              ],
+              "type": "string"
+            },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          },
+          "dispositions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "disposition": {
+                  "enum": [
+                    "current",
+                    "historical",
+                    "duplicate",
+                    "conflict",
+                    "rejected"
+                  ],
+                  "type": "string"
+                },
+                "error": {
+                  "type": "string"
+                },
+                "id": {
+                  "format": "uuid",
+                  "nullable": true,
+                  "type": "string"
+                },
+                "original_disposition": {
+                  "enum": [
+                    "current",
+                    "historical"
+                  ],
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "disposition"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "version": {
+            "enum": [
+              1
+            ],
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "dispositions",
+          "admitted_features"
         ],
         "type": "object"
       },
@@ -14526,6 +14974,132 @@
         "summary": "Policy values",
         "tags": [
           "Configuration"
+        ]
+      }
+    },
+    "/api/v1/runner/observations/context-v1": {
+      "post": {
+        "callbacks": {},
+        "deprecated": false,
+        "description": "Reports for context-declaring generations only, even when evidence is absent. Validate each report independently against its submitted generation. Require a context receipt. Accepted envelopes contain 1–32 report objects. Report validation is independent: invalid reports receive rejected dispositions beside valid reports. Invalid report IDs are null; receipt order follows input order. CanonicalReport documents producer output, not a whole-batch validation gate. Exact replay retains identity and original age.",
+        "operationId": "submitRunnerContextObservations",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ObservationEnvelope"
+              }
+            }
+          },
+          "description": "Operation input. Reviewed and runner semantics are enforced by the domain context.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContextObservationReceipt"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Context observations",
+        "tags": [
+          "Runner"
         ]
       }
     },
@@ -22846,6 +23420,132 @@
         "summary": "Policy export",
         "tags": [
           "Configuration"
+        ]
+      }
+    },
+    "/api/v1/runner/inventory/context-v1": {
+      "post": {
+        "callbacks": {},
+        "deprecated": false,
+        "description": "Complete inventory declaring typed output context, optionally with urgency. Require admitted_features for every declaration. Never downgrade. Request budget is 4 MiB.",
+        "operationId": "publishRunnerContextInventory",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContextInventoryRequest"
+              }
+            }
+          },
+          "description": "Operation input. Reviewed and runner semantics are enforced by the domain context.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContextInventoryReceipt"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Context inventory",
+        "tags": [
+          "Runner"
         ]
       }
     },

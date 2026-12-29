@@ -10,6 +10,12 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Output context after 0.0.21
+
+Back up PostgreSQL and each stopped runner state directory together before upgrading. Controller startup migration `20270105010000` adds an assignment admission marker, initially false. Existing raw fields do not authorize context. Upgrade controllers and [gateway routes](CONTROLLER-AUTH.md) first, then runners, then enable [output declarations](../runner/README.md#optional-output-context). No provider calls or notification changes are enabled.
+
+Opening a runner journal upgrades its SQLite schema even for ordinary checks. **A 0.0.21 runner cannot reopen the upgraded journal.** The error `cannot modify inflight because it is a view` protects queued reports. Do not remove the view or clear the spool. Resume with the newer runner or restore compatible stopped state and matching database from backup. Preserve newer evidence and reconcile the gap before resuming. Refused context uploads retain their original identity until accepted or evicted. Check held counts, age and dropped reports before and after cutover.
+
 ## Source urgency after 0.0.20
 
 Migration `20270104010000` adds check preferences and an admission marker to assignments. Existing assignments start unmarked. Upgrade controllers first and allow the [new runner endpoint](CONTROLLER-AUTH.md) at the gateway. Rename custom check or output metadata using the reserved `urgency` key. Upgrade runners without declarations, then verify inventory acceptance and fresh observations. Introduce declarations on one source and confirm the new generation is authorized in the [routing preview](NOTIFICATION-PROJECT.md) before expanding rollout. Check routes for newly Immediate outputs.

@@ -514,6 +514,24 @@ defmodule Mondek.Monitoring do
     end
   end
 
+  defp inventory_refresh(runner_id) do
+    Repo.all(
+      from s in Mondek.SourceInventory,
+        where:
+          s.runner_id == ^runner_id and is_nil(s.retired_at) and
+            not is_nil(s.resume_after_revision),
+        order_by: s.source_id,
+        limit: 512,
+        select:
+          {s.source_id,
+           %{
+             "after_revision" => s.resume_after_revision,
+             "lifecycle_revision" => s.lifecycle_revision
+           }}
+    )
+    |> Map.new()
+  end
+
   def ensure_control_bound!(runner_id, replacements \\ %{}) do
     assignments =
       Repo.all(from a in Assignment, where: a.runner_id == ^runner_id and is_nil(a.retired_at))
@@ -522,6 +540,7 @@ defmodule Mondek.Monitoring do
     control = %{
       "version" => 1,
       "assignments_authoritative" => true,
+      "inventory_refresh" => inventory_refresh(runner_id),
       "assignments" => Enum.map(assignments, &wire/1),
       "authorized" => Map.new(assignments, &{&1.id, &1.desired_generation})
     }
@@ -540,6 +559,7 @@ defmodule Mondek.Monitoring do
     do: Mondek.Parameters.same_json?(saved, proposed)
 
   def inventory(params, at \\ now())
+  def inventory(params, :context_v1), do: Mondek.Inventory.reconcile(params, now(), :context_v1)
   def inventory(params, :urgency_v1), do: Mondek.Inventory.reconcile(params, now(), :urgency_v1)
   def inventory(params, at), do: Mondek.Inventory.reconcile(params, at)
 
@@ -603,6 +623,12 @@ defmodule Mondek.Monitoring do
                 lock: "FOR UPDATE"
             )
 
+          context_capable =
+            is_list(params["features"]) and Mondek.OutputContext.feature() in params["features"]
+
+          restricted =
+            if context_capable, do: MapSet.new(), else: context_authorizations(assignments)
+
           assignments =
             Enum.map(assignments, fn a ->
               prepared = get_in(params, ["prepared", a.id])
@@ -610,20 +636,22 @@ defmodule Mondek.Monitoring do
               updates = %{}
               # Preparation is the authoritative cutover. Active is only a later receipt.
               updates =
-                if prepared == a.desired_generation,
-                  do:
-                    Map.merge(updates, %{
-                      prepared_generation: prepared,
-                      authorized_generation: prepared
-                    }),
-                  else: updates
+                if prepared == a.desired_generation and
+                     (not a.context_admitted or context_capable),
+                   do:
+                     Map.merge(updates, %{
+                       prepared_generation: prepared,
+                       authorized_generation: prepared
+                     }),
+                   else: updates
 
               a = change(a, updates)
 
               a =
-                if active == a.authorized_generation and not is_nil(active),
-                  do: change(a, %{active_generation: active}),
-                  else: a
+                if active == a.authorized_generation and not is_nil(active) and
+                     not MapSet.member?(restricted, {a.id, active}),
+                   do: change(a, %{active_generation: active}),
+                   else: a
 
               if is_integer(active) and active > a.desired_generation,
                 do: Repo.rollback(:invalid_generation)
@@ -636,26 +664,15 @@ defmodule Mondek.Monitoring do
           %{
             "version" => 1,
             "assignments_authoritative" => true,
-            "inventory_refresh" =>
-              Repo.all(
-                from s in Mondek.SourceInventory,
-                  where:
-                    s.runner_id == ^runner.id and is_nil(s.retired_at) and
-                      not is_nil(s.resume_after_revision),
-                  order_by: s.source_id,
-                  limit: 512,
-                  select:
-                    {s.source_id,
-                     %{
-                       "after_revision" => s.resume_after_revision,
-                       "lifecycle_revision" => s.lifecycle_revision
-                     }}
-              )
-              |> Map.new(),
+            "inventory_refresh" => inventory_refresh(runner.id),
             "assignments" => Enum.map(assignments, &wire/1),
             "authorized" =>
               Map.new(
-                assignments |> Enum.reject(&is_nil(&1.authorized_generation)),
+                assignments
+                |> Enum.reject(
+                  &(is_nil(&1.authorized_generation) or
+                      MapSet.member?(restricted, {&1.id, &1.authorized_generation}))
+                ),
                 &{&1.id, &1.authorized_generation}
               )
           }
@@ -666,7 +683,37 @@ defmodule Mondek.Monitoring do
     end
   end
 
-  def ingest(params, at \\ now()) do
+  # Assignment fields describe desired state. During cutover the authorized
+  # generation can still have a different transport contract.
+  defp context_authorizations(assignments) do
+    {pending, current} =
+      assignments
+      |> Enum.reject(&is_nil(&1.authorized_generation))
+      |> Enum.split_with(&(&1.authorized_generation != &1.desired_generation))
+
+    restricted =
+      for a <- current,
+          a.context_admitted,
+          into: MapSet.new(),
+          do: {a.id, a.authorized_generation}
+
+    if pending == [] do
+      restricted
+    else
+      ids = Enum.map(pending, & &1.id)
+
+      Repo.all(
+        from a in Assignment,
+          join: c in Configuration,
+          on: c.assignment_id == a.id and c.generation == a.authorized_generation,
+          where: a.id in ^ids and fragment("?->'context_admitted' = 'true'::jsonb", c.definition),
+          select: {a.id, a.authorized_generation}
+      )
+      |> Enum.into(restricted)
+    end
+  end
+
+  def ingest(params, at \\ now(), mode \\ :ordinary) do
     with :ok <- Mondek.Protocol.envelope(params) do
       result =
         Repo.transaction(fn ->
@@ -706,10 +753,14 @@ defmodule Mondek.Monitoring do
 
           dispositions =
             Mondek.NotificationPolicyCache.during_upload(fn ->
-              Enum.map(params["reports"], &admit(&1, runner, at))
+              Enum.map(params["reports"], &admit(&1, runner, at, mode))
             end)
 
-          %{"version" => 1, "dispositions" => dispositions}
+          receipt = %{"version" => 1, "dispositions" => dispositions}
+
+          if mode == :context_v1,
+            do: Map.put(receipt, "admitted_features", [Mondek.OutputContext.feature()]),
+            else: receipt
         end)
 
       notify()
@@ -717,7 +768,7 @@ defmodule Mondek.Monitoring do
     end
   end
 
-  defp admit(report, runner, at) do
+  defp admit(report, runner, at, mode) do
     id = report["id"]
 
     with :ok <- Mondek.Protocol.report(report, at),
@@ -725,7 +776,8 @@ defmodule Mondek.Monitoring do
          true <- a.runner_id == runner.id and report["installation_id"] == runner.id,
          %Configuration{} = configuration <-
            Repo.get_by(Configuration, assignment_id: a.id, generation: report["generation"]),
-         :ok <- Mondek.Protocol.membership(report, configuration_keys(configuration, a)) do
+         :ok <- Mondek.Protocol.membership(report, configuration_keys(configuration, a)),
+         true <- Mondek.OutputContext.report?(report, configuration.definition, mode) do
       # JSONB may return an exponent-form JSON number as an integer. Compare
       # complete JSON values in PostgreSQL, preserving exact decimal numeric
       # equality without float coercion, tolerances or changed-field omissions.
@@ -1362,12 +1414,12 @@ defmodule Mondek.Monitoring do
         definition =
           definition
           |> Map.drop(
-            ~w(environment environment_label configuration_origin urgency_admitted urgency)
+            ~w(environment environment_label configuration_origin context_admitted urgency_admitted urgency)
           )
           |> Map.replace_lazy("outputs", fn outputs ->
             outputs
             |> Mondek.Inventory.canonical_output_sustain()
-            |> Enum.map(&Map.delete(&1, "urgency"))
+            |> Enum.map(&Map.drop(&1, ~w(urgency context)))
           end)
 
         {params, definition}
@@ -2418,7 +2470,7 @@ defmodule Mondek.Monitoring do
   def public(%Assignment{} = assignment),
     do:
       public_record(assignment)
-      |> Map.drop(~w(urgency_admitted check_urgency))
+      |> Map.drop(~w(context_admitted urgency_admitted check_urgency))
       |> Map.put("retired", not is_nil(assignment.retired_at))
 
   def public(%ResultStream{} = stream),
@@ -2490,6 +2542,8 @@ defmodule Mondek.Monitoring do
       "parameter_schema" => a.parameter_schema,
       "outputs" => a.outputs
     }
+
+    config = if a.context_admitted, do: Map.put(config, "context_admitted", true), else: config
 
     if a.parameter_contract,
       do: Map.put(config, "parameter_contract", a.parameter_contract),

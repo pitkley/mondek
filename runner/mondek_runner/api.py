@@ -9,10 +9,12 @@ import re
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from ._text import DETAIL_OMISSION
 from ._text import truncate_utf8 as truncate_utf8
+from .output_context import ContextError, ContextValue, serialize_context
 
 if TYPE_CHECKING:
     from .authoring import Environment, Output, Parameter, Placement, Urgency
@@ -186,11 +188,14 @@ class Result:
     impacts: tuple[Impact, ...] = ()
     discovery: Discovery | None = None
     deferral: DeferredOwner | None = None
+    context: Mapping[str, ContextValue] | None = None
 
     def __post_init__(self) -> None:
         validate_summary(self.summary)
         validate_details(self.details)
         validate_impacts(self.impacts)
+        if isinstance(self.context, Mapping):
+            object.__setattr__(self, "context", MappingProxyType(dict(self.context)))
         if self.discovery is not None:
             from .discovery import Discovery
 
@@ -219,12 +224,16 @@ class Result:
         result = {
             field.name: getattr(self, field.name)
             for field in fields(self)
-            if field.name not in ("discovery", "deferral")
+            if field.name not in ("discovery", "deferral", "context")
         }
         if self.discovery is not None:
             result["discovery"] = self.discovery.to_dict()
         if self.deferral is not None:
             result["deferral"] = asdict(self.deferral)
+        if self.context is not None:
+            if self.deferral is not None:
+                raise ContextError("deferred outputs cannot have context")
+            result["context"] = serialize_context(self.context)
         validate_invocation_scope(result)
         if self.details is None:
             del result["details"]
@@ -253,12 +262,14 @@ class ResultBuilder:
         source_at: str | None | _CollectionTime = _COLLECTION_TIME,
         impacts: tuple[Impact, ...] = (),
         discovery: Discovery | None = None,
+        context: Mapping[str, ContextValue] | None = None,
     ) -> None:
         validate_summary(ok_summary)
         validate_summary(fail_summary)
         validate_details(base_details)
         validate_impacts(impacts)
         self._discovery = discovery
+        self._context = context
         self._key = key
         self._ok_summary = ok_summary
         self._fail_summary = fail_summary
@@ -365,6 +376,7 @@ class ResultBuilder:
             self._details,
             tuple(self._impacts.values()) if self._health != "OK" else (),
             self._discovery,
+            context=self._context,
         )
 
 
@@ -378,6 +390,7 @@ def build_result(
     source_at: str | None | _CollectionTime = _COLLECTION_TIME,
     impacts: tuple[Impact, ...] = (),
     discovery: Discovery | None = None,
+    context: Mapping[str, ContextValue] | None = None,
 ) -> ResultBuilder:
     return ResultBuilder(
         key,
@@ -388,6 +401,7 @@ def build_result(
         source_at=source_at,
         impacts=impacts,
         discovery=discovery,
+        context=context,
     )
 
 
@@ -502,6 +516,7 @@ def ok(
     source_at: str | None | _CollectionTime = _COLLECTION_TIME,
     details: str | None = None,
     discovery: Discovery | None = None,
+    context: Mapping[str, ContextValue] | None = None,
 ) -> Result:
     return Result(
         key,
@@ -511,6 +526,7 @@ def ok(
         _source_time(source_at),
         details,
         discovery=discovery,
+        context=context,
     )
 
 
@@ -523,6 +539,7 @@ def warn(
     details: str | None = None,
     impacts: tuple[Impact, ...] = (),
     discovery: Discovery | None = None,
+    context: Mapping[str, ContextValue] | None = None,
 ) -> Result:
     return Result(
         key,
@@ -533,6 +550,7 @@ def warn(
         details,
         impacts,
         discovery,
+        context=context,
     )
 
 
@@ -545,6 +563,7 @@ def crit(
     details: str | None = None,
     impacts: tuple[Impact, ...] = (),
     discovery: Discovery | None = None,
+    context: Mapping[str, ContextValue] | None = None,
 ) -> Result:
     return Result(
         key,
@@ -555,6 +574,7 @@ def crit(
         details,
         impacts,
         discovery,
+        context=context,
     )
 
 
@@ -574,6 +594,7 @@ def unknown(
     details: str | None = None,
     impacts: tuple[Impact, ...] = (),
     discovery: Discovery | None = None,
+    context: Mapping[str, ContextValue] | None = None,
 ) -> Result:
     return Result(
         key,
@@ -584,4 +605,5 @@ def unknown(
         details,
         impacts,
         discovery,
+        context=context,
     )

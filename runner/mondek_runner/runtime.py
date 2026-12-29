@@ -39,12 +39,16 @@ from .connection_diagnostics import (
 )
 from .consumer_state_cache import prepare_cache
 from .discovery import validate_discovery
+from .output_context import strip_invalid_context
 from .state import State, inventory_summary
 from .transport import post_json
 from .worker_evidence import (
     MAX_CAPTURE_BYTES,
     MAX_COLLECTION_STDERR_BYTES,
     MAX_COLLECTION_STDOUT_BYTES,
+    MAX_CONTEXT_BYTES,
+    MAX_FACT_BYTES,
+    context_size,
 )
 from .worker_limits import PREPARATION_TIMEOUT_SECONDS
 
@@ -170,6 +174,9 @@ async def capture_worker(
 ) -> dict[str, Any]:
     """Capture one bounded launch and preserve complete frames through failure."""
     output = bytearray()
+    stdout_limit = MAX_COLLECTION_STDOUT_BYTES
+    if not checking and assignment.get("context_admitted") is True:
+        stdout_limit += MAX_CONTEXT_BYTES * min(len(assignment["expected_keys"]), 16)
     captured = 0
     stderr_bytes = 0
     diagnostic = None
@@ -181,7 +188,7 @@ async def capture_worker(
                 remaining = MAX_CAPTURE_BYTES - captured
                 captured += len(chunk)
             elif stdout:
-                remaining = MAX_COLLECTION_STDOUT_BYTES - len(output)
+                remaining = stdout_limit - len(output)
             else:
                 remaining = MAX_COLLECTION_STDERR_BYTES - stderr_bytes
                 stderr_bytes += len(chunk)
@@ -192,6 +199,8 @@ async def capture_worker(
                     raise OutputLimit("worker output exceeded 4 KiB stderr allowance")
                 if checking:
                     raise OutputLimit("worker output exceeded 64 KiB capture budget")
+                if stdout_limit > MAX_COLLECTION_STDOUT_BYTES:
+                    raise OutputLimit("worker output exceeded context stdout allowance")
                 raise OutputLimit("worker output exceeded 60 KiB stdout allowance")
 
     async def communicate() -> int:
@@ -206,7 +215,7 @@ async def capture_worker(
     async def drain(stream: asyncio.StreamReader, *, retain: bool) -> None:
         while chunk := await stream.read(4096):
             if retain:
-                remaining = MAX_COLLECTION_STDOUT_BYTES - len(output)
+                remaining = stdout_limit - len(output)
                 output.extend(chunk[: max(0, remaining)])
 
     readers = [
@@ -290,6 +299,8 @@ async def capture_worker(
     results: dict[str, dict[str, Any]] = {}
     terminal: dict[str, Any] = {}
     replacements: set[str] = set()
+    fixed_bytes = 0
+    optional: list[tuple[dict[str, Any], int]] = []
     expected = set() if checking else set(assignment["expected_keys"])
     try:
         lines = output.split(b"\n")
@@ -319,6 +330,14 @@ async def capture_worker(
                 validate_details(result.get("details"))
                 if "discovery" in result:
                     validate_discovery(result["discovery"])
+                if stdout_limit > MAX_COLLECTION_STDOUT_BYTES:
+                    extra = min(context_size(result), MAX_CONTEXT_BYTES)
+                    size = len(line) + 1 - extra
+                    if size + fixed_bytes > MAX_FACT_BYTES:
+                        raise ValueError("fixed result data exceeded the output budget")
+                    fixed_bytes += size
+                    if extra:
+                        optional.append((result, extra))
                 results[key] = result
             elif item.keys() == {"detail"} and not checking:
                 detail = item["detail"]
@@ -334,14 +353,18 @@ async def capture_worker(
                 ):
                     raise ValueError("unexpected or duplicate worker detail")
                 validate_details(detail["text"])
+                if stdout_limit > MAX_COLLECTION_STDOUT_BYTES:
+                    if fixed_bytes + len(line) + 1 > MAX_FACT_BYTES:
+                        raise ValueError("worker details exceeded the output budget")
+                    fixed_bytes += len(line) + 1
                 results[key]["details"] = detail["text"]
                 replacements.add(key)
             else:
                 field = "prepared" if checking and "prepared" in item else "complete"
-                if (
-                    not item.keys() <= {field, "diagnostic"}
-                    or type(item.get(field)) is not bool
-                ):
+                allowed = {field, "diagnostic"}
+                if not checking and item.get("context_omitted") is True:
+                    allowed.add("context_omitted")
+                if not item.keys() <= allowed or type(item.get(field)) is not bool:
                     raise ValueError("unknown worker frame")
                 detail = item.get("diagnostic")
                 if detail is not None and (not isinstance(detail, str) or item[field]):
@@ -365,17 +388,68 @@ async def capture_worker(
         and diagnostic is None
         and results.keys() == expected
     )
-    return {
-        "results": list(results.values()),
-        "complete": complete,
-        "diagnostic": diagnostic
+    diagnostic = (
+        diagnostic
         or terminal.get("diagnostic")
-        or (None if complete else "worker ended without complete coverage"),
+        or (None if complete else "worker ended without complete coverage")
+    )
+    remaining = MAX_FACT_BYTES - fixed_bytes
+    omitted = terminal.get("context_omitted")
+    evidence: dict[str, Any] = {"results": list(results.values())}
+    if optional:
+        # A null source uses the completion instant. Validate before sharing
+        # the remaining budget and keep that same instant through journal commit.
+        evidence["evaluated_at"] = timestamp()
+        if strip_invalid_context(evidence, assignment["outputs"]):
+            omitted = True
+    for result, extra in optional:
+        if "context" not in result:
+            continue
+        if extra > remaining:
+            result.pop("context", None)
+            omitted = True
+        else:
+            remaining -= extra
+    if omitted:
+        diagnostic = diagnostic_text(
+            "Invalid output context or context over budget omitted. "
+            + (diagnostic or "")
+        )
+    return {
+        **evidence,
+        "complete": complete,
+        "diagnostic": diagnostic,
     }
 
 
 VERIFICATION_PENDING = "verification pending"
 URGENCY_FEATURE = "notification_urgency_v1"
+CONTEXT_FEATURE = "notification_context_v1"
+CONTEXT_RETRY_SECONDS = 30
+
+
+def declares_context(inventory: dict[str, Any]) -> bool:
+    return any(
+        "context" in output
+        for check in inventory.get("checks", [])
+        for output in check["outputs"]
+    )
+
+
+class ContextRefused(ValueError):
+    """The endpoint did not acknowledge the required protocol."""
+
+
+def context_refused(error: Exception) -> bool:
+    return isinstance(error, ContextRefused) or (
+        isinstance(error, ControllerHTTPError) and error.code in (403, 404, 405, 413)
+    )
+
+
+def require_context_receipt(reply: dict[str, Any]) -> None:
+    admitted = reply.get("admitted_features")
+    if not isinstance(admitted, list) or CONTEXT_FEATURE not in admitted:
+        raise ContextRefused("controller did not confirm context admission")
 
 
 def supports_urgency(features: Any) -> bool:
@@ -450,6 +524,8 @@ class Runner:
         self.inventory_publish_error: str | None = None
         self.inventory_retry_at = 0.0
         self.urgency_supported: bool | None = None
+        self.context_supported: bool | None = None
+        self.context_retry_at = 0.0
         self.inventory_sent_session: tuple[str, int] | None = None
         self.running_revisions: dict[str, str] = {}
 
@@ -598,7 +674,17 @@ class Runner:
                 self.preparation_needed.set()
             if outcome is None:
                 outcome = await self.worker(assignment, lock_path=lock_path, **options)
-            report.update(outcome, evaluated_at=timestamp())
+            report.update(outcome)
+            if "evaluated_at" not in outcome:
+                report["evaluated_at"] = timestamp()
+            outputs = (
+                assignment["outputs"] if assignment.get("context_admitted") else []
+            )
+            if strip_invalid_context(report, outputs):
+                report["diagnostic"] = diagnostic_text(
+                    "Invalid output context omitted. "
+                    + (report.get("diagnostic") or "")
+                )
             self.state.complete(report)
         except asyncio.CancelledError:
             # Durable allocation becomes explicit incomplete evidence on restart.
@@ -862,22 +948,26 @@ class Runner:
             return 2
         return 5
 
-    def _inventory_failure(self, error: Exception, urgency: bool) -> str:
-        if not urgency:
+    def _inventory_failure(
+        self, error: Exception, urgency: bool, context: bool = False
+    ) -> str:
+        if not urgency and not context:
             return diagnostic_text(
                 "inventory not accepted; controller membership unchanged: "
                 f"{type(error).__name__}: {error}"
             )
+        feature = "context" if context else "urgency"
+        supported = self.context_supported if context else self.urgency_supported
         status = error.code if isinstance(error, ControllerHTTPError) else None
         if (
             isinstance(error, ValueError)
             and str(error) == "outgoing request exceeds payload cap"
         ):
             message = "Reduce the inventory to fit the 4 MiB request limit."
-        elif status == 403 or (status == 404 and self.urgency_supported):
+        elif status == 403 or (status == 404 and supported):
             message = (
                 f"HTTP {status}. Check gateway grants for "
-                "/api/v1/runner/inventory/urgency-v1."
+                f"/api/v1/runner/inventory/{feature}-v1."
             )
         elif status in (404, 405, 413):
             message = (
@@ -888,22 +978,33 @@ class Runner:
             message = "Verify controller support and inventory revision."
         else:
             message = failure_details(error)["message"]
-        return diagnostic_text(f"Inventory with urgency not confirmed. {message}")
+        return diagnostic_text(f"Inventory with {feature} not confirmed. {message}")
 
     def _observe_urgency_support(self, response: dict[str, Any]) -> None:
         previous = self.urgency_supported
-        self.urgency_supported = supports_urgency(response.get("features"))
-        if (
-            previous == self.urgency_supported
-            or not self.inventory
-            or not declares_urgency(self.inventory)
-        ):
+        old_context = self.context_supported
+        features = response.get("features")
+        self.urgency_supported = supports_urgency(features)
+        self.context_supported = (
+            isinstance(features, list) and CONTEXT_FEATURE in features
+        )
+        if old_context is not None and old_context != self.context_supported:
+            self.context_retry_at = 0.0
+        if not self.inventory:
             return
-        if previous is not None:
+        context = declares_context(self.inventory)
+        urgency = declares_urgency(self.inventory)
+        if previous is not None and (
+            (urgency and previous != self.urgency_supported)
+            or (context and old_context != self.context_supported)
+        ):
             self.inventory_sent_session = None
             self.inventory_retry_at = 0.0
-        elif not self.urgency_supported and self.inventory_publish_error:
-            self.inventory_retry_at = self.monotonic() + 60
+        elif previous is None and self.inventory_publish_error:
+            if context and not self.context_supported:
+                self.inventory_retry_at = self.monotonic() + CONTEXT_RETRY_SECONDS
+            elif urgency and not self.urgency_supported:
+                self.inventory_retry_at = self.monotonic() + 60
 
     async def _publish_inventory(self, submitted: dict[str, Any]) -> None:
         identity = (self.state.session_id, submitted["inventory_revision"])
@@ -916,8 +1017,11 @@ class Runner:
         # The dedicated path is the probe. A restored controller can require
         # inventory before it will return even the first control response.
         urgency = declares_urgency(submitted)
+        context = declares_context(submitted)
         support = self.urgency_supported
-        path = "/api/v1/runner/inventory" + ("/urgency-v1" if urgency else "")
+        context_support = self.context_supported
+        suffix = "/context-v1" if context else "/urgency-v1" if urgency else ""
+        path = "/api/v1/runner/inventory" + suffix
 
         def current() -> bool:
             return (
@@ -925,6 +1029,7 @@ class Runner:
                 and identity
                 == (self.state.session_id, self.inventory["inventory_revision"])
                 and (not urgency or support == self.urgency_supported)
+                and (not context or context_support == self.context_supported)
             )
 
         try:
@@ -946,6 +1051,8 @@ class Runner:
             revision = reply.get("inventory_revision")
             if type(revision) is not int or revision != submitted["inventory_revision"]:
                 raise ValueError("controller did not accept the inventory revision")
+            if context:
+                require_context_receipt(reply)
             if urgency and not supports_urgency(reply.get("admitted_features")):
                 raise ValueError("controller did not confirm urgency admission")
             self.connection_ready("inventory")
@@ -954,11 +1061,16 @@ class Runner:
         except Exception as error:
             if not current():
                 return
-            self.inventory_publish_error = self._inventory_failure(error, urgency)
-            self.connection_failed("inventory", error, self.inventory_publish_error)
-            self.inventory_retry_at = self.monotonic() + (
-                60 if urgency and support is False else 5
+            self.inventory_publish_error = self._inventory_failure(
+                error, urgency, context
             )
+            self.connection_failed("inventory", error, self.inventory_publish_error)
+            delay = 5
+            if context and context_refused(error):
+                delay = CONTEXT_RETRY_SECONDS
+            elif not context and urgency and support is False:
+                delay = 60
+            self.inventory_retry_at = self.monotonic() + delay
 
     async def control(self) -> None:
         await self.inventory_ready.wait()
@@ -975,6 +1087,7 @@ class Runner:
                         "session_id": self.state.session_id,
                         "boot": self.state.boot,
                         "status": self.status(),
+                        "features": [CONTEXT_FEATURE],
                         "prepared": {
                             id_: value["generation"]
                             for id_, value in self.prepared.items()
@@ -995,9 +1108,14 @@ class Runner:
                 if (
                     self.registered.is_set()
                     and self.inventory
-                    and declares_urgency(self.inventory)
+                    and (
+                        declares_urgency(self.inventory)
+                        or declares_context(self.inventory)
+                    )
                 ):
                     self.inventory_sent_session = None
+                if self.registered.is_set():
+                    self.context_retry_at = 0.0
                 self.registered.clear()
                 diagnostic = f"control unavailable: {type(error).__name__}: {error}"
                 self.state.diagnostic(diagnostic)
@@ -1149,18 +1267,28 @@ class Runner:
                 shutil.rmtree(path)
 
     async def upload(self) -> None:
+        prefer_context = False
         while not self.stopped.is_set():
             if not self.registered.is_set():
                 await self.pause(0.2)
                 continue
-            reports = self.state.batch()
-            if not reports:
+            for context in (prefer_context, not prefer_context):
+                if context and self.monotonic() < self.context_retry_at:
+                    continue
+                reports = self.state.batch(context=context)
+                if reports:
+                    break
+            else:
                 await self.pause(0.2)
                 continue
+            prefer_context = not context
+            channel = "context_observations" if context else "observations"
+            suffix = "/context-v1" if context else ""
+            support = self.context_supported
             try:
                 response = await asyncio.to_thread(
                     self.transport,
-                    self.controller_url + "/api/v1/runner/observations",
+                    self.controller_url + "/api/v1/runner/observations" + suffix,
                     {
                         "version": 1,
                         "installation_id": self.state.installation_id,
@@ -1169,12 +1297,17 @@ class Runner:
                     },
                     5,
                 )
+                if context:
+                    require_context_receipt(response)
                 dispositions = response["dispositions"]
                 ids = {report["id"] for report in reports}
+                if (
+                    len(dispositions) != len(ids)
+                    or {item["id"] for item in dispositions} != ids
+                ):
+                    raise ValueError("incomplete or inconsistent dispositions")
                 acknowledged = []
                 for item in dispositions:
-                    if item["id"] not in ids:
-                        raise ValueError("disposition identifies an unsent report")
                     if item["disposition"] in ("current", "historical", "duplicate"):
                         acknowledged.append(item["id"])
                     elif item["disposition"] in ("rejected", "conflict"):
@@ -1186,12 +1319,33 @@ class Runner:
                     else:
                         raise ValueError("unknown report disposition")
                 self.state.acknowledge(acknowledged)
-                self.connection_ready("observations")
+                if context:
+                    self.state.context_hold(None)
+                self.connection_ready(channel)
             except Exception as error:
-                diagnostic = f"upload unavailable: {type(error).__name__}: {error}"
+                if context:
+                    status = (
+                        f"HTTP {error.code}. "
+                        if isinstance(error, ControllerHTTPError)
+                        else ""
+                    )
+                    refused = context_refused(error)
+                    diagnostic = (
+                        f"Context reports held. {status}Check controller support and "
+                        "gateway grants for /api/v1/runner/observations/context-v1."
+                        if refused
+                        else f"Context upload interrupted. {status}Retry in 1s."
+                    )
+                    self.state.context_hold(diagnostic)
+                    if support == self.context_supported:
+                        self.context_retry_at = self.monotonic() + (
+                            CONTEXT_RETRY_SECONDS if refused else 1
+                        )
+                else:
+                    diagnostic = f"upload unavailable: {type(error).__name__}: {error}"
                 self.state.diagnostic(diagnostic)
-                self.connection_failed("observations", error, diagnostic)
-                await self.pause(1)
+                self.connection_failed(channel, error, diagnostic)
+                await self.pause(0.1 if context else 1)
             else:
                 await self.pause(0.1)
 

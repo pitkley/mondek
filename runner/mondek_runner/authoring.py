@@ -25,6 +25,7 @@ from typing import Annotated, Any, Literal, get_args, get_origin, get_type_hints
 from .api import validate_invocation_scope
 from .catalogs import DiscoveryCatalog as DiscoveryCatalog
 from .consumer_state import CheckContext, _StateClient
+from .output_context import ContextField, context_metadata, validate_output_context
 
 MAX_CHECKS = 512
 MAX_FRESHNESS_SECONDS = 8 * 24 * 60 * 60
@@ -506,6 +507,7 @@ class Output:
     sustain_seconds: int = 0
     correlation_hints: tuple[CorrelationHint, ...] = ()
     urgency: Urgency | None = None
+    context: Mapping[str, ContextField] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.correlation_hints, (list, tuple)) or not all(
@@ -518,6 +520,9 @@ class Output:
         validate_hint_collection(self.correlation_hints)
         validate_sustain_seconds(self.sustain_seconds)
         urgency_metadata(self.urgency)
+        context_metadata(self.context)
+        if self.context is not None:
+            object.__setattr__(self, "context", MappingProxyType(dict(self.context)))
         if self.condition is not None and not isinstance(self.condition, Condition):
             raise ValueError("output condition requires a Condition declaration")
         if self.group is not None and not isinstance(self.group, CheckGroup):
@@ -1394,6 +1399,7 @@ class App:
                 "outputs": [
                     {
                         **urgency_metadata(output.urgency),
+                        **context_metadata(output.context),
                         "key": stable_key(output.key, "output key"),
                         "label": label(output.label or output.key),
                         "target": (output.target or target).to_dict()
@@ -1427,6 +1433,9 @@ class App:
                     for output in outputs
                 ],
             }
+            validate_output_context(
+                {o["key"]: o["context"] for o in item["outputs"] if "context" in o}
+            )
             catalog = getattr(binding.function, "mondek_discovery", None)
             if binding.discovery is not None:
                 item["discovery"] = binding.discovery.to_dict()

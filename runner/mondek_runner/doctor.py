@@ -26,7 +26,15 @@ from .controller_auth import (
 )
 from .policy import PolicyError, controller_url
 
-ENDPOINTS = ("inventory", "inventory/urgency-v1", "control", "observations", "state")
+ENDPOINTS = (
+    "inventory",
+    "inventory/urgency-v1",
+    "inventory/context-v1",
+    "observations/context-v1",
+    "control",
+    "observations",
+    "state",
+)
 SERVICE_ENV = (
     "MONDEK_CONTROLLER_URL",
     ENVIRONMENT_VARIABLE,

@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from .bundle import load_snapshot, verify_snapshot
 from .config import validate
 from .consumer_state import CheckContext, _StateClient
 from .consumer_state_cache import StateCache
+from .output_context import ContextError, strip_invalid_context
 from .worker_evidence import EvidenceWriter, encode_record
 from .worker_limits import PREPARATION_TIMEOUT_SECONDS, WATCHDOG_GRACE_SECONDS
 
@@ -99,6 +101,11 @@ async def run(
                 "expected_keys"
             ]:
                 raise ValueError("check registration differs from expected membership")
+            declares_context = any("context" in row for row in entry["outputs"])
+            if declares_context != (assignment.get("context_admitted") is True) or (
+                declares_context and "outputs" not in assignment
+            ):
+                raise ValueError("output context admission differs from snapshot")
             for field in (
                 "outputs",
                 "parameter_schema",
@@ -135,7 +142,15 @@ async def run(
                     raise ValueError("result value must be finite number or null")
                 validate_source_at(result.source_at, timestamp())
                 validate_details(result.details)
-                serialized = result.to_dict()
+                try:
+                    serialized = result.to_dict()
+                except ContextError:
+                    serialized = replace(result, context=None).to_dict()
+                    evidence.context_omitted = True
+                if "context" in serialized and strip_invalid_context(
+                    {"results": [serialized]}, entry["outputs"]
+                ):
+                    evidence.context_omitted = True
                 validate_invocation_scope(serialized)
                 evidence.result(serialized)
                 seen.add(result.key)

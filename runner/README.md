@@ -6,6 +6,44 @@ Start with [your first monitoring project](../docs/GETTING-STARTED.md) and the [
 
 Import `mondek_runner.packs.linux` to opt into memory, CPU load, filesystem capacity/inodes and interface link checks. Enable `LinuxHost(discover=True, ...)` for automatic mount/interface discovery. Code defines required expectations; existing configuration rules and project policy manage discovery inclusion/exclusion and thresholds. Import alone enables nothing. See [check packs](../docs/CHECK-PACKS.md) for semantics and native/container deployment.
 
+## Optional output context
+
+Use `ContextField` to declare bounded facts on one output and `ContextValue` to attach evidence to its measurement. For example, a failed backup can report that the previous restore point is still verified. These declarations and values are stored with their generation and reports. They do not change health, urgency or delivery. Upgrade the controller and gateway before declaring context. A declaring generation requires the context inventory and observation endpoints even when a particular report has no values.
+
+```python
+from datetime import UTC, datetime, timedelta
+
+from mondek_runner import ContextField, ContextValue, Output, check, crit
+
+
+@check(
+    id="backup",
+    outputs=(Output("restore", context={
+        "restore_point": ContextField(
+            ("verified", "unavailable"),
+            max_age_seconds=900,
+            transitions=(("verified", "unavailable"),),
+        )
+    }),),
+)
+def backup():
+    # Example measurement taken now. Use the actual observation time in production.
+    observed = datetime.now(UTC)
+    end = observed + timedelta(minutes=15)
+    return crit(
+        "restore",
+        "Backup failed",
+        source_at=observed.isoformat(timespec="microseconds"),
+        context={"restore_point": ContextValue(
+            "verified", end.isoformat().replace("+00:00", "Z")
+        )},
+    )
+```
+
+Declare 1–8 keys per output, each with 1–16 distinct codes, a maximum age of 1–86,400 seconds and optional directed transitions between distinct codes. Keys and codes match `[a-z][a-z0-9_]{0,31}` and exclude `unknown`. Use the default `None` to omit context. A nonempty binding output list replaces all decorator outputs, including their declarations. Combined schemas per check allow 16 KiB, and each result context allows 1 KiB in compact JSON. Avoid secrets and personal identifiers.
+
+Use an absolute UTC validity end with a trailing `Z` and at most six fractional digits. It must follow the source timestamp by no more than the declared maximum age. If the source timestamp is null the evaluation time is used. The runner omits invalid context from the affected result with a bounded diagnostic and retains the underlying measurement. Deferred outputs cannot carry context.
+
 ## Declared coverage
 
 Complete inventories include every registered check before placement filtering, along with selected/excluded decisions and public scope identities. This lets the controller's Coverage page show a concrete check even when no observer selects it. Declare an explicit `Binding` roster when you need to detect a node that has never connected; inherited local targets describe known deployments. Package-code and runtime fingerprints are separate from the installation-specific executable revision. Private datasource settings remain outside public catalogues. See [coverage auditing](../docs/COVERAGE.md) for the operator flow and runnable example.
@@ -57,7 +95,7 @@ Use `devenv shell -- mondek demo` for the packaged Linux runner. `docker compose
 
 `--status` includes only operational state and a compact inventory summary (source, revisions and check/result counts). The full catalog and internal metadata are omitted from both this output and control heartbeats. Use `validate --consumer module:app` to inspect a consumer's complete definitions without altering the running journal.
 
-The default limits are 512 accepted check groups, three concurrent execution workers, one execution per assignment, 64 KiB combined captured output per run, 16 results per group, 2048-byte result summaries/diagnostics, 1000 buffered reports and 2 MiB buffered payloads. Assignment timeout bounds each worker process group, and the oldest due assignment gets the next available execution slot. Preparation uses one separate worker; control and uploads each own at most one HTTP helper process with an absolute deadline covering connection setup, headers and response reads. Timed-out helpers are killed and reaped, and their own lifetime alarm remains effective if the runner is killed. Spool overflow discards the oldest evidence, persists a loss counter/time, and never refreshes surviving evidence. `MONDEK_MAX_CONCURRENCY`, `MONDEK_SPOOL_MAX_REPORTS` and `MONDEK_SPOOL_MAX_BYTES` override the corresponding local limits. These are safety bounds, not a throughput guarantee; choose intervals and concurrency for measured collection cost.
+The default limits are 512 accepted check groups, three concurrent execution workers, one execution per assignment, 64 KiB combined retained output per run (context-enabled calls can temporarily buffer up to 16,560 extra bytes), 16 results per group, 2048-byte result summaries/diagnostics, 1000 buffered reports and 2 MiB buffered payloads. Assignment timeout bounds each worker process group, and the oldest due assignment gets the next available execution slot. Preparation uses one separate worker; control and uploads each own at most one HTTP helper process with an absolute deadline covering connection setup, headers and response reads. Timed-out helpers are killed and reaped, and their own lifetime alarm remains effective if the runner is killed. Spool overflow discards the oldest evidence, persists a loss counter/time, and never refreshes surviving evidence. `MONDEK_MAX_CONCURRENCY`, `MONDEK_SPOOL_MAX_REPORTS` and `MONDEK_SPOOL_MAX_BYTES` override the corresponding local limits. These are safety bounds, not a throughput guarantee; choose intervals and concurrency for measured collection cost.
 
 Control heartbeats include a compact `scheduler` snapshot: accepted/running checks, execution worker limit, due checks waiting for a slot, the oldest waiting check's scheduling lag, pending preparation and prepared changes awaiting activation. Waiting counts exclude checks already executing; lag is zero when no due checks wait, uses the runner's monotonic clock, and describes the last reported instant. This is execution backlog, separate from buffered reports awaiting upload and from result freshness. Sustained waiting/lag indicates that collection cost and configured intervals exceed the available execution capacity; adjust intervals, group related collection, or provision appropriate runner capacity. No estimated finish time or on-time measurement guarantee is implied, and control disconnection makes this snapshot old.
 
@@ -104,7 +142,7 @@ Functions may return one `Result`, a list/iterable, a coroutine or an async gene
 
 Several declared environments create separate scheduled instances, each with its own injected `Environment`. An invocation's results all belong to that declared scope. Every execution has isolated datasource instances and module state; an in-memory cache does not persist across workers. Reuse query helpers freely, but use consumer-owned persistent input storage or a collector if acquisition must be shared. See [multiple-environment checks](../docs/MULTI-ENVIRONMENT-CHECKS.md) for scope, configuration and source-age guidance.
 
-Pass `details="..."` to a result helper for multiline diagnostic context, such as observed timestamps and validation findings. Details are UTF-8 text, limited to 16 KiB per result, with NUL rejected. The controller UI formats Markdown in check details. Omitted details retain the previous wire shape. `Result` remains immutable and its existing positional arguments are unchanged. Details count toward the existing 64 KiB combined worker output cap, so several individually valid large results can still make a collection incomplete. Keep credentials and other secrets out of result text. Local `run --results` preserves details as part of each whole result within its documented display budget.
+Pass `details="..."` to a result helper for multiline diagnostic context, such as observed timestamps and validation findings. Details are UTF-8 text, limited to 16 KiB per result, with NUL rejected. The controller UI formats Markdown in check details. Omitted details retain the previous wire shape. `Result` remains immutable and its existing positional arguments are unchanged. Details count toward the existing [64 KiB retained evidence cap](../docs/WORKER-EVIDENCE-BUDGET.md), so several individually valid large results can still make a collection incomplete. Keep credentials and other secrets out of result text. Local `run --results` preserves details as part of each whole result within its documented display budget.
 
 Use `build_result` to combine several findings about one fixed expected output:
 

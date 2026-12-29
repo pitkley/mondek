@@ -313,6 +313,8 @@ defmodule MondekWeb.Router do
     post "/runner/control", API.V1.RunnerController, :control
     post "/runner/inventory", API.V1.RunnerController, :inventory
     post "/runner/inventory/urgency-v1", API.V1.RunnerController, :urgency_inventory
+    post "/runner/inventory/context-v1", API.V1.RunnerController, :context_inventory
+    post "/runner/observations/context-v1", API.V1.RunnerController, :context_observations
     post "/runner/observations", API.V1.RunnerController, :observations
     put "/assignments/:id/configuration", API.V1.AssignmentsController, :save
     post "/notifications/:id/retry", API.V1.NotificationsController, :retry_notification

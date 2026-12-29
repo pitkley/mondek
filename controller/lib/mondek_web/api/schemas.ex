@@ -348,26 +348,16 @@ defmodule MondekWeb.API.Schemas do
           [:version, :installation_id, :session_id, :reports]
         )
         |> Map.put(:additionalProperties, true),
-      "ObservationReceipt" =>
-        record(
-          %{
-            version: %Schema{type: :integer, enum: [1]},
-            dispositions:
-              array(
-                record(
-                  %{
-                    id: nullable(uuid()),
-                    disposition: enum(~w(current historical duplicate conflict rejected)),
-                    original_disposition: enum(~w(current historical)),
-                    reason: string(),
-                    error: string()
-                  },
-                  [:id, :disposition]
-                )
-              )
-          },
-          [:version, :dispositions]
-        ),
+      "ObservationReceipt" => observation_receipt(%{}),
+      "ContextObservationReceipt" =>
+        observation_receipt(%{
+          admitted_features: %Schema{
+            type: :array,
+            minItems: 1,
+            maxItems: 1,
+            items: enum(["notification_context_v1"])
+          }
+        }),
       "ControlRequest" => %Schema{
         type: :object,
         required: [:version, :installation_id, :session_id, :boot],
@@ -376,6 +366,7 @@ defmodule MondekWeb.API.Schemas do
           installation_id: uuid(),
           session_id: uuid(),
           boot: %Schema{type: :integer, minimum: 1},
+          features: array(string()),
           runner_label: nullable(string()),
           status: object(),
           prepared: %Schema{
@@ -403,6 +394,18 @@ defmodule MondekWeb.API.Schemas do
           [:version, :assignments_authoritative, :assignments, :authorized]
         ),
       "InventoryRequest" => inventory_request("InventoryCheck"),
+      "ContextInventoryRequest" => inventory_request("ContextInventoryCheck"),
+      "ContextInventoryReceipt" =>
+        inventory_receipt(%{
+          admitted_features: %Schema{
+            type: :array,
+            minItems: 1,
+            maxItems: 2,
+            uniqueItems: true,
+            description: "Includes notification_context_v1 and any declared urgency feature.",
+            items: enum(~w(notification_context_v1 notification_urgency_v1))
+          }
+        }),
       "UrgencyInventoryRequest" => inventory_request("UrgencyInventoryCheck"),
       "InventoryReceipt" => inventory_receipt(%{}),
       "UrgencyInventoryReceipt" =>
@@ -448,6 +451,28 @@ defmodule MondekWeb.API.Schemas do
     |> Map.merge(MondekWeb.API.ConsumerStateSchemas.definitions())
     |> Map.merge(MondekWeb.API.CorrelationSchemas.definitions())
   end
+
+  defp observation_receipt(extra),
+    do:
+      record(
+        Map.merge(extra, %{
+          version: %Schema{type: :integer, enum: [1]},
+          dispositions:
+            array(
+              record(
+                %{
+                  id: nullable(uuid()),
+                  disposition: enum(~w(current historical duplicate conflict rejected)),
+                  original_disposition: enum(~w(current historical)),
+                  reason: string(),
+                  error: string()
+                },
+                [:id, :disposition]
+              )
+            )
+        }),
+        [:version, :dispositions] ++ Map.keys(extra)
+      )
 
   defp inventory_request(check_schema) do
     %Schema{
@@ -569,6 +594,12 @@ defmodule MondekWeb.API.Schemas do
 
         :inventory ->
           ref("InventoryReceipt")
+
+        :context_inventory ->
+          ref("ContextInventoryReceipt")
+
+        :context_observations ->
+          ref("ContextObservationReceipt")
 
         :urgency_inventory ->
           ref("UrgencyInventoryReceipt")

@@ -4,6 +4,12 @@ defmodule MondekWeb.API.V1.RunnerController do
   use MondekWeb.API.Controller
   alias Mondek.Monitoring
 
+  def open_api_operation(:context_inventory),
+    do: MondekWeb.API.Contract.operation(:context_inventory)
+
+  def open_api_operation(:context_observations),
+    do: MondekWeb.API.Contract.operation(:context_observations)
+
   def open_api_operation(:urgency_inventory),
     do: MondekWeb.API.Contract.operation(:urgency_inventory)
 
@@ -16,9 +22,15 @@ defmodule MondekWeb.API.V1.RunnerController do
   def urgency_inventory(conn, params),
     do: respond(conn, Monitoring.inventory(params, :urgency_v1))
 
-  def observations(conn, params) do
+  def context_inventory(conn, params),
+    do: respond(conn, Monitoring.inventory(params, :context_v1))
+
+  def context_observations(conn, params), do: observations(conn, params, :context_v1)
+  def observations(conn, params), do: observations(conn, params, :ordinary)
+
+  defp observations(conn, params, mode) do
     result =
-      case Monitoring.ingest(params) do
+      case Monitoring.ingest(params, Monitoring.now(), mode) do
         {:ok, receipt} ->
           {:ok,
            Map.update!(receipt, "dispositions", fn rows ->
@@ -75,7 +87,11 @@ defmodule MondekWeb.API.V1.RunnerController do
   end
 
   defp control_reply(conn, {:ok, receipt}),
-    do: reply(conn, Map.put(receipt, "features", ["notification_urgency_v1"]))
+    do:
+      reply(
+        conn,
+        Map.put(receipt, "features", ["notification_urgency_v1", Mondek.OutputContext.feature()])
+      )
 
   defp control_reply(conn, error), do: respond(conn, error)
 
