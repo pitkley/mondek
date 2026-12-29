@@ -370,6 +370,14 @@ async def capture_worker(
     }
 
 
+def declares_urgency(inventory: dict[str, Any]) -> bool:
+    return any(
+        row.get("urgency")
+        for check in inventory.get("checks", [])
+        for row in (check, *check["outputs"])
+    )
+
+
 class Runner:
     def __init__(
         self,
@@ -847,20 +855,19 @@ class Runner:
                         self.state.session_id,
                         submitted["inventory_revision"],
                     )
-                    if (
+                    due = (
                         self.inventory_sent_session != identity
                         and self.monotonic() >= self.inventory_retry_at
-                    ):
+                    )
+                    # Old controllers can silently ignore urgency.
+                    if due and declares_urgency(submitted):
+                        self.inventory_publish_error = (
+                            "Inventory held locally. Remove urgency declarations "
+                            "until controller admission is supported."
+                        )
+                        self.inventory_retry_at = self.monotonic() + 5
+                    elif due:
                         try:
-                            # Old controllers can silently ignore urgency.
-                            if any(
-                                "urgency" in row
-                                for check in submitted.get("checks", [])
-                                for row in (check, *check["outputs"])
-                            ):
-                                raise ValueError(
-                                    "urgency requires controller admission"
-                                )
                             reply = await asyncio.to_thread(
                                 self.transport,
                                 self.controller_url + "/api/v1/runner/inventory",

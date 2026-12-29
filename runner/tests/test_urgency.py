@@ -147,6 +147,35 @@ class UrgencyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "urgency"):
                     canonical_check_metadata(checks, REV)
 
+    def test_declared_snapshot_reloads_in_full_and_per_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = "ordinary_urgency"
+            (root / f"{module}.py").write_text("""
+from mondek_runner import App, Environment, Output, Urgency, check
+
+@check(id="probe", environments=(Environment("east"), Environment("west")),
+       urgency=Urgency(warn="routine"),
+       outputs=(Output("queue", urgency=Urgency(crit="immediate")),))
+def probe(): pass
+
+app=App(source_id="demo", environment=Environment("east"), checks=[probe])
+""")
+            self.addCleanup(sys.modules.pop, module, None)
+            with (
+                patch.object(sys, "path", [str(root), *sys.path]),
+                patch.object(sys, "dont_write_bytecode", True),
+            ):
+                bundles = root / "bundles"
+                accepted = create_snapshot(module + ":app", bundles)
+                self.assertEqual(len(accepted["checks"]), 2)
+                for key in [None, *(row["key"] for row in accepted["checks"])]:
+                    sys.modules.pop(module, None)
+                    _, restored = load_snapshot(
+                        bundles, accepted["source_revision"], check_key=key
+                    )
+                    self.assertEqual(restored, accepted)
+
     def test_snapshot_identity_and_spool(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -256,6 +285,7 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
                     if not allowed:
                         self.assertIn("urgency", runner.inventory_publish_error)
                         self.assertIsNone(runner.inventory_sent_session)
+                        self.assertNotIn("inventory", runner.connection_diagnostics)
                 finally:
                     runner.stopped.set()
                     await task
