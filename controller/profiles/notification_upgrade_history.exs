@@ -1,0 +1,242 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule NotificationUpgradeHistory do
+  @moduledoc """
+  Seed the published 0.0.19 schema directly. The old jobs are scheduled
+  beyond the rehearsal and use an unavailable destination. The new controller
+  must preserve their state through migration, startup and crash recovery.
+  """
+  alias Mondek.{Fixtures, Repo}
+
+  @destination "mailto:history@example.invalid"
+
+  def seed do
+    Fixtures.seed_source_checks()
+
+    [[incident]] =
+      Repo.query!("""
+      INSERT INTO incidents(id, assignment_id, stream_id, result_key, health, opened_at,
+                            opening_generation, attention_revision)
+      SELECT gen_random_uuid(),assignment_id,id,result_key,'CRIT',now(),1,7
+      FROM result_streams WHERE result_key='capacity' RETURNING id
+      """).rows
+
+    # This peer would be eligible for retention without the pending
+    # receipt. Only the leader's id appears in the scheduled job.
+    [[closed]] =
+      Repo.query!("""
+      INSERT INTO incidents(id, assignment_id, stream_id, result_key, health, opened_at,
+                            opening_generation, attention_revision, status, closed_at)
+      SELECT gen_random_uuid(),assignment_id,id,result_key,'CRIT',now()-interval '101 days',
+             1,1,'closed',now()-interval '100 days'
+      FROM result_streams WHERE result_key='readiness' RETURNING id
+      """).rows
+
+    [[loss]] =
+      Repo.query!("""
+      INSERT INTO monitoring_incidents(id,scope_key,scope_kind,source_id,label,opened_at,
+                                      status,closed_at,active_gap_ids,member_count,member_snapshot)
+      VALUES (gen_random_uuid(),'coverage:history','coverage','history','History',
+              now()-interval '1 hour','closed',now(),'{}',0,'{}') RETURNING id
+      """).rows
+
+    native = message(incident, 1, :legacy, "delivering")
+    reserved = message(incident, 2, :legacy, "pending")
+    direct = message(incident, 3, :named, "delivering")
+    member = message(incident, 4, :named, "superseded")
+    peer = message(closed, 1, :named, "superseded")
+    paused = message(incident, 5, :named, "pending")
+    exhausted = message(incident, 6, :named, "exhausted")
+    monitoring = message(loss, 7, :monitoring, "delivering")
+
+    batch = reserve(incident, reserved)
+    group = Ecto.UUID.bingenerate()
+    job = job(member, %{"group" => Ecto.UUID.load!(group)})
+
+    Repo.query!(
+      """
+      INSERT INTO notification_envelope_members(attempt_id,envelope_id,position,digest,leader_job_id)
+      VALUES ($1,$2,1,sha256('historical envelope'),$3),
+             ($4,$2,2,sha256('historical envelope'),$3)
+      """,
+      [member.attempt, group, job, peer.attempt]
+    )
+
+    job(direct, %{"attempt" => Ecto.UUID.load!(direct.attempt)})
+    job(native)
+    job(reserved)
+    job(monitoring)
+    held = job(paused)
+
+    Repo.query!(
+      """
+      UPDATE occurrences SET held_job_id=$2,processed_revision=gate_revision,
+        hold_reasons=ARRAY['acknowledgement'],next_due_at=now()+interval '1 day'
+      WHERE id=$1
+      """,
+      [paused.id, held]
+    )
+
+    ids =
+      Enum.map([native, reserved, direct, member, peer, paused, exhausted, monitoring], & &1.id)
+
+    claims = [
+      claim(native, "native", native.attempt, native.attempt),
+      claim(reserved, "reservation", batch, batch),
+      claim(direct, "direct", direct.attempt, direct.attempt),
+      claim(member, "case", member.attempt, group),
+      claim(peer, "case", peer.attempt, group)
+    ]
+
+    %{ids: ids, reserved: reserved.id, claims: Enum.sort(claims), history: history(ids)}
+  end
+
+  defp claim(row, kind, token, owner), do: [row.id, row.id, 1, 2, token, kind, owner]
+
+  def verify!(%{ids: ids, claims: expected, history: saved}) do
+    ^saved = history(ids)
+
+    [[0]] =
+      Repo.query!(
+        """
+        SELECT count(*) FROM occurrences o LEFT JOIN notification_window_members m ON m.occurrence_id=o.id
+        WHERE o.id=ANY($1) AND (o.collection_revision IS NOT NULL OR o.collection_dirty OR m.occurrence_id IS NOT NULL)
+        """,
+        [ids]
+      ).rows
+
+    ^expected =
+      Repo.query!(
+        """
+        SELECT obligation_id,occurrence_id,version,epoch,token,kind,claimant
+        FROM notification_claims WHERE obligation_id=ANY($1) OR occurrence_id=ANY($1)
+        ORDER BY obligation_id
+        """,
+        [ids]
+      ).rows
+
+    :ok
+  end
+
+  defp message(owner, revision, type, status) do
+    id = Ecto.UUID.bingenerate()
+    attempt = Ecto.UUID.bingenerate()
+    loss = type == :monitoring
+    spent = if status == "pending", do: 0, else: 1
+
+    Repo.query!(
+      """
+      INSERT INTO occurrences(id,incident_id,monitoring_incident_id,kind,attention_revision,
+                              destination,payload,status,inserted_at,projection)
+      SELECT $1,$2,$3,$4,$5::bigint,$6,'{}',$7,now(),
+        CASE WHEN $8 THEN jsonb_build_object(
+          'recipient','history','owner_kind','individual','purpose','failure','key',$5::bigint::text,
+          'revision',0,'delivery_class','routine','endpoint',mondek_recipient($6,'{}'))
+        END
+      """,
+      [
+        id,
+        unless(loss, do: owner),
+        if(loss, do: owner),
+        if(loss, do: "resolved", else: "firing"),
+        revision,
+        @destination,
+        status,
+        type == :named
+      ]
+    )
+
+    Repo.query!(
+      """
+      INSERT INTO correlation_credits(occurrence_id,epoch,"limit",spent)
+      VALUES ($1,2,$2,$3)
+      """,
+      [id, if(status == "exhausted", do: 1, else: 3), spent]
+    )
+
+    if spent == 1 do
+      Repo.query!(
+        """
+        INSERT INTO attempts(id,occurrence_id,status,started_at,finished_at)
+        VALUES ($1,$2,$3,now(),CASE WHEN $3='started' THEN NULL ELSE now() END)
+        """,
+        [attempt, id, if(status == "exhausted", do: "failed_or_ambiguous", else: "started")]
+      )
+    end
+
+    %{id: id, attempt: attempt, named: type == :named}
+  end
+
+  defp job(row, receipt \\ nil) do
+    worker =
+      if row.named, do: "Mondek.RoutedNotificationWorker", else: "Mondek.NotificationWorker"
+
+    id = Ecto.UUID.load!(row.id)
+    args = %{"occurrence_id" => id}
+
+    args =
+      if receipt do
+        details = %{"class" => "routine", "accepted" => true, "wait" => nil, "message" => id}
+        Map.put(args, "receipt", Map.merge(receipt, details))
+      else
+        args
+      end
+
+    [[job]] =
+      Repo.query!(
+        """
+        INSERT INTO oban_jobs(worker,queue,args,state,scheduled_at,attempt,max_attempts)
+        VALUES ($1,'notification_control',$2,'scheduled',now()+interval '1 day',1,100) RETURNING id
+        """,
+        [worker, args]
+      ).rows
+
+    job
+  end
+
+  defp reserve(incident, row) do
+    [[batch]] =
+      Repo.query!(
+        """
+        WITH c AS (INSERT INTO correlation_cases(id,title,inserted_at)
+                   VALUES(gen_random_uuid(),'History',now()) RETURNING id),
+        m AS (INSERT INTO correlation_memberships(id,case_id,incident_id,inserted_at)
+              SELECT gen_random_uuid(),c.id,$1,now() FROM c RETURNING id),
+        b AS (INSERT INTO correlation_batches(id,case_id,topology_revision,status,payload,destination,
+                                             transport,"limit",deadline,inserted_at,terminal_id)
+              SELECT gen_random_uuid(),c.id,1,'pending','{}',$2,'{}',1,now()+interval '1 day',
+                     now(),gen_random_uuid() FROM c RETURNING id)
+        INSERT INTO correlation_reservations(id,batch_id,occurrence_id,epoch,membership_id,status)
+        SELECT gen_random_uuid(),b.id,$3,2,m.id,'reserved' FROM b,m RETURNING batch_id
+        """,
+        [incident, @destination, row.id]
+      ).rows
+
+    batch
+  end
+
+  defp history(ids) do
+    for {table, filter} <- [
+          {"occurrences", "id=ANY($1)"},
+          {"notification_obligations", "id=ANY($1)"},
+          {"attempts", "occurrence_id=ANY($1)"},
+          {"correlation_credits", "occurrence_id=ANY($1)"},
+          {"correlation_reservations", "occurrence_id=ANY($1)"},
+          {"correlation_batches",
+           "id IN (SELECT batch_id FROM correlation_reservations WHERE occurrence_id=ANY($1))"},
+          {"notification_envelope_members",
+           "attempt_id IN (SELECT id FROM attempts WHERE occurrence_id=ANY($1))"},
+          {"oban_jobs",
+           "args->>'occurrence_id' IN (SELECT id::text FROM occurrences WHERE id=ANY($1))"}
+        ],
+        into: %{} do
+      rows =
+        Repo.query!(
+          "SELECT to_jsonb(t)-'collection_revision'-'collection_dirty' FROM #{table} t WHERE #{filter} ORDER BY 1",
+          [ids]
+        ).rows
+
+      {table, rows}
+    end
+  end
+end
