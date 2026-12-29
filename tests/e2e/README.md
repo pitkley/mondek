@@ -8,6 +8,22 @@ Reconnect samples the runner's bounded spool throughout controller restart while
 
 `devenv shell -- python tests/e2e/output_sustain.py` recreates the packaged controller while an installed runner reports a pending failure. It checks the candidate’s identity after restart, the observation that qualifies the incident, and delivery to the local recording receiver.
 
+## Source urgency rehearsals
+
+Run these manually from the repository root in the development environment. The two suites use separate disposable Compose projects, loopback ports, installed wheels and local receivers. Docker needs the pinned 0.0.20 controller and fixture images. The wheel installer needs access to the released 0.0.20 package. Use a fresh wheel directory so the wildcard selects exactly one artifact.
+
+```sh
+wheels=$(mktemp -d)
+docker build -f controller/Dockerfile -t mondek:urgency-test .
+devenv shell -- uv build runner --wheel --out-dir "$wheels"
+devenv shell -- python tests/e2e/urgency_upgrade.py mondek:urgency-test "$wheels"/*.whl
+devenv shell -- python tests/e2e/notification_urgency.py mondek:urgency-test "$wheels"/*.whl
+```
+
+[Upgrade and restore](urgency_upgrade.py) uses a real runner journal and [fault injection around its HTTP transport](urgency_observer.py). It holds an observation across a wheel upgrade, checks monitoring loss with responsive control, drops a webhook reply before migrating PostgreSQL and loses an inventory receipt behind the TLS gateway. The gateway also switches back to the restored controller after feature discovery. Both database timelines retry the same pending occurrence against the same recorder. Expect a repeated call after restore. The test verifies its identity, content and attempt budget and resumes the stopped runner checkpoint separately from the newer journal.
+
+[Generated consumer](notification_urgency.py) runs the starter tests, validates and executes the modified consumer locally, reviews legacy and candidate routing and checks actual failure and recovery calls to both receivers. See [capacity measurements](../../docs/NOTIFICATION-CAPACITY.md) for the separate 5,000-scope profile.
+
 ## Runner-owned monitoring
 
 `devenv shell -- mondek gateway-acceptance` exercises two independent node observers through an owned TLS gateway and real controller/PostgreSQL. One private header file is rejected while its peer continues measuring; the denied runner becomes stale, keeps original evidence in its journal and restarts with the same installation. Replacing its credentials restores registration and upload, preserves the complete pre-restart payloads and original ages, and produces new-session fresh evidence and secret-safe recovery logs. The harness retains its exact journal cohort, stored observations and structured events before removing its project and volumes. It uses disposable local test credentials and a generated test certificate. It does not contact an external gateway or validate deployed host networking, service-manager integration or consumer-specific measurements.

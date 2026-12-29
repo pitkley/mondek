@@ -16,7 +16,9 @@ Migration `20270104010000` adds check preferences and an admission marker to ass
 
 Changing SDK versions can invalidate saved executable snapshots. If the controller refuses a replacement inventory, all checks for that source can stop and trigger monitoring loss. Preserve the runner journal and restore a compatible environment. Publishing inventory before control can reconcile a restored controller one generation behind. Larger gaps can still produce `invalid_generation` and require recovery of matching state.
 
-Remove declarations and confirm ordinary publication before reverting either component. Restore matching database and configuration backups for controller rollback.
+Before upgrading, stop writers and runners and back up the controller database, configuration, runner journals and saved bundles together. Remove declarations and confirm ordinary publication and fresh results before reverting either component. Preserve a separate copy of the newer runner state and reconcile observations, queued reports and receiver calls since the backup before resuming delivery.
+
+The [packaged rehearsal](../tests/e2e/README.md#source-urgency-rehearsals) reproduced HTTP 409 on control when a runner at generation 3 reconnected to a restored generation 1 controller. Removing the declaration alone did not repair the mismatch. Restore a matching controller and runner checkpoint with compatible executable sources. Keep only one running copy of each installation. A restored pending notification can repeat a call already accepted after the backup. Compare occurrence IDs and receiver records before allowing retries.
 
 ### Choose where to change urgency
 
