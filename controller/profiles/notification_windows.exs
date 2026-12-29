@@ -723,13 +723,17 @@ defmodule NotificationWindowsProfile do
     end
   end
 
-  def check_payloads(docs, ids, copies \\ 1, group_size \\ 10) do
+  def check_payloads(docs, ids, copies \\ 1, group_size \\ 10, prior \\ []) do
     expected =
-      Repo.query!("""
-      SELECT (CASE WHEN m.frozen THEN m.window_id ELSE o.id END)::text,o.projection->'body'
-      FROM occurrences o LEFT JOIN notification_window_members m ON m.occurrence_id=o.id
-      WHERE o.projection->'body'->>'urgency'='routine'
-      """).rows
+      Repo.query!(
+        """
+        SELECT (CASE WHEN m.frozen THEN m.window_id ELSE o.id END)::text,o.projection->'body'
+        FROM occurrences o LEFT JOIN notification_window_members m ON m.occurrence_id=o.id
+        WHERE o.projection->'body'->>'urgency'='routine'
+        AND NOT (o.id=ANY($1::uuid[]))
+        """,
+        [prior]
+      ).rows
 
     actual = for {id, doc} <- docs, body <- Map.get(doc, "members", [doc]), do: [id, body]
     true = length(expected) == length(ids) * copies

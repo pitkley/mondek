@@ -5,7 +5,113 @@ defmodule NotificationBurstRestart do
   alias Mondek.{NotificationScheduler, Repo}
   alias NotificationWindowsProfile, as: Windows
 
-  def run(phase, database, port) do
+  # Start at the last migration shipped in 0.0.19. Stop the old pool
+  # before each release startup, including the rejected starts.
+  def upgrade! do
+    {:ok, history, _} =
+      Ecto.Migrator.with_repo(Repo, fn _ ->
+        Ecto.Migrator.run(Repo, :up, to: 20_261_227_020_000, log: false)
+        NotificationUpgradeHistory.seed()
+      end)
+
+    reserved = history.reserved
+
+    change = fn sql ->
+      {:ok, %{num_rows: 1}, _} =
+        Ecto.Migrator.with_repo(Repo, fn _ ->
+          Repo.query!(sql, [reserved])
+        end)
+    end
+
+    change.("UPDATE correlation_credits SET epoch=epoch+1 WHERE occurrence_id=$1")
+    rejected!("invalid reserved notification budget")
+    change.("UPDATE correlation_credits SET epoch=epoch-1 WHERE occurrence_id=$1")
+
+    change.("UPDATE occurrences SET status='delivering' WHERE id=$1")
+
+    change.(
+      "INSERT INTO attempts(id,occurrence_id,status,started_at) VALUES(gen_random_uuid(),$1,'started',now())"
+    )
+
+    rejected!("notification_claims_pkey")
+    change.("DELETE FROM attempts WHERE occurrence_id=$1 AND status='started'")
+    change.("UPDATE occurrences SET status='pending' WHERE id=$1")
+
+    for key <- ~w(group attempt) do
+      {:ok, job, _} =
+        Ecto.Migrator.with_repo(Repo, fn _ ->
+          [[id]] =
+            Repo.query!(
+              """
+                INSERT INTO oban_jobs(worker,queue,args,state,scheduled_at,attempt,max_attempts)
+                VALUES ('Mondek.RoutedNotificationWorker','notifications',$1,'scheduled',now(),0,100)
+                RETURNING id
+              """,
+              [%{"receipt" => %{key => Ecto.UUID.generate()}}]
+            ).rows
+
+          id
+        end)
+
+      rejected!("pending notification receipt lacks attempt evidence")
+
+      {:ok, _, _} =
+        Ecto.Migrator.with_repo(Repo, fn _ ->
+          Repo.query!("DELETE FROM oban_jobs WHERE id=$1", [job])
+        end)
+    end
+
+    {:ok, _, _} =
+      Ecto.Migrator.with_repo(Repo, fn _ ->
+        %{num_rows: 1} =
+          Repo.query!("DELETE FROM correlation_credits WHERE occurrence_id=$1", [
+            history.successor
+          ])
+      end)
+
+    rejected!("null value in column \"epoch\"")
+
+    {:ok, _, _} =
+      Ecto.Migrator.with_repo(Repo, fn _ ->
+        Repo.query!(
+          ~s|INSERT INTO correlation_credits(occurrence_id,epoch,"limit",spent) VALUES($1,2,3,1)|,
+          [history.successor]
+        )
+      end)
+
+    Mondek.Release.migrate()
+    Mondek.Release.migrate()
+
+    {:ok, _, _} =
+      Ecto.Migrator.with_repo(Repo, fn _ ->
+        NotificationUpgradeHistory.verify!(history)
+        # Keep the separate operator summary out of the receiver trace.
+        Repo.query!("UPDATE notification_routing_health SET next_scan=now()+interval '1 day'")
+      end)
+
+    history
+  end
+
+  defp rejected!(reason) do
+    try do
+      Mondek.Release.migrate()
+      raise "invalid ownership passed startup"
+    rescue
+      error in Postgrex.Error ->
+        unless String.contains?(Exception.message(error), reason),
+          do: reraise(error, __STACKTRACE__)
+    end
+
+    {:ok, _, _} =
+      Ecto.Migrator.with_repo(Repo, fn _ ->
+        [[nil]] = Repo.query!("SELECT to_regclass('notification_claims')::text").rows
+      end)
+  end
+
+  def run(phase, database, port, history) do
+    prior = Repo.query!("SELECT id FROM occurrences").rows |> List.flatten()
+    expected = if history, do: history.ids, else: []
+    true = Enum.sort(prior) == Enum.sort(expected)
     calibration = NotificationMatched.calibrate()
     ids = Windows.seed(1)
     Windows.policy(ids, "on", ~w(sink peer))
@@ -63,9 +169,23 @@ defmodule NotificationBurstRestart do
       expected_members = expected * 10
 
       [[^expected_members]] =
-        Repo.query!("SELECT count(*) FROM attempts WHERE status='started'").rows
+        Repo.query!(
+          "SELECT count(*) FROM attempts WHERE status='started' AND NOT (occurrence_id=ANY($1))",
+          [prior]
+        ).rows
 
-      [[^expected_members]] = Repo.query!("SELECT count(*) FROM notification_claims").rows
+      [[^expected_members]] =
+        Repo.query!(
+          "SELECT count(*) FROM notification_claims WHERE NOT (occurrence_id=ANY($1))",
+          [prior]
+        ).rows
+
+      if history do
+        {:ok, _} = Mondek.RetentionSweeper.sweep(Mondek.Monitoring.now())
+        NotificationUpgradeHistory.verify!(history)
+        Mondek.Release.migrate()
+      end
+
       started = System.monotonic_time(:millisecond)
       command.("recover")
       elapsed = System.monotonic_time(:millisecond) - started
@@ -93,14 +213,33 @@ defmodule NotificationBurstRestart do
       ^rescued = closers()
       ^members = member_jobs(true)
       ["/peer", "/sink"] = Enum.sort(for {_, path, _, _} <- calls, do: path)
-      NotificationMatched.verify_coverage!(ids, [], ~w(sink peer))
-      NotificationMatched.verify_receivers!(calls)
-      Windows.check_payloads(for({id, _, doc, _} <- calls, do: {id, doc}), ids, 2)
-      Windows.check_receipts(20)
-      [[20]] = Repo.query!("SELECT count(*) FROM correlation_credits WHERE spent=1").rows
-      [[20]] = Repo.query!("SELECT count(*) FROM attempts WHERE status='accepted'").rows
+      NotificationMatched.verify_coverage!(ids, [], ~w(sink peer), prior)
+      NotificationMatched.verify_receivers!(calls, prior)
+      Windows.check_payloads(for({id, _, doc, _} <- calls, do: {id, doc}), ids, 2, 10, prior)
+
+      if history do
+        {:ok, _} = Mondek.RetentionSweeper.sweep(Mondek.Monitoring.now())
+        NotificationUpgradeHistory.verify!(history)
+      else
+        Windows.check_receipts(20)
+      end
+
+      [[20, 20, 20, 20, 20, 0]] =
+        Repo.query!(
+          """
+            SELECT count(DISTINCT o.id), count(*) FILTER(WHERE o.status='delivered'),
+              count(*) FILTER(WHERE c.spent=1), count(a.id),
+              count(*) FILTER(WHERE a.status='accepted'), count(cl.token)
+            FROM occurrences o LEFT JOIN correlation_credits c ON c.occurrence_id=o.id
+            LEFT JOIN attempts a ON a.occurrence_id=o.id
+            LEFT JOIN notification_claims cl ON cl.occurrence_id=o.id
+            WHERE NOT (o.id=ANY($1))
+          """,
+          [prior]
+        ).rows
 
       %{
+        upgraded_occurrences: length(prior),
         phase: phase,
         calibration: calibration,
         recovery_ms: elapsed,
