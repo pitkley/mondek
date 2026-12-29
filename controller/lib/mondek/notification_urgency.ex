@@ -11,6 +11,28 @@ defmodule Mondek.NotificationUrgency do
   @health ~w(warn crit)
   @levels ~w(unspecified routine immediate)
 
+  # Unmarked legacy definitions may have arbitrary fields with these names.
+  # Keep the parameter schema and other outputs out of captured evidence.
+  defmacro declarations(definition, key) do
+    quote do
+      fragment(
+        """
+        CASE WHEN ?->'urgency_admitted' = 'true'::jsonb THEN
+          jsonb_build_object(
+            'check', coalesce(?->'urgency', '{}'::jsonb),
+            'output', coalesce((SELECT output->'urgency'
+              FROM jsonb_array_elements(?->'outputs') AS output
+              WHERE output->>'key' = ?), '{}'::jsonb))
+        ELSE '{}'::jsonb END
+        """,
+        unquote(definition),
+        unquote(definition),
+        unquote(definition),
+        unquote(key)
+      )
+    end
+  end
+
   @doc "Validate version 1 and index the winning overrides, independent of sample inventory."
   def compile!(%{"version" => 1} = project) do
     keys!(project, ~w(version defaults overrides loss_overrides))
