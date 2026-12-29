@@ -6,6 +6,8 @@ Open `/api/docs` for the operation viewer or download `/api/v1/openapi.json`. Th
 
 ## Investigate monitoring
 
+In notification delivery event details, `destinations[].messages[].attempts[].via` identifies the individual attempt. Values include `native` for the ordinary attempt path, `case` for a correlation batch and `burst` for a Routine summary. One message can have a summary attempt followed by an individual retry.
+
 When an internal [comparison policy](NOTIFICATION-COMPARISON.md) was installed at capture, `delivery_events[].comparison` shows the original choice and latest evaluation in the operator UI and API. Open **Routing comparison** on a result, incident, notification or case batch member. Its recipient groups count facts that share the same choice and result. Up to eight groups appear per recipient, with `more_groups` set when others are omitted. Each route's destinations are intended IDs. Only the event's delivery totals and destination histories reflect actual receipts.
 
 A pending comparison has no evaluation time. Native recovery and flap outcomes can have a null choice. A historical evaluation may predate stored choices. An access change can leave an original choice visible to operators with a blocked result. Do not copy this operator evidence into receiver messages.

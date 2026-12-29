@@ -242,6 +242,15 @@ defmodule Mondek.NotificationDelivery do
   # its bytes or admit a singleton through the group delivery API.
   @doc false
   def oversized_singleton?(row, bytes, limit) do
+    with {:ok, %{"count" => 1} = doc} <- Jason.decode(bytes),
+         true <- valid_burst?(doc, row.id, 1) do
+      singleton_overflow?(row, bytes, limit)
+    else
+      _ -> false
+    end
+  end
+
+  defp singleton_overflow?(row, bytes, limit) do
     byte_size(bytes) > limit or
       case encode_projection(row, bytes) do
         {:error, :projection_too_large} ->
@@ -265,7 +274,7 @@ defmodule Mondek.NotificationDelivery do
          {:ok, %{"kind" => kind, "members" => members, "count" => count} = doc} <-
            Jason.decode(bytes),
          true <-
-           valid_burst?(doc, row.id) or
+           valid_burst?(doc, row.id, 2) or
              (kind in ~w(exact_case interruptions) and is_list(members) and
                 ((count in 2..100 and length(members) == count) or
                    (kind == "interruptions" and is_integer(count) and count > 0 and
@@ -285,9 +294,10 @@ defmodule Mondek.NotificationDelivery do
            "count" => n,
            "direction" => direction
          },
-         id
+         id,
+         minimum
        )
-       when n in 2..100 and length(members) == n and
+       when is_integer(n) and n >= minimum and n <= 100 and length(members) == n and
               direction in ~w(failure measured_recovery withdrawal closure) do
     Enum.all?(members, fn
       %{
@@ -312,7 +322,7 @@ defmodule Mondek.NotificationDelivery do
     end)
   end
 
-  defp valid_burst?(_, _), do: false
+  defp valid_burst?(_, _, _), do: false
 
   def deliver_projection(row, bytes) do
     with {:ok, encoded} <- render_projection(row, bytes), do: deliver_named(encoded)

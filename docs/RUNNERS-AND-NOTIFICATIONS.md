@@ -22,7 +22,7 @@ Manual retry requires a reason and reuses the original immutable notification an
 
 ### Routine summary delivery
 
-During the batching preview, open the notification panel or full page to inspect each attempt. **Routine summary** means the attempt was included in a shared call. Event history identifies these attempts with `via: "burst"`. A later individual retry has its own result. An accepted response without a recorded HTTP status is shown as **Accepted**.
+During the batching preview, open the notification panel or full page to inspect each attempt. **Routine summary** means the attempt was included in a shared call. Event history identifies these attempts with `via: "burst"`. A later individual retry has its own result. A webhook acceptance without a recorded HTTP status is shown as **Accepted**. Email attempts identify the SMTP relay.
 
 A **Batching warning** means that even a summary containing only this message exceeded a size limit. Mondek selected individual delivery using the original job. Check the delivery status for the outcome. Ordinary single messages and successful splits do not trigger this warning. The warning stays on the message and sends no separate operator alert. Live batching remains disabled.
 

@@ -70,6 +70,13 @@ defmodule Mondek.NotificationBurstRenderTest do
   test "singleton measurement checks actual rendered sizes without allowing a one-member send" do
     bytes = fn padding -> Mondek.NotificationProjection.body(doc(1, padding, "failure")) end
     small = bytes.("")
+
+    refute NotificationDelivery.oversized_singleton?(
+             row(:teams),
+             Jason.encode!(doc(1, "", "failure") |> Map.put("members", [%{}])),
+             1
+           )
+
     refute NotificationDelivery.oversized_singleton?(row(:json), small, byte_size(small))
     assert NotificationDelivery.oversized_singleton?(row(:json), small, byte_size(small) - 1)
     assert NotificationDelivery.oversized_singleton?(row(:email), small, byte_size(small))
