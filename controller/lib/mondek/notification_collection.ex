@@ -285,7 +285,11 @@ defmodule Mondek.NotificationCollection do
 
     prepared = NotificationCollectionChecks.prepare(Enum.map(snapshot, &hd/1))
 
-    NotificationTransactions.transaction(:routine, fn ->
+    # Lifeline can rescue the collector alongside the sealed closers. Do
+    # not let this local recheck consume their three busy-owner retries.
+    incidents = MapSet.new(prepared.rows, &elem(&1, 1))
+
+    NotificationTransactions.transaction({:collect, incidents}, fn ->
       {selected, owners, deadline} = NotificationCollectionChecks.lock_subset!(prepared)
 
       if selected.rows == [] do
