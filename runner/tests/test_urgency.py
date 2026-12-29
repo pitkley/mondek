@@ -181,6 +181,45 @@ app=App(source_id="demo", environment=Environment("east"), checks=[probe])
                     )
                     self.assertEqual(restored, accepted)
 
+    def test_editing_one_declaration_revises_the_whole_source(self):
+        module = "urgency_siblings"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / f"{module}.py"
+            source = """
+from mondek_runner import App, Environment, Urgency, check
+@check(id="probe", expected_keys=("queue",))
+def probe(): pass
+@check(id="peer", expected_keys=("queue",))
+def peer(): pass
+app=App(source_id="demo", environment=Environment("prod"), checks=[probe,peer])
+"""
+            self.addCleanup(sys.modules.pop, module, None)
+            with (
+                patch.object(sys, "path", [str(root), *sys.path]),
+                patch.object(sys, "dont_write_bytecode", True),
+            ):
+                path.write_text(source)
+                first = create_snapshot(module + ":app", root / "bundles")
+                sys.modules.pop(module, None)
+                path.write_text(
+                    source.replace(
+                        'id="probe"', 'id="probe", urgency=Urgency(warn="routine")'
+                    )
+                )
+                second = create_snapshot(module + ":app", root / "bundles")
+
+            self.assertNotEqual(first["source_revision"], second["source_revision"])
+            before = {row["key"]: dict(row) for row in first["checks"]}
+            after = {row["key"]: dict(row) for row in second["checks"]}
+            for key in ("probe", "peer"):
+                self.assertNotEqual(
+                    before[key].pop("definition_revision"),
+                    after[key].pop("definition_revision"),
+                )
+            self.assertEqual(after["probe"].pop("urgency"), {"warn": "routine"})
+            self.assertEqual(before, after)
+
     def test_snapshot_identity_and_spool(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

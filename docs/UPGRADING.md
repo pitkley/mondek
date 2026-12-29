@@ -16,7 +16,19 @@ Migration `20270104010000` adds check preferences and an admission marker to ass
 
 Changing SDK versions can invalidate saved executable snapshots. If the controller refuses a replacement inventory, all checks for that source can stop and trigger monitoring loss. Preserve the runner journal and restore a compatible environment. Publishing inventory before control can reconcile a restored controller one generation behind. Larger gaps can still produce `invalid_generation` and require recovery of matching state.
 
-Remove declarations and confirm ordinary publication before reverting either component. Restore matching database and configuration backups for controller rollback. A source edit can change sibling generations and affect recovery or flapping. Prefer controller overrides for purely operational timing changes.
+Remove declarations and confirm ordinary publication before reverting either component. Restore matching database and configuration backups for controller rollback.
+
+### Choose where to change urgency
+
+Prefer a [controller override](NOTIFICATION-PROJECT.md) for a timing-only operational change. Applying an override leaves measurement generations and pending sustain timers intact.
+
+Editing even one SDK declaration changes the executable source revision. In the [two-check bundle test](../runner/tests/test_urgency.py) both checks received new definition revisions, including the unchanged sibling. Review all checks from that source before publishing.
+
+The [controller rollout tests](../controller/test/mondek/urgency_rollout_test.exs) exercise the effects of moving both checks from generation 1 to 2.
+
+- The first fresh sample starts a new rapid-flap sample window. The output can still be marked flapping. Pending sustain must qualify again under the new generation.
+- Publication alone leaves the incident and acknowledgement open. The next fresh OK from the changed configuration closes the old incident as `configuration_changed` and ends its acknowledgement, even during flapping.
+- A shared acknowledgement can remain active while another member is still failing. When both members recover under the changed configuration, the last closure ends the shared acknowledgement. While a new CRIT is still qualifying, the retained WARN keeps the urgency of the observation that qualified it.
 
 ## Routine notification work after 0.0.19
 
