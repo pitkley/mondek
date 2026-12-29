@@ -10,6 +10,14 @@ Consumer state adds an additive startup migration for bounded runtime entries, s
 
 The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATION.md) verifies upgrade from published 0.0.3 without resetting the database, exact retained evidence/configuration, restart persistence and authenticated state traffic through an owned HTTPS gateway.
 
+## Source urgency after 0.0.20
+
+Migration `20270104010000` adds check preferences and an admission marker to assignments. Existing assignments start unmarked. Upgrade controllers first and allow the [new runner endpoint](CONTROLLER-AUTH.md) at the gateway. Rename custom check or output metadata using the reserved `urgency` key. Upgrade runners without declarations, then verify inventory acceptance and fresh observations. Keep declarations out of deployed sources until the controller supports routing with them.
+
+Changing SDK versions can invalidate saved executable snapshots. If the controller refuses a replacement inventory, all checks for that source can stop and trigger monitoring loss. Preserve the runner journal and restore a compatible environment. Publishing inventory before control can reconcile a restored controller one generation behind. Larger gaps can still produce `invalid_generation` and require recovery of matching state.
+
+Remove declarations and confirm ordinary publication before reverting either component. Restore matching database and configuration backups for controller rollback. A source edit can change sibling generations and affect recovery or flapping. Prefer controller overrides for purely operational timing changes.
+
 ## Routine notification work after 0.0.19
 
 Back up PostgreSQL and the corresponding destination configuration and stop all old controllers and workers first. Packaged startup runs migrations `20261228010000` and `20261229010000` before workers start. They add the collection tables, indexes and exclusive claims for existing reservations, current started attempts and pending individual or group receipts. Allow for scans of delivery history and active jobs. Monitoring loss keeps its own admission mechanism. Existing messages keep their job and delivery history and do not enter new collection windows.
