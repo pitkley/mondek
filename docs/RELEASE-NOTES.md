@@ -1,13 +1,15 @@
-# Mondek 0.0.19
+# Mondek 0.0.20
 
-Controller and SDK versions are both `0.0.19`, with Git tag `v0.0.19` and controller image tag `0.0.19`. Run matching controller and SDK versions. Upgrading preserves your current notification selection.
+Controller and SDK versions are both `0.0.20`, with Git tag `v0.0.20` and controller image tag `0.0.20`. Run matching controller and SDK versions. Upgrading alone leaves timed batching off.
 
-## Route notifications by recipient and urgency
+## Batch Routine notifications by host
 
-Use a [notification project](NOTIFICATION-PROJECT.md) to grant recipients access to specific outputs and choose destinations by urgency. A CRIT can go to a Routine inbox while another CRIT calls an Immediate receiver. Preview against current inventory and review missing destinations, exclusions and pending work. [Applying the reviewed project](NOTIFICATION-CUTOVER.md) through the operator API activates routing without an additional deployment setting.
+A server restart can now produce one summary for several failing services. [Map targets to a host and choose a collection window](NOTIFICATION-PROJECT.md#routine-batching) on a Routine health route. Preview and apply the project through the operator API. Each recipient and destination receives only the messages it is authorized to see. Immediate alerts bypass the window. Failures and recoveries are collected separately.
 
-Immediate notifications have reserved delivery capacity. A large monitoring outage can send an initial page followed by a summary. Routine monitoring interruptions are grouped per authorized recipient and destination. The controller now checks monitoring loss one runner at a time to reduce delays for other runners. See the [capacity measurements and limits](NOTIFICATION-CAPACITY.md#outages-with-the-periodic-loss-sweep).
+Check receiver compatibility before enabling summaries. Custom webhook templates continue to receive individual messages. Notification history shows collection delays and individual fallbacks. After a crash or sustained contention, messages can go out individually within existing delivery limits.
 
-## Upgrading from 0.0.18
+[Removing batching](NOTIFICATION-CUTOVER.md#turn-routine-batching-on-or-off) lets waiting windows drain. Avoid unrelated routing edits during a widespread outage because recoveries for incidents opened under an earlier revision can arrive individually.
 
-Back up PostgreSQL, runner state and the matching destination configuration. Stop older controllers and workers before starting one upgraded controller. Allow time for the [schema and index changes](UPGRADING.md#notification-comparison-after-0018). Verify health and outstanding deliveries before changing routing. Keep prior receivers available for recoveries. To return to installation-wide delivery, review and remove the project. Downgrading the controller requires the matching backup.
+## Upgrading from 0.0.19
+
+Back up PostgreSQL, runner state and the matching destination configuration. Stop old controllers and workers and [check pending receipts](UPGRADING.md#check-a-stopped-0019-database) before starting the new controller. Resolve any findings before migrating. Allow time for [delivery history scans and schema changes](UPGRADING.md#routine-collection-after-0019). Verify health and outstanding deliveries before changing routing. A binary rollback requires the matching backup. Reconcile deliveries since the backup before resuming notifications.
