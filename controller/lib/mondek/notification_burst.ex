@@ -65,7 +65,7 @@ defmodule Mondek.NotificationBurst do
 
         # Count only this execution's retry backoff and failed acquisition.
         # Neither receiver queue time nor message preparation is contention.
-        case acquisition(key, fn ->
+        case acquisition(snapshot, fn ->
                started = System.monotonic_time(:microsecond)
                Process.put({__MODULE__, :acquisition}, started)
                freeze(snapshot)
@@ -86,8 +86,15 @@ defmodule Mondek.NotificationBurst do
 
   # Emit after rollback or commit, outside the lock budget. Only outcome is
   # a metric label. The window key is for correlating retries in diagnostics.
-  defp acquisition(key, fun) do
-    result = transact(fun, :server_cancel)
+  defp acquisition(%{key: key, execution: job, prepared: prepared}, fun) do
+    # Lifeline can release both destination closers together on a cold pool.
+    # Queue overlapping retries before checkout, never over transport.
+    class =
+      if job.attempt > 1,
+        do: {:rescue, MapSet.new(prepared.rows, &elem(&1, 1))},
+        else: :routine
+
+    result = transact(fun, :server_cancel, class)
 
     outcome =
       case result do
@@ -112,8 +119,8 @@ defmodule Mondek.NotificationBurst do
     })
   end
 
-  defp transact(fun, cancel_reason \\ :budget) do
-    NotificationTransactions.transaction(:routine, fun)
+  defp transact(fun, cancel_reason \\ :budget, class \\ :routine) do
+    NotificationTransactions.transaction(class, fun)
   rescue
     e in Postgrex.Error ->
       if e.postgres[:code] == :query_canceled,

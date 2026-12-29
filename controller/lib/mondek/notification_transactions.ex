@@ -34,7 +34,8 @@ defmodule Mondek.NotificationTransactions do
   # Legacy receipts have no timeout replay protocol.
   def transaction(fun), do: run(:routine, fun)
 
-  def transaction(class, fun) when class in [:routine, :immediate] do
+  def transaction(class, fun)
+      when class in [:routine, :immediate] or (is_tuple(class) and elem(class, 0) == :rescue) do
     run(class, fn ->
       Repo.query!("SET LOCAL lock_timeout = '60ms'")
       fun.()
@@ -109,7 +110,7 @@ defmodule Mondek.NotificationTransactions do
     })
   end
 
-  defp routine(state), do: Enum.count(state.active, fn {_, class} -> class == :routine end)
+  defp routine(state), do: Enum.count(state.active, fn {_, class} -> class != :immediate end)
 
   defp grant(state) when map_size(state.active) >= state.limit, do: state
 
@@ -117,7 +118,22 @@ defmodule Mondek.NotificationTransactions do
     reserved = state.reserve and state.limit > 1 and routine(state) >= state.limit - 1
 
     next =
-      if reserved, do: List.keyfind(state.waiting, :immediate, 2), else: List.first(state.waiting)
+      Enum.find(state.waiting, fn
+        {_, _, :immediate} ->
+          true
+
+        _ when reserved ->
+          false
+
+        {_, _, {:rescue, incidents}} ->
+          Enum.all?(state.active, fn
+            {_, {:rescue, held}} -> MapSet.disjoint?(held, incidents)
+            _ -> true
+          end)
+
+        _ ->
+          true
+      end)
 
     case next do
       nil ->
