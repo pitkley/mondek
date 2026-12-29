@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationProvider do
   @moduledoc """
-  Offline version 1 notification decision boundary. Only the encoded request
+  Version 1 notification decision boundary. Only the encoded request
   may leave the controller. Reviews, permissions and reply bindings are private.
   """
   alias Mondek.NotificationProviderFacts
@@ -81,9 +81,20 @@ defmodule Mondek.NotificationProvider do
     %{permission: {:menu, stamp}, outcomes: outcomes, audiences: audiences, reasons: reasons}
   end
 
-  @doc "Return encoded JSON and a separate local binding. Time is supplied by the offline caller."
-  def prepare(menu, profile, permissions, evidence, now, deadline) do
+  @doc "Return encoded JSON and a separate local binding. Use the same absolute omission ends at disclosure and commit."
+  def prepare(menu, profile, permissions, evidence, now, deadline, opts \\ []) do
     require_valid(DateTime.diff(deadline, now, :microsecond) in 1..2_000_000)
+    eligible = Keyword.get(opts, :eligible, now)
+
+    until_at = fn seconds ->
+      at = DateTime.add(eligible, seconds)
+
+      case opts[:ceiling] do
+        nil -> at
+        cap -> Enum.min([at, cap], DateTime)
+      end
+    end
+
     review = review(menu, profile)
 
     allowed =
@@ -97,13 +108,14 @@ defmodule Mondek.NotificationProvider do
       Enum.reduce(review.outcomes, deadline, fn option, limit ->
         Enum.reduce(option.omit, limit, fn
           %{until: seconds}, limit when is_integer(seconds) ->
-            Enum.min([limit, DateTime.add(now, seconds)], DateTime)
+            Enum.min([limit, until_at.(seconds)], DateTime)
 
           _, limit ->
             limit
         end)
       end)
 
+    require_valid(DateTime.before?(now, deadline))
     facts = NotificationProviderFacts.project!(menu, profile.context, allowed, evidence, deadline)
     id = Ecto.UUID.generate()
     choices = ["fallback" | Enum.map(menu.alternatives, & &1.id)]
@@ -116,7 +128,7 @@ defmodule Mondek.NotificationProvider do
             until =
               case o.until do
                 :material_change -> "material_change"
-                seconds -> DateTime.add(now, seconds) |> DateTime.to_iso8601()
+                seconds -> until_at.(seconds) |> DateTime.to_iso8601()
               end
 
             %{action: o.action, until: until}

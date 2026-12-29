@@ -171,7 +171,8 @@ defmodule Mondek.NotificationPartitions do
 
   # Option IDs and list ordering are local to the authoring group. Where
   # effects agree, use the critical group's labels for the single decision.
-  defp effects(menu) do
+  @doc false
+  def effects(menu) do
     alternatives =
       for option <- menu.alternatives do
         {Enum.sort(option.sends), Enum.sort(option.omissions)}

@@ -874,3 +874,37 @@ The reproduced plan could explain the slower scanner pages in series 1. We did n
 In the ordinary profile after the lookup, 20 single-incident overlaps had admission p95 178.3 ms and maximum 201.4 ms with assignment query p95 48.5 ms. Seven ten-incident overlaps had maximum admission 173.1 ms and maximum assignment query 74.5 ms. Three ordinary mass waves drained in 1.653 / 1.246 / 0.836 s with 14 / 12 / 9 reports and zero errors. Their admission p95 and maxima were 282.7 / 167.2 / 41.5 ms. The first wave also exceeded the supplemental 250 ms ceiling. These are regression samples outside the earlier qualification series.
 
 The first follow-up wave also missed the minimum of nine reports per second with 14 reports in 1.653 s (8.5/s). We started `mondek check` after the profile finished. Review and documentation work overlapped the profile on a shared machine. Use an otherwise idle host for the next diagnosis.
+
+### Internal dispatch under staging saturation
+
+Run the [standalone dispatch profile](../controller/profiles/notification_dispatch_test.exs) from the controller with the same isolated PostgreSQL test environment as above. Run `MONDEK_DISPATCH_WAVES=13 mix test profiles/notification_dispatch_test.exs --seed 0` in three fresh VMs. The profile uses the ordinary 12-connection pool. Initial runs with Sandbox auto-ownership stalled after five HTTP calls because long-lived workers kept their database checkouts. Those runs could not establish the required starting population.
+
+Each wave seeds 50 independent owners and aligns eligibility immediately before supervisor startup. Three blocking Oban jobs occupy both Routine slots and the Immediate slot through fallback. Eight provider calls stall, 32 wait and ten excess choices fall back before expiry. The test checks those populations before expiry and the 50 durable sends afterwards. The clock starts just before asking PostgreSQL to align deadlines, so the estimate includes query round-trip overhead. A separate reader observes committed outcomes every two milliseconds plus query time. Each DISPATCH record separates started and queued samples. The test checks nearest-rank p95 at most 250 ms and maximum at most 500 ms per wave for each population.
+
+At `789f34f` all 39 waves passed, including all 390 capacity refusals. Each series measured 104 started and 416 queued expiries. Values are nearest-rank p50 / p95 / maximum in milliseconds over each series.
+
+| Series | Started | Queued |
+| --- | --- | --- |
+| 1 | 29.7 / 37.0 / 39.2 | 119.7 / 177.2 / 203.8 |
+| 2 | 30.3 / 37.3 / 40.2 | 115.6 / 177.6 / 210.2 |
+| 3 | 29.4 / 39.5 / 39.5 | 120.4 / 207.5 / 239.3 |
+
+These measurements cover the internal timeout path. They do not qualify live deployment. Repeat with the shipping configuration and include early responses, process restarts, competing ingestion, delivery and receiver timing before rollout.
+
+The repeat at `f9558de` passed 37 of 39 waves. Queued p95 reached 317.0 ms in series 1 wave 1 and 330.1 ms in series 1 wave 4. Both missed the 250 ms gate. All maxima remained under 500 ms. The series aggregates below use the same units and ranks as above.
+
+| Series | Started | Queued |
+| --- | --- | --- |
+| 1 | 31.6 / 145.9 / 145.9 | 116.6 / 276.7 / 330.1 |
+| 2 | 29.0 / 36.2 / 38.5 | 110.9 / 158.8 / 201.8 |
+| 3 | 29.9 / 38.0 / 41.8 | 113.2 / 167.9 / 207.0 |
+
+At `9296f0f` the deadline worker restores the frozen baseline under the native owner and selection locks. Staging and admission still check live permissions. During active expiry the worker checks for free slots every 5 ms and skips the query when full. With the same pool, populations and thresholds, all 39 waves passed. Worst single-wave p95 was 86.4 ms for started requests and 149.1 ms for queued requests. All 390 excess choices fell back before expiry.
+
+| Series | Started | Queued |
+| --- | --- | --- |
+| 1 | 31.6 / 33.7 / 37.1 | 62.9 / 85.6 / 97.4 |
+| 2 | 28.1 / 33.8 / 33.8 | 58.8 / 80.1 / 84.0 |
+| 3 | 28.6 / 59.6 / 86.4 | 61.2 / 130.3 / 149.1 |
+
+This closes only the internal timeout measurement. Include contended owner locks and independent due work in the live capacity tests.

@@ -1,0 +1,169 @@
+# Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
+# SPDX-License-Identifier: Apache-2.0
+defmodule Mondek.NotificationDispatcher do
+  @moduledoc """
+  Internal, explicitly started dispatch capacity. One instance per controller.
+  PostgreSQL owns the waiting queue. Neither lane uses a staging or Oban slot.
+  """
+  use Supervisor
+  alias Mondek.NotificationDispatcher.Lane
+
+  def start_link(opts), do: Supervisor.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @impl true
+  def init(opts) do
+    source = Keyword.fetch!(opts, :source)
+    active = Keyword.get(opts, :active, 8)
+    waiting = Keyword.get(opts, :waiting, 32)
+    true = is_reference(source) and active in 1..8 and waiting in 0..32
+
+    Supervisor.init(
+      [
+        Supervisor.child_spec({Lane, {:deadline, nil, 8, 0}}, id: :deadline),
+        Supervisor.child_spec({Lane, {:dispatch, source, active, waiting}}, id: :dispatch)
+      ],
+      strategy: :one_for_one
+    )
+  end
+
+  defmodule Lane do
+    @moduledoc false
+    use GenServer
+    alias Mondek.{NotificationDispatch, Repo}
+    require Repo
+
+    def start_link(args), do: GenServer.start_link(__MODULE__, args)
+    @impl true
+    def init({mode, source, limit, queue}) do
+      {:ok, tasks} = Task.Supervisor.start_link()
+      send(self(), :scan)
+
+      {:ok,
+       %{
+         mode: mode,
+         source: source,
+         limit: limit,
+         queue: queue,
+         running: %{},
+         tasks: tasks,
+         retry: %{}
+       }}
+    end
+
+    @impl true
+    def handle_info(:scan, state) do
+      next = scan(state)
+      # Refill freed deadline slots promptly during a synchronized burst.
+      delay = if next.mode == :deadline and map_size(next.running) > 0, do: 5, else: 20
+      Process.send_after(self(), :scan, delay)
+      {:noreply, next}
+    end
+
+    def handle_info({:retry, id}, state),
+      do: {:noreply, %{state | retry: Map.delete(state.retry, id)}}
+
+    def handle_info({ref, result}, state) when is_reference(ref) do
+      Process.demonitor(ref, [:flush])
+      finished(state, ref, match?({:error, _}, result))
+    end
+
+    def handle_info({:DOWN, ref, :process, _, _}, state), do: finished(state, ref, true)
+
+    defp finished(state, ref, failed) do
+      {{_, id}, running} = Map.pop!(state.running, ref)
+      if failed, do: Process.send_after(self(), {:retry, id}, 250)
+      retry = if failed, do: Map.put(state.retry, id, true), else: state.retry
+      {:noreply, %{state | running: running, retry: retry}}
+    end
+
+    defp scan(state) do
+      jobs = jobs(state)
+
+      Enum.reduce(jobs, state, fn {kind, id}, acc ->
+        source = state.source
+
+        task =
+          Task.Supervisor.async_nolink(acc.tasks, fn ->
+            case kind do
+              :dispatch -> NotificationDispatch.run(id, source)
+              :deadline -> NotificationDispatch.release(id, "timeout", :due)
+              :overflow -> NotificationDispatch.release(id, "saturated", :waiting)
+              :removed -> NotificationDispatch.release(id, "removed", :removed)
+            end
+          end)
+
+        put_in(acc.running[task.ref], {kind, id})
+      end)
+    rescue
+      _ in [DBConnection.ConnectionError, Postgrex.Error] -> state
+    end
+
+    defp jobs(%{mode: :deadline, running: busy, limit: limit}) when map_size(busy) == limit,
+      do: []
+
+    defp jobs(%{mode: :deadline, running: busy, limit: limit, retry: retry}) do
+      ids = Enum.map(Map.values(busy), &elem(&1, 1))
+
+      rows =
+        Repo.cached_query!(
+          """
+          SELECT id FROM notification_selections WHERE outcome IS NULL
+            AND deadline<=statement_timestamp() AND NOT (id=ANY($1::bigint[]))
+          ORDER BY deadline,id LIMIT $2
+          """,
+          [ids ++ Map.keys(retry), limit - length(ids)]
+        ).rows
+
+      for [id] <- rows, do: {:deadline, id}
+    end
+
+    defp jobs(%{running: busy, limit: limit, queue: queue, source: source, retry: retry}) do
+      jobs = Map.values(busy)
+      ids = Enum.map(jobs, &elem(&1, 1)) ++ Map.keys(retry)
+      free = limit - Enum.count(jobs, &match?({:dispatch, _}, &1))
+      releases = 8 - Enum.count(jobs, fn {kind, _} -> kind != :dispatch end)
+
+      releasing = for {kind, id} <- jobs, kind != :dispatch, do: id
+
+      if version = NotificationDispatch.revision(source) do
+        obsolete =
+          Repo.cached_query!(
+            """
+            SELECT id FROM notification_selections WHERE outcome IS NULL AND started_at IS NOT NULL
+              AND provider_revision IS DISTINCT FROM $1 AND NOT (id=ANY($2::bigint[]))
+            ORDER BY deadline,id LIMIT $3
+            """,
+            [version, releasing ++ Map.keys(retry), releases]
+          ).rows
+
+        releases = releases - length(obsolete)
+
+        rows =
+          Repo.cached_query!(
+            """
+            SELECT id FROM notification_selections WHERE outcome IS NULL AND started_at IS NULL
+              AND deadline>statement_timestamp() AND NOT (id=ANY($1::bigint[]))
+            ORDER BY deadline,id LIMIT $2
+            """,
+            [ids, free + queue + releases]
+          ).rows
+
+        for([id] <- obsolete, do: {:removed, id}) ++
+          for([id] <- Enum.take(rows, free), do: {:dispatch, id}) ++
+          for [id] <- Enum.drop(rows, free + queue), do: {:overflow, id}
+      else
+        rows =
+          Repo.cached_query!(
+            """
+            SELECT id FROM notification_selections WHERE outcome IS NULL
+              AND NOT (id=ANY($1::bigint[]))
+            ORDER BY deadline,id LIMIT $2
+            """,
+            [releasing ++ Map.keys(retry), releases]
+          ).rows
+
+        for [id] <- rows, do: {:removed, id}
+      end
+    end
+  end
+end

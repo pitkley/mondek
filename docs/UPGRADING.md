@@ -12,6 +12,10 @@ The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATIO
 
 ## Output context after 0.0.21
 
+Startup migration `20270107010000` adds empty choice scopes, selections, event claims and send records. It leaves existing notification work unchanged. Only internal fixtures reserve choices. Installed policies still use deterministic delivery and cannot enable provider calls.
+
+Startup migration `20270107020000` adds nullable request identity, provider revision, timing and outcome metadata with indexes for internal choice dispatch. There is no backfill or new provider setting. Existing installations do not start a dispatcher.
+
 Back up PostgreSQL and each stopped runner state directory together before upgrading. Controller startup migration `20270105010000` adds an assignment admission marker, initially false. Existing raw fields do not authorize context. Upgrade controllers and [gateway routes](CONTROLLER-AUTH.md) first, then runners, then enable [output declarations](../runner/README.md#optional-output-context). No provider calls or notification changes are enabled.
 
 Controller startup migrations `20270106010000` and `20270106020000` add empty current evidence, transition history and reassessment tables. No historical observations are replayed. Only new current measurements establish evidence. Stop older writers before enabling context so every measurement follows the same expiry rules.

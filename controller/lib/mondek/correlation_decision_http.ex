@@ -5,7 +5,7 @@ defmodule Mondek.CorrelationDecisionHTTP do
   @header_limit 16_384
   @body_limit 8192
 
-  def post(uri, token, id, body, timeout) do
+  def post(uri, token, id, body, timeout, limit \\ @body_limit, permit \\ fn -> true end) do
     deadline = System.monotonic_time(:millisecond) + timeout
     transport = if uri.scheme == "https", do: :ssl, else: :gen_tcp
 
@@ -23,12 +23,13 @@ defmodule Mondek.CorrelationDecisionHTTP do
     case transport.connect(String.to_charlist(uri.host), uri.port, options, left(deadline)) do
       {:ok, socket} ->
         try do
+          true = permit.()
           set_options(transport, socket, send_timeout: left(deadline))
           :ok = transport.send(socket, request(uri, token, id, body))
           {status_line, budget} = read_line(transport, socket, deadline, @header_limit)
 
           case Regex.run(~r/\AHTTP\/1\.[01] ([1-5][0-9]{2})(?: [^\r\n]*)?\z/, status_line) do
-            [_, "200"] -> read_response(transport, socket, deadline, budget)
+            [_, "200"] -> read_response(transport, socket, deadline, budget, limit)
             [_, code] when code in ["408", "425", "429"] -> {:error, :retryable}
             [_, "5" <> _] -> {:error, :retryable}
             _ -> {:error, :invalid}
@@ -78,7 +79,7 @@ defmodule Mondek.CorrelationDecisionHTTP do
     ]
   end
 
-  defp read_response(transport, socket, deadline, budget) do
+  defp read_response(transport, socket, deadline, budget, limit) do
     headers = headers(transport, socket, deadline, budget, %{})
     size = Map.get(headers, "content-length", "")
 
@@ -95,7 +96,7 @@ defmodule Mondek.CorrelationDecisionHTTP do
            do: throw(:invalid)
 
     size = String.to_integer(size)
-    unless size in 1..@body_limit, do: throw(:invalid)
+    unless size in 1..limit, do: throw(:invalid)
     set_options(transport, socket, packet: :raw)
 
     case transport.recv(socket, size, left(deadline)) do

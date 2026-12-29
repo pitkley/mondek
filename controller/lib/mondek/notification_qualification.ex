@@ -94,6 +94,19 @@ defmodule Mondek.NotificationQualification do
       Mondek.MonitoringQualification.stage_page(event_id, job_id, &transaction/4, &stage_locked/1)
 
   # The worker already read the immutable kind from decision work.
+  @doc false
+  def stage_choices(event, choices) do
+    transaction(event, nil, fn c ->
+      unless c.kind in ~w(individual condition) and c.project == c.active,
+        do: Repo.rollback(:ineligible)
+
+      stage_locked(Map.put(c, :choices, choices))
+    end)
+  end
+
+  @doc false
+  def with_choice(event, fun), do: transaction(event, nil, fun)
+
   def stage_individual(event_id), do: transaction(event_id, nil, &stage_locked/1)
 
   def stage(event_id),
@@ -693,11 +706,61 @@ defmodule Mondek.NotificationQualification do
         direct =
           if c.live and c.kind == "monitoring",
             do: Mondek.MonitoringQualification.reserve_page(c, candidates),
-            else: Enum.map(candidates, &reserve(c, &1))
+            else: stage_candidates(c, candidates)
 
         Enum.reject(closed ++ direct, &is_nil/1) |> Enum.uniq_by(& &1.id)
     end
   end
+
+  defp stage_candidates(%{kind: "monitoring"} = c, candidates),
+    do: Enum.map(candidates, &reserve(c, &1))
+
+  defp stage_candidates(_, []), do: []
+
+  defp stage_candidates(c, candidates) do
+    claims = Mondek.NotificationSelection.claims(c.id)
+
+    claims =
+      if choices = c[:choices] do
+        episode = owner_id(c)
+
+        existing =
+          Repo.all(
+            from n in NotificationObligation,
+              where:
+                n.owner_kind == ^c.kind and n.owner_id == ^episode and n.purpose == "failure",
+              order_by: n.id,
+              lock: "FOR UPDATE",
+              select: {n.destination_identity, n.evidence_key}
+          )
+
+        eligible =
+          Enum.reject(candidates, fn {p, _} ->
+            not Map.has_key?(claims, selection_key(p)) and
+              ({p["endpoint"], p["key"]} in existing or legacy_attempt?(c, p) or covered?(c, p))
+          end)
+
+        Mondek.NotificationStagingWorker.reserve_choices!(c, episode, eligible, choices)
+        Mondek.NotificationSelection.claims(c.id)
+      else
+        claims
+      end
+
+    for {p, _} = candidate <- candidates do
+      case Map.get(claims, selection_key(p)) do
+        nil ->
+          reserve(c, candidate)
+
+        :blocked ->
+          nil
+
+        selection ->
+          Mondek.NotificationSelection.stage!(selection, p, fn -> reserve(c, candidate) end)
+      end
+    end
+  end
+
+  defp selection_key(p), do: {p["fact"], p["recipient"], p["destination"]}
 
   # A cancelled denial can make more of the frozen event visible. Attach
   # those outputs under the same guards as admission. Replaying a previous
