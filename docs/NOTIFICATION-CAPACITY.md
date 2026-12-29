@@ -362,7 +362,7 @@ Each of the four test processes also logged a sandbox connection disconnect for 
 
 ### Routine window capacity rehearsal
 
-The [routed profile commands](ACCEPTANCE-COVERAGE.md) run in a fresh test database with a 12-connection pool, a named Oban instance, the notification scheduler and loopback HTTP. Each of 100 hosts has ten Routine WARN messages at a single destination. The fixture uses 1,000 distinct target mappings on one installation. It pins a test policy directly in the disposable database. Live policy apply remains disabled. The two Routine delivery slots at the destination are separate from its reserved Immediate slot and from the staging queue.
+The [routed profile commands](ACCEPTANCE-COVERAGE.md) run in a fresh test database with a 12-connection pool, a named Oban instance, the notification scheduler and loopback HTTP. Each of 100 hosts has ten Routine WARN messages at a single destination. The fixture uses 1,000 distinct target mappings on one installation. It pins a test policy directly in the disposable database. Live policy apply was disabled during this trial. The two Routine delivery slots at the destination are separate from its reserved Immediate slot and from the staging queue.
 
 #### Already staged backlog
 
@@ -584,7 +584,7 @@ The second two-destination trial also collected every message, with latest join 
 
 For a shared condition, ten uploads of ten failures grew the support set to 100 members. Median upload time was 252 ms for baseline, 247 ms for cache only and 256 ms for split staging. The largest stored evidence was 44,869 bytes in each run. These capture-only samples measure a growing payload and do not establish sustainable throughput. The corrected fixture declares the condition in inventory and checks all facts for the support set. Early trials with a stream-only declaration or a failed first-fact assertion are excluded.
 
-**Decision.** Keep live batching disabled. Get an independent review of the measurements before optimizing repeated staging reads and investigating frozen batch acquisition retries under delay. Repeat the delayed trial and the two-destination workload after any change. Keep the existing worker counts, collection allowance and live eligibility checks.
+**Decision at the time of this trial.** Keep live batching disabled. Get an independent review of the measurements before optimizing repeated staging reads and investigating frozen batch acquisition retries under delay. Repeat the delayed trial and the two-destination workload after any change. Keep the existing worker counts, collection allowance and live eligibility checks.
 
 #### Diagnosing admission retries
 
@@ -625,7 +625,7 @@ An earlier exploratory run with 731 µs added delay had 35 budget failures but s
 
 The first run still had 25 incomplete Routine staging jobs at inspection. The repeat recorded 54 outstanding at receipt. All 1,262 Routine jobs were complete after 1.58 additional seconds, with no additional calls observed. The first run's final job state remains unknown. Preserve the separate clocks for initial eligibility, delivery and later staging work.
 
-**Decision after review 11.** Admission caching restored batching during the short arrival test. The delayed backlog still exceeds the 30-second allowance and produces hundreds of individual calls. Keep live batching off. Repeat the full arrival, backlog, multiple destination and contention gates before rollout. Assess staging reads and repeat passes separately before considering a change to restart acceptance.
+**Historical decision after review 11.** Admission caching restored batching during the short arrival test. The delayed backlog still exceeds the 30-second allowance and produces hundreds of individual calls. Keep live batching off. Repeat the full arrival, backlog, multiple destination and contention gates before rollout. Assess staging reads and repeat passes separately before considering a change to restart acceptance.
 
 #### Immediate admission contention with two destinations
 
@@ -669,3 +669,9 @@ Three initial delayed trials measured 1.386–1.394 ms of added latency. They we
 | Two | 320 / 321, 318 / 320, 325 / 323 | 17 / 17, 17 / 18, 17 / 18 | 59.59 s | 1,100 / 105 s |
 
 The accepted restart limits still permit substantial individual traffic. Across the delayed dual trials, the longest observed close-to-admission and receipt-to-settlement times were 20.72 and 13.65 seconds. Retain these observations for recovery and discovery testing. Passing capacity alone does not enable live batching.
+
+## Reviewed activation spot check
+
+At `2fed20e`, a healthy backlog of 1,000 Routine messages routed to two destinations produced 200 summaries of ten members each. There were no missed joins, individual fallbacks or contention releases. The slower destination’s Immediate p95 was 173.6 ms against a 250 ms target. The profile installs policy directly. The [cutover guide](NOTIFICATION-CUTOVER.md#turn-routine-batching-on-or-off) covers the separate review and apply steps for live opt-in.
+
+A separate packaged rehearsal at `7bd4dc1` used the demo runner, production workers and a recording webhook through a loopback relay. HTTP preview and apply enabled a 12-second window for readiness and backlog on one host. The receiver recorded one two-member failure summary. A second preview and apply removed batching while both recoveries were waiting. They drained in one recovery summary and the next readiness failure arrived individually. All five occurrences reached delivered status. This was a one-off local rehearsal.
