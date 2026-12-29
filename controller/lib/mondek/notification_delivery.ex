@@ -238,6 +238,27 @@ defmodule Mondek.NotificationDelivery do
       else: {:error, :unsafe_projection}
   end
 
+  # Measure the complete one-member summary before checkout. Never return
+  # its bytes or admit a singleton through the group delivery API.
+  @doc false
+  def oversized_singleton?(row, bytes, limit) do
+    byte_size(bytes) > limit or
+      case encode_projection(row, bytes) do
+        {:error, :projection_too_large} ->
+          true
+
+        {:ok, encoded} ->
+          body =
+            get_in(encoded.payload, ["email", "message"]) ||
+              get_in(encoded.payload, ["webhook_delivery", "body"])
+
+          byte_size(body) > limit
+
+        _ ->
+          false
+      end
+  end
+
   @doc "The group admission checks each member and binds the complete envelope digest."
   def render_group(row, bytes) when is_binary(bytes) do
     with true <- byte_size(bytes) <= @max_projection,
@@ -330,9 +351,10 @@ defmodule Mondek.NotificationDelivery do
         template ->
           doc = document(row, address, bytes)
 
-          if doc["notification"]["event"] == "routine_burst" and
-               String.length(doc["notification"]["summary"]) > 4000 do
-            :overflow
+          if doc["notification"]["event"] == "routine_burst" do
+            if String.length(doc["notification"]["summary"]) > 4000,
+              do: :overflow,
+              else: Mondek.NotificationTemplate.render_bounded!(template, doc)
           else
             Mondek.NotificationTemplate.render!(template, doc)
           end
