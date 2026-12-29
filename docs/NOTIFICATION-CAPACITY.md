@@ -408,6 +408,19 @@ With that check enabled, post-acceptance recovery passed at 1.144 ms in 126.8 se
 
 Three standalone pre-admission runs passed with 600 µs requested per upstream chunk. Added median latency was 0.961, 0.916 and 1.051 ms respectively. Recovery took 127.3, 125.2 and 124.8 seconds. The first run preceded admission diagnostics. The next two each recorded three owner conflicts. The second also exhausted the admission budget once. Neither condition alone proves why the concurrent run degraded. An additional trial at 0.904 ms reached two repaired windows and 20 accepted attempts but failed during harness shutdown before final receiver verification. The standalone scheduler now stops before the repository. Keep the two-burst requirement and the 50 ms budget unchanged pending a rollout decision.
 
+During development, a concurrent run at 0.762 ms with retry coordination but without collector coordination recorded seven budget failures, one cancellation and three busy owners. One window froze and ten members went direct. All 20 attempts were accepted with no remaining claims, but the strict two-burst check failed. Collector overlap can explain owner conflicts. It does not explain the budget failures. Subsequent intermediate pre-admission runs passed at 1.004 and 0.829 ms with one and zero busy owners respectively. Post-acceptance recovery passed at 0.893 ms. A concurrent healthy two-destination backlog missed 335 of 2,000 joins and failed the page target. These overlapping runs are diagnostic only.
+
+At `abd1b43`, the following delayed runs ran serially after the healthy backlogs, without concurrent test suites. Each run delivered 20 messages in two calls, with no claims left and no contention releases. Added latency is the difference between cached relay and direct query medians. The final row settled existing receipts without a new admission.
+
+| Crash point | Added latency (ms) | Recovery (s) | Budget failures | Server cancellations | Busy owners |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before admission | 0.918 | 126.913 | 0 | 0 | 0 |
+| Before admission | 0.874 | 127.048 | 1 | 1 | 0 |
+| Before admission | 1.013 | 127.090 | 1 | 0 | 0 |
+| After acceptance | 1.063 | 129.005 | 0 | 0 | 0 |
+
+All three healthy two-destination backlogs formed 200 bursts each with zero missed joins, individual calls or contention releases across 6,000 messages. The slower destination's Immediate p95 was 147.703, 167.542 and 132.031 ms respectively. Busy owner counts were 2, 3 and 4. Budget failures were 0, 0 and 3. No server cancellations occurred. The host was on battery at the first run, with a one-minute load average of 5.25. These local runs meet the standalone thresholds. They do not establish that batching survives arbitrary concurrent load.
+
 A successful restart requires both original closers to complete on their second attempt, one ten-member burst per destination across both VMs, exact payloads, one accepted attempt and credit per occurrence, completion of all original member jobs and no remaining claims. These native tests do not cover packaged upgrades.
 
 #### Discovery with populated history
@@ -565,7 +578,15 @@ For a shared condition, ten uploads of ten failures grew the support set to 100 
 
 #### Diagnosing admission retries
 
+Within one controller, a closer on its second or later Oban attempt waits before database checkout for other retried admissions and collection rechecks on overlapping assignments. Later overlapping collectors also wait behind a queued retry. An ordinary snooze does not increment the attempt. Unrelated work and Immediate pages can pass. The permit ends before transport. Assignment locks still decide admission, including after an incident reopens.
+
+First attempts, direct Routine delivery, second calls, settlement and work on another controller can still compete for locks. Busy owners remain possible. Coordination does not extend the 50 ms admission budget.
+
 On a running controller, inspect `Mondek.NotificationTransactions.status().admission` in the release console. The counters are local to this process lifetime. Missing keys mean zero. Track changes over an interval. Repeated `budget` (local deadline) or `server_cancel` (PostgreSQL query cancellation, including statement timeout) with few `frozen` outcomes indicates admission pressure. Check `owner_busy` and `lock_timeout` separately. A `changed` result means the candidate set changed during validation. A `contention_release` records a committed release after contention and can follow a failed attempt. It can cover a single busy member or an entire window. These counters cover initial admission only and exclude second sends and settlement. The profile also reports distinct affected windows using the `[:mondek, :burst, :admission]` telemetry event. Aggregate its count by outcome only. Never use window identifiers as metric labels.
+
+[Routing health](NOTIFICATION-CUTOVER.md) counts the three newest committed deadline or cancellation timestamps per window across controllers. The newest three qualifying windows suffice to check the threshold of three events. The partial index lets the threshold check stop there. A separate existence check covers all windows with recent timeouts because a degraded window can be older than the newest three. Degradation records a committed release of one or more members and persists on the window. It does not prove which timeout caused a release. A stale generation or failed contention update can leave the durable count below the local counters.
+
+In a synthetic temporary table with 112,000 timeout windows and no degraded rows, PostgreSQL scanned three index entries for the threshold and filtered 11,990 recent rows for the release check. The combined query took 0.939 ms locally. Cost depends on recent volume and row width.
 
 #### Prepared statement comparison
 
@@ -598,7 +619,7 @@ The first run still had 25 incomplete Routine staging jobs at inspection. The re
 
 #### Immediate admission contention with two destinations
 
-Direct Immediate jobs retry one rolled-back lock timeout after 3–7 ms outside the connection and transaction permit. Each try selects the newest obligation version and runs all admission checks. Continued contention takes the existing snooze. Routine jobs, monitoring-loss jobs, transport and receipt processing do not use this retry.
+Direct Immediate jobs and Immediate monitoring-loss pages retry one rolled-back admission lock timeout after 3–7 ms outside the connection and transaction permit. Direct jobs select the newest obligation version again. Monitoring retries rebuild the group and recheck scoped acknowledgements, so a newly acknowledged gap can drop out before delivery. A second lock timeout takes the existing one-second snooze. Routine work, transport and receipt processing do not use this retry. A loopback test holds the loss owner across a successful HTTP response, verifies that the worker persists the receipt, then releases the lock and checks settlement without a second call.
 
 One local healthy dual backlog per build (1,000 messages per destination, ten per host) had zero misses and zero direct calls. Latest join changed from 25.94 s on `15088a8` to 23.10 s on `16954c1`. The builds used separate directories and fresh databases. Other local verification overlapped part of the baseline. This pair does not isolate a causal speedup.
 
