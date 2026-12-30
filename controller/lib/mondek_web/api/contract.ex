@@ -68,6 +68,9 @@ defmodule MondekWeb.API.Contract do
           notification_project_review_legacy_recovery: "reviewLegacyRecoveryNotificationProject",
           notification_project_resolve_legacy_recovery:
             "resolveLegacyRecoveryNotificationProject",
+          notification_decisions: "listNotificationDecisions",
+          review_send_now: "reviewNotificationSendNow",
+          send_now: "sendNotificationNow",
           notification_project_list_exhausted: "listExhaustedNotificationProject",
           notification_project_review_exhausted_destination:
             "reviewExhaustedDestinationNotificationProject",
@@ -411,6 +414,18 @@ defmodule MondekWeb.API.Contract do
 
       :notification_project_resolve_legacy_recovery ->
         MondekWeb.API.LegacyRecoverySchemas.request(:notification_project_resolve_legacy_recovery)
+
+      :notification_decisions ->
+        S.record(%{
+          filter: S.enum(Mondek.NotificationDecisions.filters()),
+          page: %{S.integer() | minimum: 1, maximum: 10000}
+        })
+
+      :review_send_now ->
+        S.record(%{omission: S.integer()}, [:omission])
+
+      :send_now ->
+        S.record(%{omission: S.integer(), review_token: S.string()}, [:omission, :review_token])
 
       :notification_project_list_exhausted ->
         MondekWeb.API.ExhaustedNotificationSchemas.request(:notification_project_list_exhausted)

@@ -54,16 +54,19 @@ defmodule Mondek.NotificationProjection do
         |> Enum.uniq()
         |> Enum.sort()
 
-      freeze(%{
-        "recipient" => recipient,
-        "fact_id" => id,
-        "purpose" => purpose,
-        "flap_event" => boundary["flap_event"],
-        "contributors" => contributors,
-        "health" => action["severity"] || fact["severity"],
-        "impacts" => impacts,
-        "urgency" => get_in(action, ["preference", "urgency"])
-      })
+      freeze(
+        %{
+          "recipient" => recipient,
+          "fact_id" => id,
+          "purpose" => purpose,
+          "flap_event" => boundary["flap_event"],
+          "contributors" => contributors,
+          "health" => action["severity"] || fact["severity"],
+          "impacts" => impacts,
+          "urgency" => get_in(action, ["preference", "urgency"])
+        }
+        |> Map.merge(Map.take(action, ["requested_urgency"]))
+      )
     else
       _ -> {:error, :unknown_provenance}
     end
@@ -141,10 +144,10 @@ defmodule Mondek.NotificationProjection do
       # More than one attempted fact can owe the same receiver one closure.
       # Take the representative fact ID from a currently visible attempt.
       visible =
-        for attempt <- attempts,
+        for {attempt, grant} <- origins(attempts, project),
             source <- attempt["contributors"],
             resolved_ids == :all or source["id"] in resolved_ids,
-            allowed?(source, project, recipient, restrictions),
+            allowed?(source, grant, recipient, restrictions),
             do: {attempt, source}
 
       case visible do
@@ -155,7 +158,7 @@ defmodule Mondek.NotificationProjection do
           sources = visible |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.sort_by(& &1["id"])
 
           freeze(%{
-            first
+            Map.delete(first, "requested_urgency")
             | "purpose" => purpose,
               "contributors" => sources,
               "impacts" => [],
@@ -168,6 +171,11 @@ defmodule Mondek.NotificationProjection do
       {:error, :unknown_provenance}
     end
   end
+
+  defp origins(attempts, {:origins, projects}) when length(attempts) == length(projects),
+    do: Enum.zip(attempts, projects)
+
+  defp origins(attempts, project), do: Enum.map(attempts, &{&1, project})
 
   defp allowed?(
          %{"id" => id, "selector" => selector},
@@ -205,6 +213,7 @@ defmodule Mondek.NotificationProjection do
 
     version =
       cond do
+        source["requested_urgency"] -> 4
         source["legacy_incident_id"] -> 3
         length(ids) > @excerpt -> 2
         true -> 1
@@ -275,6 +284,11 @@ defmodule Mondek.NotificationProjection do
       digest == hash(body(Map.delete(manifest, "manifest_sha256")))
   end
 
+  defp intact?(%{"version" => 4, "requested_urgency" => level, "manifest_sha256" => digest} = m) do
+    map_size(m) == 13 and level in ~w(immediate routine) and
+      digest == hash(body(Map.delete(m, "manifest_sha256")))
+  end
+
   defp intact?(_), do: false
 
   defp valid?(
@@ -340,6 +354,6 @@ defmodule Mondek.NotificationProjection do
 
     if manifest["version"] == 3,
       do: Map.put(payload, "incident", %{"id" => manifest["legacy_incident_id"]}),
-      else: payload
+      else: Map.merge(payload, Map.take(manifest, ["requested_urgency"]))
   end
 end

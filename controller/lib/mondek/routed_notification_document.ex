@@ -112,7 +112,17 @@ defmodule Mondek.RoutedNotificationDocument do
   defp describe(body) do
     summary =
       [
-        if(body["urgency"] in ~w(immediate routine), do: "Urgency: " <> body["urgency"]),
+        cond do
+          body["requested_urgency"] ->
+            String.capitalize(body["requested_urgency"]) <>
+              " requested · " <> String.capitalize(body["urgency"]) <> " selected"
+
+          body["urgency"] in ~w(immediate routine) ->
+            "Urgency: " <> body["urgency"]
+
+          true ->
+            nil
+        end,
         if(body["flap_event"], do: "Flapping: " <> body["flap_event"])
         | Enum.map(body["contributors"], &source/1)
       ]

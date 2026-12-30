@@ -663,6 +663,65 @@ defmodule MondekWeb.API.Schemas do
             :notification_project_resolve_legacy_recovery
           )
 
+        :notification_decisions ->
+          item =
+            record(%{
+              scope: integer(),
+              kind: string(),
+              episode: uuid(),
+              first_eligible: time(),
+              initial_health: string(),
+              deciding: boolean(),
+              generation: integer(),
+              outcome: nullable(string()),
+              result: nullable(string()),
+              deadline: time(),
+              recipient: string(),
+              destination: string(),
+              urgency: string(),
+              requested_urgency: string(),
+              omission: nullable(integer()),
+              due_at: time(),
+              authority_id: integer(),
+              rescued_at: time(),
+              actor: nullable(string()),
+              notification: nullable(uuid()),
+              delivery: nullable(string()),
+              status: string()
+            })
+
+          record(
+            %{
+              items: array(item),
+              more: boolean(),
+              diagnostics:
+                record(
+                  fields(
+                    "quota_fallbacks provider_failures saturated rescues waiting overdue",
+                    integer()
+                  )
+                )
+            },
+            [:items, :more, :diagnostics]
+          )
+
+        :review_send_now ->
+          record(
+            %{
+              episode: uuid(),
+              recipient: string(),
+              destination: string(),
+              urgency: string(),
+              due_at: time(),
+              maximum: integer(),
+              review_token: string()
+            },
+            ~w(episode recipient destination urgency due_at maximum review_token)a
+          )
+
+        :send_now ->
+          record(%{status: enum(~w(reserved due)), reserved: integer()}, [:status, :reserved])
+
         :notification_project_list_exhausted ->
           MondekWeb.API.ExhaustedNotificationSchemas.response(
             :notification_project_list_exhausted

@@ -189,7 +189,18 @@ defmodule Mondek.NotificationCollectionChecks do
 
     sources = evidence_for(events)
 
-    recipients = Enum.uniq(Enum.map(rows, & &1.projection["recipient"]))
+    recipients =
+      if Enum.any?(rows, & &1.projection["choice_id"]) do
+        prepared.projects
+        |> Map.values()
+        |> Enum.flat_map(fn {_, project} ->
+          if project, do: Map.keys(project.recipients), else: []
+        end)
+        |> Enum.uniq()
+      else
+        Enum.uniq(Enum.map(rows, & &1.projection["recipient"]))
+      end
+
     incident_ids = Enum.map(rows, & &1.incident_id)
 
     budget!(deadline)
@@ -249,7 +260,9 @@ defmodule Mondek.NotificationCollectionChecks do
       {pinned, project} = Map.fetch!(prepared.projects, p["revision"])
       {incident, stream} = Map.fetch!(incidents, o.incident_id)
       native = {stream, Map.fetch!(owners, incident.assignment_id)}
-      evidence = Map.fetch!(sources, p["event"])
+
+      {event, evidence, _} =
+        NotificationQualification.collection_evidence(native, o, Map.fetch!(sources, p["event"]))
 
       unless evidence["incident_id"] == incident.id and
                evidence["assignment_id"] == incident.assignment_id,
@@ -267,8 +280,11 @@ defmodule Mondek.NotificationCollectionChecks do
 
       available = available(pinned, current, endpoints)
 
-      NotificationQualification.collection_decision(%{
+      fields = %{
         row: o,
+        id: event,
+        current: current,
+        endpoints: endpoints,
         prepared_failure: get_in(prepared, [:failures, o.id]),
         burst_retry: retry?,
         kind: "individual",
@@ -286,7 +302,10 @@ defmodule Mondek.NotificationCollectionChecks do
           incident.status == "closed" or not is_nil(stream.retired_at) or
             not is_nil(elem(native, 1).retired_at),
         legacy_attempt: MapSet.member?(legacy, o.id)
-      })
+      }
+
+      fields = if event == p["event"], do: fields, else: Map.delete(fields, :legacy_attempt)
+      NotificationQualification.collection_decision(fields)
     end
   end
 

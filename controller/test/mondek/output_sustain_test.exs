@@ -715,6 +715,47 @@ defmodule Mondek.OutputSustainTest do
   end
 
   @tag :tmp_dir
+  test "a choice on the new failure cannot replace the earlier deferred boundary", %{tmp_dir: dir} do
+    on_exit(fn -> Mondek.NotificationTransactions.reserve(false) end)
+    project = deferred_project(dir)
+    assignment = defer_start()
+    id = Repo.one!(ResultStream).flap_delivery["deferred_event_id"]
+    project = put_in(project, ["routes", Access.at(0), "match", "urgency"], "routine")
+    install_policy(put_in(project, ["routes", Access.at(0), "destinations"], ["d"]), 1)
+    assert qualified_notices(assignment, 10) != []
+
+    [[event]] =
+      Repo.query!(
+        "SELECT event_id::text FROM notification_decision_work WHERE evidence#>>'{boundary,deferred_event_id}'=$1",
+        [id]
+      ).rows
+
+    omit = %{"recipient" => "ops", "destination" => "d", "disposition" => "until_change"}
+
+    group = %{
+      "id" => "network",
+      "routes" => ["primary"],
+      "selectable" => [],
+      "alternatives" => [%{"id" => "silent", "sends" => [], "omissions" => [omit]}]
+    }
+
+    assert {:ok, [boundary]} =
+             Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+
+    assert boundary.destination == "webhook:c"
+    assert boundary.projection["revision"] == 1
+    [[selection]] = Repo.query!("SELECT id FROM notification_selections").rows
+
+    assert {:ok, :ok} =
+             Repo.transaction(fn -> Mondek.NotificationSelection.choose!(selection, nil) end)
+
+    assert [
+             {"webhook:c", %{"kind" => "flapping_started", "flap_event" => "started"}},
+             {"webhook:d", %{"kind" => "firing", "flap_event" => "active"}}
+           ] = staged_boundary(id)
+  end
+
+  @tag :tmp_dir
   test "an unchanged failure keeps its deferred end only on the boundary route", %{tmp_dir: dir} do
     manifest = deferred_project(dir)
     assignment = defer_start()

@@ -73,6 +73,7 @@ Runner communication and operator workflows use the same experimental same-relea
 | POST | `/api/v1/maintenance/preview` | Retained; explicit DTO | `MaintenanceController.maintenance_preview` |
 | GET | `/api/v1/maintenance/seed/:assignment_id` | Retained; explicit DTO | `MaintenanceController.maintenance_seed` |
 | POST | `/api/v1/notification-project/apply` | Retained; explicit DTO | `NotificationsController.notification_project_apply` |
+| POST | `/api/v1/notification-project/decisions` | Retained; explicit DTO | `NotificationsController.notification_decisions` |
 | POST | `/api/v1/notification-project/deny` | Retained; explicit DTO | `NotificationsController.notification_project_deny` |
 | POST | `/api/v1/notification-project/list-exhausted` | Retained; explicit DTO | `ExhaustedNotificationsController.notification_project_list_exhausted` |
 | POST | `/api/v1/notification-project/preview` | Retained; explicit DTO | `NotificationsController.notification_project_preview` |
@@ -90,6 +91,8 @@ Runner communication and operator workflows use the same experimental same-relea
 | POST | `/api/v1/notification-project/review-removal` | Retained; explicit DTO | `NotificationsController.notification_project_review_removal` |
 | POST | `/api/v1/notification-project/review-replacement` | Retained; explicit DTO | `NotificationsController.notification_project_review_replacement` |
 | POST | `/api/v1/notification-project/review-restore` | Retained; explicit DTO | `NotificationsController.notification_project_review_restore` |
+| POST | `/api/v1/notification-project/review-send-now` | Retained; explicit DTO | `NotificationsController.review_send_now` |
+| POST | `/api/v1/notification-project/send-now` | Retained; explicit DTO | `NotificationsController.send_now` |
 | GET | `/api/v1/notifications` | Retained; explicit DTO | `NotificationsController.notifications` |
 | GET | `/api/v1/notifications/:id` | Retained; explicit DTO | `NotificationsController.notification` |
 | POST | `/api/v1/notifications/:id/retry` | Retained; explicit DTO | `NotificationsController.retry_notification` |

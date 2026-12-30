@@ -49,6 +49,8 @@ defmodule Mondek.NotificationEvidence do
     Mondek.ContextReassessment.pin!(kind, owner, evidence)
 
     if members do
+      Mondek.NotificationOmission.retire!(owner, evidence.facts, evidence.cycles)
+
       Repo.query!(
         """
         INSERT INTO notification_condition_heads(owner_id,event_id,cycles,members) VALUES ($1,$2,$3,$4)
@@ -95,7 +97,29 @@ defmodule Mondek.NotificationEvidence do
     # A hidden member can retain its own blocked work, but cannot extend
     # coverage to a different output that starts failing after a visible gap.
     prior = members
-    authorized = Enum.group_by(visible, &elem(&1, 0), &elem(&1, 1))
+
+    selected =
+      if retained == [] do
+        []
+      else
+        ordinary = MapSet.new(visible)
+        sources = Map.new(supporters, &{&1.id, &1.selector})
+
+        candidates =
+          for {recipient, id} = pair <- retained,
+              pair not in ordinary,
+              recipient not in Map.get(denied, "*", []),
+              recipient not in Map.get(
+                denied,
+                NotificationRestrictions.scope_key(id, sources[id]),
+                []
+              ),
+              do: pair
+
+        Mondek.NotificationChoiceDelivery.continuing(owner, revision, previous, candidates)
+      end
+
+    authorized = Enum.group_by(visible ++ selected, &elem(&1, 0), &elem(&1, 1))
     members = Enum.group_by(retained, &elem(&1, 0), &elem(&1, 1)) |> Map.merge(authorized)
 
     cycles =

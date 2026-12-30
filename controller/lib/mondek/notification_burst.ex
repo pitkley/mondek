@@ -307,7 +307,7 @@ defmodule Mondek.NotificationBurst do
             nil
         end
 
-      {:ok, _} ->
+      result when result == :requalify or elem(result, 0) == :ok ->
         {"direct", "projection_changed"}
 
       :held ->

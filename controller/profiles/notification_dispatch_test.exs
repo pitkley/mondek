@@ -39,6 +39,59 @@ defmodule NotificationDispatchProfile do
   end
 
   @moduletag :tmp_dir
+  test "eight simultaneous omission votes fall back under quota contention", %{tmp_dir: dir} do
+    c = ChoiceFixture.dispatch(dir)
+    ChoiceFixture.additional(7)
+
+    Repo.query!(
+      "UPDATE notification_selections SET eligible=now(),deadline=now()+interval '2 seconds'"
+    )
+
+    start_supervised!({NotificationDispatcher, source: c.source})
+
+    providers =
+      for _ <- 1..8 do
+        assert_receive {:request, pid, _, _}, 1500
+        pid
+      end
+
+    # Hold the same quota lock on a ninth connection through all commits.
+    # A worker waiting here would keep its native owner locked too.
+    assert {:ok, times} =
+             Repo.transaction(fn ->
+               Repo.query!("SELECT pg_advisory_xact_lock(774031,hashtext($1))", [
+                 Jason.encode!(["ops", "a"])
+               ])
+
+               start = System.monotonic_time(:microsecond)
+               for pid <- providers, do: send(pid, {:reply, 1})
+               observe_quota(start, %{})
+             end)
+
+    assert [[8]] = Repo.query!("SELECT count(*) FROM notification_choice_sends").rows
+    assert [[0]] = Repo.query!("SELECT count(*) FROM notification_omissions").rows
+    IO.puts("QUOTA " <> Jason.encode!(%{lag_ms: Map.values(times)}))
+    assert Enum.max(Map.values(times)) <= 250
+  end
+
+  defp observe_quota(start, seen) do
+    rows =
+      Repo.query!(
+        "SELECT id FROM notification_selections WHERE result='quota' AND outcome='fallback'"
+      ).rows
+
+    lag = (System.monotonic_time(:microsecond) - start) / 1000
+    assert lag < 3000
+    seen = Enum.reduce(rows, seen, fn [id], acc -> Map.put_new(acc, id, lag) end)
+
+    if map_size(seen) == 8 do
+      seen
+    else
+      Process.sleep(2)
+      observe_quota(start, seen)
+    end
+  end
+
   for wave <- 1..String.to_integer(System.get_env("MONDEK_DISPATCH_WAVES", "1")) do
     @tag wave: wave
     test "saturated staging wave #{wave}", %{tmp_dir: dir, wave: n} do

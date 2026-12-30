@@ -32,6 +32,15 @@ defmodule MondekWeb.IngressTest do
     %{port: port}
   end
 
+  test "notification decision inspection and rescue require operator access", %{port: port} do
+    for action <- ~w(decisions review-send-now send-now), surface <- [:runner, :policy, :mcp] do
+      assert request(port, "POST", "/api/v1/notification-project/" <> action, hop(surface), "{}") =~
+               "HTTP/1.1 403"
+    end
+
+    assert request(port, "GET", "/notifications/decisions") =~ "HTTP/1.1 401"
+  end
+
   test "the real listener gates HTTP evidence and the WebSocket handshake", %{port: port} do
     assert request(port, "GET", "/health") =~ "HTTP/1.1 200"
     assert request(port, "GET", "/assets/missing.css") =~ "HTTP/1.1 404"

@@ -208,14 +208,17 @@ defmodule Mondek.NotificationEvent do
           AND NOT EXISTS (SELECT FROM occurrences o WHERE o.projection IS NOT NULL AND o.projection->>'event'=e.id::text)
           AND NOT EXISTS (SELECT FROM notification_condition_heads h JOIN condition_incidents i ON i.id=h.owner_id
             WHERE h.event_id=e.id AND i.status='open')
-          AND NOT EXISTS (SELECT FROM (
-            SELECT kind,episode FROM notification_choice_scopes WHERE anchor=e.id
-            UNION ALL
-            SELECT s.kind,s.episode FROM notification_choice_claims c
-              JOIN notification_choice_scopes s ON s.id=c.scope_id WHERE c.event_id=e.id
-          ) s WHERE
-            ((s.kind='individual' AND EXISTS (SELECT FROM incidents i WHERE i.id=s.episode AND i.status='open'))
-            OR (s.kind='condition' AND EXISTS (SELECT FROM condition_incidents i WHERE i.id=s.episode AND i.status='open'))))
+          AND NOT EXISTS (SELECT FROM notification_choice_scopes s WHERE s.anchor=e.id)
+          AND NOT EXISTS (SELECT FROM notification_selections d WHERE d.event_id=e.id)
+          AND NOT EXISTS (SELECT FROM notification_choice_claims c
+            JOIN notification_choice_scopes s ON s.id=c.scope_id
+            JOIN notification_decision_work w ON w.event_id=c.event_id
+            WHERE c.event_id=e.id AND (
+              w.staging_job IS NOT NULL OR
+              (s.kind='individual' AND EXISTS (SELECT FROM incidents i WHERE i.id=s.episode
+                AND i.status='open' AND i.attention_revision::text=w.evidence->>'revision'))
+              OR (s.kind='condition' AND EXISTS (SELECT FROM condition_incidents i
+                WHERE i.id=s.episode AND i.status='open'))))
           AND NOT EXISTS (SELECT FROM context_reassessments r WHERE r.event_id=e.id AND
             ((r.kind='individual' AND EXISTS (SELECT FROM incidents i WHERE i.id=r.episode_id AND i.status='open'))
             OR (r.kind='condition' AND EXISTS (SELECT FROM condition_facts f

@@ -96,6 +96,7 @@ defmodule MondekWeb.Router do
       live "/incidents/health/:id/full", NextIncidentsLive, :health
       live "/incidents/loss/:id/full", NextIncidentsLive, :loss
       live "/notifications", NotificationsLive, :notifications
+      live "/notifications/decisions", NotificationDecisionsLive, :index
       live "/notifications/:id/full", NotificationsLive, :notification
       live "/notifications/:id", NotificationsLive, :notification
       live "/configuration/history", ConfigurationRepositoryLive, :index
@@ -196,6 +197,16 @@ defmodule MondekWeb.Router do
     post "/notification-project/resolve-legacy-recovery",
          API.V1.LegacyRecoveryController,
          :notification_project_resolve_legacy_recovery, log: false
+
+    post "/notification-project/decisions",
+         API.V1.NotificationsController,
+         :notification_decisions, log: false
+
+    post "/notification-project/review-send-now",
+         API.V1.NotificationsController,
+         :review_send_now, log: false
+
+    post "/notification-project/send-now", API.V1.NotificationsController, :send_now, log: false
 
     post "/notification-project/list-exhausted",
          API.V1.ExhaustedNotificationsController,
