@@ -68,6 +68,15 @@ defmodule Mondek.RetentionSweeper do
       condition_incidents: history_step(fn -> prune_conditions!(cutoff, limit) end),
       controls: history_step(fn -> prune_controls!(cutoff, limit) end),
       monitoring_incidents: history_step(fn -> MonitoringLoss.prune!(cutoff, limit) end),
+      notification_rescues:
+        history_step(fn ->
+          Repo.query!(
+            "DELETE FROM notification_rescues WHERE id IN (SELECT id FROM notification_rescues r WHERE inserted_at<$1 AND NOT EXISTS (SELECT FROM notification_omissions o WHERE o.id=r.omission_id) ORDER BY inserted_at,id LIMIT $2)",
+            [cutoff, limit]
+          ).num_rows
+        end),
+      notification_choices:
+        history_step(fn -> Mondek.NotificationOmission.prune!(cutoff, limit) end),
       notification_events: history_step(fn -> Mondek.NotificationEvent.prune!(cutoff, limit) end),
       observations: prune_observations(receipt_cutoff, cutoff, limit, policy.max_observations),
       maintenance_windows: history_step(fn -> prune_windows!(cutoff, limit) end),

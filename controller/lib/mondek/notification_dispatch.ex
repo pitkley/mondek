@@ -23,6 +23,30 @@ defmodule Mondek.NotificationDispatch do
   # Protected, unnamed in-memory configuration. Only the fixture owner can
   # publish a revision. The lock-time lookup never reads a file or calls a server.
   def new_source, do: :ets.new(__MODULE__, [:set, :protected])
+  # The fixture has one controller-wide source. Persist withdrawal on
+  # outstanding decisions so a restart or competing deadline worker cannot
+  # mistake it for a provider timeout during reassessment.
+  def publish(source, nil) do
+    :ets.insert(source, {:current, {Ecto.UUID.generate(), nil}})
+
+    {:ok, _} =
+      Repo.transaction(fn ->
+        # Wait for reservations already in progress, then take a fresh
+        # statement snapshot that includes their committed decisions.
+        Repo.cached_query!("SELECT pg_advisory_xact_lock(774032)", [])
+
+        Repo.cached_query!(
+          """
+          UPDATE notification_selections SET result='removed',deadline=least(deadline,clock_timestamp())
+          WHERE outcome IS NULL
+          """,
+          []
+        )
+      end)
+
+    true
+  end
+
   def publish(source, config), do: :ets.insert(source, {:current, {Ecto.UUID.generate(), config}})
 
   def run(id, source) do
@@ -39,7 +63,7 @@ defmodule Mondek.NotificationDispatch do
            end) do
       request(id, source, config, snapshot, body, binding, expires)
     else
-      _ -> release(id, "unavailable", :waiting)
+      _ -> release(id, if(revision(source), do: "unavailable", else: "removed"), :waiting)
     end
   end
 
@@ -111,12 +135,13 @@ defmodule Mondek.NotificationDispatch do
     [set] = NotificationPartitions.plan(c.revision, project, project, [input], c.available)
 
     menu =
-      Enum.find(set.decisions, fn m ->
+      Enum.find(Mondek.NotificationOmission.menus(set), fn m ->
         m.id == d.menu["id"] and d.menu["fact_ids"] -- m.fact_ids == [] and
           (m.fact_ids -- d.menu["fact_ids"]) -- m.covered_warning_ids == []
       end)
 
     current = menu
+    menu = Mondek.NotificationStagingWorker.pin(menu, config.groups)
     menu = NotificationSelection.remaining!(d.scope_id, menu)
     # The current event must still qualify every original contribution.
     # A join can confirm the same level but never expand the disclosure set.
@@ -263,8 +288,15 @@ defmodule Mondek.NotificationDispatch do
         end
       end)
     else
-      {:fallback, reason} -> release(id, to_string(reason), binding.id)
-      _ -> release(id, "unavailable", binding.id)
+      {:fallback, reason} ->
+        release(id, to_string(reason), binding.id)
+
+      _ ->
+        release(
+          id,
+          if(configuration(source) == {:ok, config}, do: "unavailable", else: "removed"),
+          binding.id
+        )
     end
   end
 

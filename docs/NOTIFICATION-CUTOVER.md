@@ -10,6 +10,12 @@
 4. Apply the reviewed revision. Observe recipient totals, separate recovery receipts, routing issues and degraded capacity on Notifications. Check delivery at the intended receivers. A successful admission precedes transport and a failed or ambiguous call can be repeated.
 5. Before removal, review the file selection that would resume. Resolve open coverage and settle outstanding routed obligations. Re-review on drift. Removal retains historical evidence and previous endpoint ownership. A binary rollback requires the matching backup.
 
+## Inspect routing decisions
+
+Use **Notifications → Routing decisions and reminders** to inspect delegated work, including omissions with no delivery. The list separates the original health and requested urgency from the choice and the latest delivery for each obligation. Follow the incident to check current health and acknowledge it. Filter skipped reminders separately from blocked or exhausted attempts. The counters above the list are local to the controller.
+
+Choose **Review send-now** on a skipped action and confirm the incident, recipient and destination. **Send now** requests up to the displayed number of deliveries through the original route. Shared conditions can have several eligible facts. Confirmation reports the number reserved. Stale or held work requires a fresh review. A reservation is not receiver acceptance. Use ordinary retry for an attempted delivery. Only internal rehearsals create delegated work while version 2 activation remains disabled.
+
 ## Apply a preview
 
 Save the exact preview request as `proposal.json` and the response as `review.json` in a private directory. Use the same [operator authentication](CONTROLLER-AUTH.md) as for preview. Confirm that the proposal is valid and inspect the recipient grants, exclusions, capacity and outstanding work before running this command. **It changes live delivery.**

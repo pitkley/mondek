@@ -105,7 +105,7 @@ defmodule Mondek.NotificationStagingWorker do
     [set] = Mondek.NotificationPartitions.plan(c.revision, project, project, [input], c.available)
     keys = MapSet.new(candidates, fn {p, _} -> {p["fact"], p["recipient"], p["destination"]} end)
 
-    for menu <- set.decisions do
+    for menu <- Mondek.NotificationOmission.menus(set) do
       required =
         for fact <- menu.fact_ids, a <- menu.fallback, do: {fact, a.recipient, a.destination}
 
@@ -113,8 +113,8 @@ defmodule Mondek.NotificationStagingWorker do
         partition = partition(set, menu, groups)
 
         Mondek.NotificationSelection.reserve!(
-          set,
-          menu,
+          Map.put(set, :eligible_keys, keys),
+          pin(menu, groups),
           partition,
           material,
           controls,
@@ -129,6 +129,17 @@ defmodule Mondek.NotificationStagingWorker do
   @doc false
   def inherit!(set, menu, groups, scope) do
     Mondek.NotificationSelection.inherit!(set, menu, partition(set, menu, groups), scope)
+  end
+
+  # Keep private grants in the ledger only. The policy revision identifies the
+  # immutable endpoint fingerprints, even after the fixture process exits.
+  @doc false
+  def pin(menu, groups) do
+    group = Enum.find(groups, &(&1["id"] == menu.id))
+
+    menu
+    |> Map.put(:grants, group["selectable"])
+    |> Map.put(:owners, Enum.uniq(Enum.map(menu.fallback, & &1.recipient)))
   end
 
   defp partition(set, menu, groups) do

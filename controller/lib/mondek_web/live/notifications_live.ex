@@ -336,6 +336,7 @@ defmodule MondekWeb.NotificationsLive do
               "notification_backlog"
             ]["total"] || 0} outstanding</span>
           </header>
+          <.link navigate="/notifications/decisions" class="pf-v6-c-button pf-m-link">Routing decisions and reminders</.link>
           <p :if={@snapshot["delivery_enabled"] == false} id="notification-delivery-off">
             Notification delivery is off for this installation.
           </p>

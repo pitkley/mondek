@@ -16,6 +16,14 @@ Startup migration `20270107010000` adds empty choice scopes, selections, event c
 
 Startup migration `20270107020000` adds nullable request identity, provider revision, timing and outcome metadata with indexes for internal choice dispatch. There is no backfill or new provider setting. Existing installations do not start a dispatcher.
 
+Startup migration `20270107030000` records eligibility on internal action claims, indexes individual attention revisions and extends the immutable message guard to allow a selected retry to follow newer evidence on the same open incident. Existing fixture claims have no recorded eligibility. They cannot stage new sends until requalified. Existing ordinary messages keep their delivery rules. No installed policy activates selection.
+
+Startup migration `20270107040000` adds per-action omission timers and limits selection scope uniqueness to active lifetimes. Existing shared scopes inherit impact IDs from their claims. No historical fixture decisions are replayed. Rolling back removes the timers and isolates retired and impact-specific partitions from future lookups while retaining their historical links. No installed policy starts a timer worker.
+
+Startup migration `20270107050000` records omission creation and manual rescue times and indexes quota, diagnostic and retention queries. Existing fixture omissions use the recorded selection time. Rollback removes these timestamps and indexes. The original delivery ledger remains intact.
+
+Migration `20270108010000` records operator send-now reservations separately from delivery receipts. Attribution remains while the omission is retained and at least through the history window. Rolling this migration back deletes that audit. Back it up first. No provider is activated on upgrade.
+
 Back up PostgreSQL and each stopped runner state directory together before upgrading. Controller startup migration `20270105010000` adds an assignment admission marker, initially false. Existing raw fields do not authorize context. Upgrade controllers and [gateway routes](CONTROLLER-AUTH.md) first, then runners, then enable [output declarations](../runner/README.md#optional-output-context). No provider calls or notification changes are enabled.
 
 Controller startup migrations `20270106010000` and `20270106020000` add empty current evidence, transition history and reassessment tables. No historical observations are replayed. Only new current measurements establish evidence. Stop older writers before enabling context so every measurement follows the same expiry rules.

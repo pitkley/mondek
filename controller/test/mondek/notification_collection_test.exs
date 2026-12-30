@@ -210,6 +210,33 @@ defmodule Mondek.NotificationCollectionTest do
     )
   end
 
+  for elapsed <- [false, true] do
+    @tag reboot: true, loopback: true, reviewed: true
+    test "chosen Routine keeps the first eligibility window, elapsed #{elapsed}" do
+      at = DateTime.add(NotificationScheduler.now(), if(unquote(elapsed), do: -600, else: -1))
+      assert disposition(capture_report(measurement("CRIT"), at)) == "current"
+      [[event]] = Repo.query!("SELECT event_id::text FROM notification_decision_work").rows
+      group = %{Mondek.ChoiceFixture.group() | "routes" => ["collect"]}
+      assert {:ok, _} = NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+      [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
+
+      assert {:ok, :ok} =
+               Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, nil) end)
+
+      assert {:ok, rows} = NotificationQualification.stage(event)
+      row = Enum.find(rows, &(&1.destination == "webhook:a"))
+      assert row.projection["choice_id"] == id
+      members = Repo.query!("SELECT first_at FROM notification_window_members").rows
+
+      if unquote(elapsed) do
+        assert members == []
+      else
+        assert [[first]] = members
+        assert abs(DateTime.diff(first, at, :millisecond)) < 10
+      end
+    end
+  end
+
   defp remove_batching do
     direct =
       NotificationPolicy.snapshot!(2).manifest

@@ -16,8 +16,8 @@ defmodule Mondek.ChoiceFixture do
   import ExUnit.Assertions
   defp rows(sql), do: Repo.query!(sql).rows
 
-  def setup_choice(dir) do
-    NotificationFanout.configure(dir, "http://127.0.0.1:12345")
+  def setup_choice(dir, receiver \\ "http://127.0.0.1:12345") do
+    NotificationFanout.configure(dir, receiver)
     connect()
     NotificationComparisonFixture.install!()
     ExUnit.Callbacks.on_exit(fn -> Mondek.NotificationTransactions.reserve(false) end)

@@ -22,6 +22,41 @@ defmodule MondekWeb.API.V1.NotificationsController do
   def open_api_operation(:retry_notification),
     do: MondekWeb.API.Contract.operation(:retry_notification)
 
+  for operation <- [:notification_decisions, :review_send_now, :send_now] do
+    def open_api_operation(unquote(operation)),
+      do: MondekWeb.API.Contract.operation(unquote(operation))
+  end
+
+  def notification_decisions(conn, p),
+    do:
+      reply(
+        conn,
+        Mondek.NotificationDecisions.list(Map.get(p, "filter", "all"), Map.get(p, "page", 1))
+      )
+
+  def review_send_now(conn, p),
+    do:
+      decision_result(
+        conn,
+        Mondek.NotificationDecisions.review(p["omission"], operator_actor(conn))
+      )
+
+  def send_now(conn, p),
+    do:
+      decision_result(
+        conn,
+        Mondek.NotificationDecisions.apply_review(
+          p["omission"],
+          p["review_token"],
+          operator_actor(conn)
+        )
+      )
+
+  defp decision_result(conn, {:ok, result}), do: reply(conn, result)
+
+  defp decision_result(conn, {:error, reason}),
+    do: error(conn, 409, reason, "Check current eligibility and review the action again.")
+
   def open_api_operation(:notification_project_preview),
     do: MondekWeb.API.Contract.operation(:notification_project_preview)
 

@@ -285,4 +285,27 @@ defmodule Mondek.NotificationProjectionTest do
     assert recovery["count"] == 21
     assert length(recovery["contributors"]) == 20
   end
+
+  test "a recovery never borrows a different origin's disclosure grant" do
+    {_, first} = project(%{@fact | "supporters" => [@first]})
+    {_, second} = project(%{@fact | "supporters" => [@second]})
+
+    assert {:ok, body, _} =
+             NotificationProjection.recovery(
+               [first, second],
+               {:origins, [policy(), nil]},
+               "ops",
+               %{}
+             )
+
+    assert body["contributors"] == [@public]
+
+    assert {:error, :no_current_grant} =
+             NotificationProjection.recovery(
+               [first, second],
+               {:origins, [policy(@private), policy(@public)]},
+               "ops",
+               %{}
+             )
+  end
 end

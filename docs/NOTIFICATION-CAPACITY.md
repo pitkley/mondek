@@ -881,6 +881,8 @@ Run the [standalone dispatch profile](../controller/profiles/notification_dispat
 
 Each wave seeds 50 independent owners and aligns eligibility immediately before supervisor startup. Three blocking Oban jobs occupy both Routine slots and the Immediate slot through fallback. Eight provider calls stall, 32 wait and ten excess choices fall back before expiry. The test checks those populations before expiry and the 50 durable sends afterwards. The clock starts just before asking PostgreSQL to align deadlines, so the estimate includes query round-trip overhead. A separate reader observes committed outcomes every two milliseconds plus query time. Each DISPATCH record separates started and queued samples. The test checks nearest-rank p95 at most 250 ms and maximum at most 500 ms per wave for each population.
 
+The profile also runs a separate quota contention test in each VM. Eight loopback provider calls vote for silence while another connection holds the destination quota lock. Measure from releasing the replies through observing all eight committed fallbacks. Each must finish within 250 ms and leave no new omission. The QUOTA record lists those eight latencies in milliseconds.
+
 At `789f34f` all 39 waves passed, including all 390 capacity refusals. Each series measured 104 started and 416 queued expiries. Values are nearest-rank p50 / p95 / maximum in milliseconds over each series.
 
 | Series | Started | Queued |

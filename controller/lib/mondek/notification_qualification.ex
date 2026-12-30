@@ -18,6 +18,7 @@ defmodule Mondek.NotificationQualification do
     Maintenance,
     Monitoring,
     NotificationActivation,
+    NotificationChoiceDelivery,
     NotificationDecision,
     NotificationDecisionControls,
     NotificationDelivery,
@@ -253,7 +254,7 @@ defmodule Mondek.NotificationQualification do
         :exhausted
 
       not permitted(c, p) or
-          not NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied) ->
+          not disclosed?(c, p) ->
         :blocked
 
       is_nil(p["body"]) or not NotificationProjection.matches?(p["manifest"], p["body"]) ->
@@ -493,12 +494,7 @@ defmodule Mondek.NotificationQualification do
       if action == "retry" do
         unless not NotificationDelivery.expired?(o, c.at) and
                  candidate(c) == {:ok, p} and
-                 NotificationProjection.permitted?(
-                   p["manifest"],
-                   c.active,
-                   p["recipient"],
-                   c.denied
-                 ) and
+                 disclosed?(c, p) and
                  NotificationProjection.matches?(p["manifest"], p["body"]),
                do: Repo.rollback(:not_retryable)
       end
@@ -553,7 +549,7 @@ defmodule Mondek.NotificationQualification do
             else: NotificationPolicy.compiled!(revision)
 
         recipients =
-          if row do
+          if row && !row.projection["choice_id"] do
             [row.projection["recipient"]]
           else
             # A closure may still owe a former recipient a private recovery.
@@ -572,11 +568,7 @@ defmodule Mondek.NotificationQualification do
            endpoints =
              if is_map(file), do: NotificationActivation.endpoint_identities(file), else: %{}
 
-           available =
-             for {name, key} <- pinned.endpoints,
-                 current && current.endpoints[name] == key && endpoints[name] == key,
-                 into: MapSet.new(),
-                 do: name
+           available = available_endpoints(pinned, current, endpoints)
 
            state = %{
              live:
@@ -613,6 +605,13 @@ defmodule Mondek.NotificationQualification do
     end
   end
 
+  defp available_endpoints(pinned, current, endpoints) do
+    for {name, key} <- pinned.endpoints,
+        current && current.endpoints[name] == key && endpoints[name] == key,
+        into: MapSet.new(),
+        do: name
+  end
+
   # Resolve the current event under the condition lock. An obligation owns
   # its fact and endpoint, not the set of members present on its first attempt.
   defp refresh_support(
@@ -629,7 +628,11 @@ defmodule Mondek.NotificationQualification do
            [Ecto.UUID.dump!(owner)]
          ).rows do
       [[event, evidence, revision]] ->
-        revision = if p["released_by"] && event == p["event"], do: p["revision"], else: revision
+        revision =
+          if p["choice_id"] || (p["released_by"] && event == p["event"]),
+            do: p["revision"],
+            else: revision
+
         {event, evidence, revision}
 
       [] ->
@@ -646,7 +649,37 @@ defmodule Mondek.NotificationQualification do
     {event, %{evidence | "facts" => facts}, revision}
   end
 
+  defp refresh_support(
+         {%Mondek.ResultStream{id: stream}, _},
+         %Occurrence{
+           incident_id: incident,
+           projection: %{"choice_id" => _, "purpose" => "failure"}
+         },
+         {_, _, revision} = original
+       ) do
+    case Repo.cached_query!(
+           """
+             SELECT w.event_id::text,w.evidence FROM notification_decision_work w
+             JOIN incidents i ON i.id=$2 JOIN notification_events e ON e.id=w.event_id
+             WHERE w.kind='individual' AND w.owner_id=$1 AND i.status='open'
+               AND w.evidence->>'incident_id'=i.id::text
+               AND w.evidence->>'revision'=i.attention_revision::text
+             ORDER BY e.inserted_at DESC,e.id DESC LIMIT 1
+           """,
+           [Ecto.UUID.dump!(stream), Ecto.UUID.dump!(incident)]
+         ).rows do
+      [[event, evidence]] -> {event, evidence, revision}
+      [] -> original
+    end
+  end
+
   defp refresh_support(_, _, original), do: original
+
+  @doc false
+  def collection_evidence(native, row, evidence) do
+    p = row.projection
+    refresh_support(native, row, {p["event"], evidence, p["revision"]})
+  end
 
   defp actions(%{actions: actions}), do: actions
 
@@ -673,10 +706,13 @@ defmodule Mondek.NotificationQualification do
 
     cond do
       c.terminal ->
+        if c.kind in ~w(individual condition) && owner_id(c),
+          do: Mondek.NotificationOmission.cancel!(c.kind, owner_id(c))
+
         recoveries(c, "resolved")
 
-      c.kind == "condition" and c.done ->
-        []
+      c.done and c.kind in ~w(condition individual) ->
+        if is_map_key(c, :choices), do: [], else: rebind_selected(c)
 
       boundary["kind"] == "flapping_recovery" ->
         if c.done, do: [], else: recoveries(c, "flapping_recovery")
@@ -703,6 +739,8 @@ defmodule Mondek.NotificationQualification do
               [p["fact"], "*"] not in misses,
               do: {p, target}
 
+        c = Map.put(c, :misses, misses)
+
         direct =
           if c.live and c.kind == "monitoring",
             do: Mondek.MonitoringQualification.reserve_page(c, candidates),
@@ -712,51 +750,194 @@ defmodule Mondek.NotificationQualification do
     end
   end
 
+  # Deadline recovery deliberately performs no delivery checks. If its
+  # anchor has moved, qualify the current evidence under the same owner.
+  defp rebind_selected(c) do
+    sends = NotificationChoiceDelivery.sends(c.id)
+
+    if sends == [] do
+      []
+    else
+      row = %Occurrence{
+        incident_id: owner_id(c),
+        projection: %{
+          "choice_id" => hd(sends).id,
+          "revision" => c.revision,
+          "purpose" => "failure"
+        }
+      }
+
+      {event, evidence, _} = refresh_support(c.native, row, {c.id, c.evidence, c.revision})
+
+      {facts, gates, done} =
+        NotificationDecisionControls.qualification(c.native, evidence, c.at, c.denied)
+
+      if done or event == c.id or NotificationDecisionControls.terminal?(c.native, evidence) or
+           evidence["boundary"]["kind"] == "flapping_recovery" do
+        []
+      else
+        current =
+          with_restored_support(%{
+            c
+            | id: event,
+              evidence: %{evidence | "facts" => facts},
+              gates: gates,
+              done: false
+          })
+
+        claims = Mondek.NotificationSelection.claims(event)
+
+        for send <- sends,
+            not NotificationChoiceDelivery.staged?(send),
+            fact = if(c.kind == "individual", do: hd(facts)["id"], else: send.fact),
+            not Enum.any?(claims, fn {{id, owner, _}, _} ->
+              id == fact and owner in send.owners
+            end),
+            row = stage_send(current, %{send | fact: fact}),
+            do: row
+      end
+    end
+  end
+
   defp stage_candidates(%{kind: "monitoring"} = c, candidates),
     do: Enum.map(candidates, &reserve(c, &1))
 
-  defp stage_candidates(_, []), do: []
-
   defp stage_candidates(c, candidates) do
+    if owner_id(c), do: Mondek.NotificationOmission.carry!(c, owner_id(c), candidates)
+
+    if choices = c[:choices] do
+      episode = owner_id(c)
+
+      existing =
+        Repo.all(
+          from n in NotificationObligation,
+            as: :obligation,
+            where: n.owner_kind == ^c.kind and n.owner_id == ^episode and n.purpose == "failure",
+            order_by: n.id,
+            lock: "FOR UPDATE",
+            where:
+              not exists(
+                from message in Occurrence,
+                  where: message.obligation_id == parent_as(:obligation).id,
+                  where: fragment("?->>'choice_id' IS NOT NULL", message.projection),
+                  where: message.status != "superseded",
+                  select: 1
+              ),
+            select: {n.destination_identity, n.evidence_key}
+        )
+
+      eligible =
+        Enum.reject(candidates, fn {p, _} ->
+          p["revision"] != c.revision or
+            {p["endpoint"], p["key"]} in existing or legacy_attempt?(c, p) or covered?(c, p)
+        end)
+
+      Mondek.NotificationStagingWorker.reserve_choices!(c, episode, eligible, choices)
+    end
+
     claims = Mondek.NotificationSelection.claims(c.id)
 
-    claims =
-      if choices = c[:choices] do
-        episode = owner_id(c)
+    if claims == %{} do
+      Enum.map(candidates, &reserve(c, &1))
+    else
+      direct =
+        for {p, _} = candidate <- candidates,
+            not Map.has_key?(claims, selection_key(p)),
+            do: reserve(c, candidate)
 
-        existing =
-          Repo.all(
-            from n in NotificationObligation,
-              where:
-                n.owner_kind == ^c.kind and n.owner_id == ^episode and n.purpose == "failure",
-              order_by: n.id,
-              lock: "FOR UPDATE",
-              select: {n.destination_identity, n.evidence_key}
+      selected =
+        for send <- NotificationChoiceDelivery.sends(c.id) do
+          stage_send(choice_context(c, send, candidates), send)
+        end
+
+      selected ++ direct
+    end
+  end
+
+  defp choice_context(c, send, candidates) do
+    if c.evidence["boundary"]["deferred_event_id"] do
+      # A fresh route can share the qualifying event with a retained
+      # boundary. Keep the originating route's flap semantics.
+      Enum.find_value(candidates, c, fn {p, _} ->
+        if p["fact"] == send.fact and p["revision"] == send.revision and
+             p["recipient"] in send.owners,
+           do: boundary_kind(c, p["boundary"], p["manifest"]["flap_event"])
+      end)
+    else
+      c
+    end
+  end
+
+  @doc false
+  def reserve_rescue!(c, selection, recipient, destination) do
+    candidates = openings(c)
+
+    rows =
+      for send <- NotificationChoiceDelivery.sends(c.id),
+          send.id == selection,
+          send.action["recipient"] == recipient,
+          send.action["destination"] == destination,
+          not NotificationMisses.pending?(c.id, send.fact, recipient, destination),
+          row = stage_send(choice_context(c, send, candidates), send) do
+        unless row.status == "pending" and row.projection["choice_id"] == selection and
+                 not Repo.exists?(
+                   from a in Mondek.Attempt,
+                     join: prior in Occurrence,
+                     on: a.occurrence_id == prior.id,
+                     where: prior.obligation_id == ^row.obligation_id
+                 ),
+               do: Repo.rollback(:already_attempted)
+
+        row
+      end
+
+    if rows == [], do: Repo.rollback(:ineligible)
+    Enum.uniq_by(rows, & &1.id)
+  end
+
+  defp stage_send(c, send) do
+    misses = Map.get(c, :misses, MapSet.new())
+
+    with false <- [send.fact, "*"] in misses or [send.fact, send.action["recipient"]] in misses,
+         {:ok, action} <- NotificationChoiceDelivery.project(c, send),
+         context = NotificationChoiceDelivery.cycle(c, action),
+         {p, target} <- opening(context, action, send.action["destination"]) do
+      p = Map.merge(p, %{"choice_id" => send.id, "revision" => send.revision})
+
+      Mondek.NotificationSelection.stage!(send.id, p, fn ->
+        prior =
+          if c.kind == "individual", do: NotificationChoiceDelivery.prior_individual(send, c.id)
+
+        prior || reserve(c, {p, target})
+      end)
+    else
+      gate when gate in [:blocked, :held] ->
+        if gate == :blocked do
+          Repo.cached_query!(
+            """
+            INSERT INTO notification_projection_issues(event_id,recipient,fact,destination,reason)
+            VALUES ($1,$2,$3,$4,'choice_blocked') ON CONFLICT DO NOTHING
+            """,
+            [
+              Ecto.UUID.dump!(c.id),
+              send.action["recipient"],
+              send.fact,
+              send.action["destination"]
+            ]
           )
+        end
 
-        eligible =
-          Enum.reject(candidates, fn {p, _} ->
-            not Map.has_key?(claims, selection_key(p)) and
-              ({p["endpoint"], p["key"]} in existing or legacy_attempt?(c, p) or covered?(c, p))
-          end)
+        # A selectable denial need not change any ordinary action. Ensure
+        # comparison retries this handoff even if its signature is unchanged.
+        Repo.cached_query!(
+          "UPDATE notification_decision_work SET signature=NULL WHERE event_id=$1",
+          [Ecto.UUID.dump!(c.id)]
+        )
 
-        Mondek.NotificationStagingWorker.reserve_choices!(c, episode, eligible, choices)
-        Mondek.NotificationSelection.claims(c.id)
-      else
-        claims
-      end
+        nil
 
-    for {p, _} = candidate <- candidates do
-      case Map.get(claims, selection_key(p)) do
-        nil ->
-          reserve(c, candidate)
-
-        :blocked ->
-          nil
-
-        selection ->
-          Mondek.NotificationSelection.stage!(selection, p, fn -> reserve(c, candidate) end)
-      end
+      _ ->
+        nil
     end
   end
 
@@ -813,8 +994,26 @@ defmodule Mondek.NotificationQualification do
       if hidden == [] do
         []
       else
+        candidates =
+          for fact <- c.evidence["facts"],
+              s <- fact["supporters"],
+              recipient <- hidden,
+              s["id"] in Map.get(members, recipient, []),
+              recipient not in s["denied"],
+              do: {recipient, s["id"]}
+
+        visible =
+          NotificationChoiceDelivery.continuing(
+            c.owner,
+            c.current && c.current.revision,
+            cycles,
+            candidates
+          )
+          |> MapSet.new(&elem(&1, 0))
+
         for [recipient, _, cycle, _] <- resolved_support(c, hidden),
             cycles[recipient] == cycle,
+            recipient not in visible,
             do: recipient
       end
 
@@ -868,11 +1067,7 @@ defmodule Mondek.NotificationQualification do
         [[revision]] ->
           {pinned, project} = NotificationPolicy.compiled!(revision)
 
-          available =
-            for {id, key} <- pinned.endpoints,
-                c.current && c.current.endpoints[id] == key && c.endpoints[id] == key,
-                into: MapSet.new(),
-                do: id
+          available = available_endpoints(pinned, c.current, c.endpoints)
 
           original = %{
             c
@@ -1056,7 +1251,14 @@ defmodule Mondek.NotificationQualification do
   # Never turn the same native fact into a fresh named delivery credit.
   defp legacy_attempt?(%{legacy_attempt: attempted}, _), do: attempted
 
-  defp legacy_attempt?(%{kind: "individual", row: %Occurrence{id: id}}, _) do
+  defp legacy_attempt?(
+         %{
+           kind: "individual",
+           evidence: %{"revision" => rev},
+           row: %Occurrence{id: id, attention_revision: rev}
+         },
+         _
+       ) do
     MapSet.member?(Mondek.NotificationCollectionChecks.legacy_attempts([id]), id)
   end
 
@@ -1352,6 +1554,11 @@ defmodule Mondek.NotificationQualification do
             "exact_case_eligible" => false
           })
 
+        terminal =
+          if Enum.any?(versions, & &1.projection["choice_id"]),
+            do: Map.put(terminal, "choice_recovery", true),
+            else: terminal
+
         terminal = Mondek.NotificationBurstOrigins.inherit(terminal, versions)
 
         target = %{
@@ -1409,15 +1616,30 @@ defmodule Mondek.NotificationQualification do
   defp render_recovery(c, p, originals) do
     if length(originals) != length(p["origins"]), do: Repo.rollback(:missing_provenance)
 
+    projects = Enum.map(originals, &NotificationChoiceDelivery.disclosure(c, &1))
+
     NotificationProjection.recovery(
       Enum.map(originals, & &1["manifest"]),
-      c.active,
+      {:origins, projects},
       p["recipient"],
       c.denied,
       p["boundary"],
       if(p["resolved_ids"], do: MapSet.new(p["resolved_ids"]), else: :all)
     )
   end
+
+  defp disclosed?(c, %{"choice_recovery" => true} = p) do
+    render_recovery(c, p) == {:ok, p["body"], p["manifest"]}
+  end
+
+  defp disclosed?(c, p),
+    do:
+      NotificationProjection.permitted?(
+        p["manifest"],
+        NotificationChoiceDelivery.disclosure(c, p),
+        p["recipient"],
+        c.denied
+      )
 
   defp permitted(c, p) do
     name = p["destination"]
@@ -1452,6 +1674,10 @@ defmodule Mondek.NotificationQualification do
                 not Enum.any?(c.evidence["facts"], &(&1["id"] == p["fact"])))) ->
         :ended
 
+      failure and is_map_key(p, "choice_id") and c.kind == "individual" and
+          c.evidence["boundary"]["kind"] == "flapping_recovery" ->
+        :ended
+
       failure and legacy_attempt?(c, p) ->
         :ended
 
@@ -1484,6 +1710,8 @@ defmodule Mondek.NotificationQualification do
   # Speculate only on a pure projection for this one call. The caller locks
   # and verifies the revision pointer, stored projection and all live inputs.
   @doc false
+  def prepare_failure(%{projection: %{"choice_id" => _}}, _, _, _, _), do: nil
+
   def prepare_failure(row, evidence, project, active, available) do
     c = %{
       row: row,
@@ -1497,6 +1725,26 @@ defmodule Mondek.NotificationQualification do
     if project_failure(c) === {:ok, row.projection}, do: {evidence, available}
   end
 
+  defp project_failure(%{row: %{projection: %{"choice_id" => _} = p}} = c) do
+    case NotificationChoiceDelivery.current(c, p) do
+      {:native, revision} ->
+        native_condition(c, p, revision)
+
+      {:ok, action, send} ->
+        original = c.row
+        updated = %{p | "choice_id" => send.id, "revision" => send.revision, "fact" => send.fact}
+        context = %{c | row: %{original | projection: updated}}
+
+        case project_action(context, action) do
+          {:ok, next} when next != p -> {:ok, %{next | "event" => c.id}}
+          result -> result
+        end
+
+      other ->
+        other
+    end
+  end
+
   defp project_failure(c) do
     o = c.row
     p = o.projection
@@ -1506,6 +1754,68 @@ defmodule Mondek.NotificationQualification do
         actions(c),
         &(&1["recipient"] == p["recipient"] and &1["fact_id"] == p["fact"])
       )
+
+    project_action(c, action)
+  end
+
+  # An impact can escalate without changing fact, urgency or cycle. In
+  # that case native staging found this very obligation. Only a matching,
+  # unclaimed ordinary opening may take over its remaining credit.
+  defp native_condition(c, p, revision) do
+    {pinned, project} = NotificationPolicy.compiled!(revision)
+    name = p["destination"]
+    recipient = p["recipient"]
+    claims = Mondek.NotificationSelection.claims(c.id)
+    available = available_endpoints(pinned, c.current, c.endpoints)
+
+    cond do
+      Map.has_key?(claims, selection_key(p)) ->
+        :pending_choice
+
+      name not in available or
+          NotificationMisses.pending?(c.id, p["fact"], recipient, name) ->
+        :blocked
+
+      true ->
+        native =
+          Map.delete(
+            %{c | revision: revision, pinned: pinned, project: project, available: available},
+            :actions
+          )
+
+        action =
+          Enum.find(
+            actions(native),
+            &(&1["recipient"] == recipient and &1["fact_id"] == p["fact"])
+          )
+
+        cond do
+          is_nil(action) ->
+            :ended
+
+          action["status"] == "held" ->
+            :held
+
+          action["status"] != "direct" or name not in action["destinations"] ->
+            :ended
+
+          true ->
+            case opening(native, action, name) do
+              {next, _} ->
+                if next["key"] == p["key"] and next["endpoint"] == p["endpoint"],
+                  do: {:ok, next},
+                  else: :ended
+
+              nil ->
+                :blocked
+            end
+        end
+    end
+  end
+
+  defp project_action(c, action) do
+    o = c.row
+    p = o.projection
 
     cond do
       is_nil(action) ->
@@ -1525,7 +1835,9 @@ defmodule Mondek.NotificationQualification do
       # endpoint. Reuse attempted bytes only with full disclosure rights.
       c.kind == "condition" and c.id == p["event"] and
         NotificationObligation.attempted?(o.id) and
-          NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied) ->
+        (is_nil(p["choice_id"]) or
+           Enum.all?(p["manifest"]["contributors"], &(&1["id"] in action["authorized_ids"]))) and
+          disclosed?(c, p) ->
         {:ok, p}
 
       true ->
@@ -1550,7 +1862,13 @@ defmodule Mondek.NotificationQualification do
             updated = %{p | "body" => body, "manifest" => manifest}
 
             if updated != o.projection and c.kind == "condition",
-              do: {:ok, %{updated | "event" => c.id, "revision" => c.revision}},
+              do:
+                {:ok,
+                 %{
+                   updated
+                   | "event" => c.id,
+                     "revision" => if(p["choice_id"], do: p["revision"], else: c.revision)
+                 }},
               else: {:ok, updated}
 
           _ ->
@@ -1583,7 +1901,7 @@ defmodule Mondek.NotificationQualification do
       :held ->
         p = c.row.projection
 
-        if NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied),
+        if disclosed?(c, p),
           do: :held,
           else: :blocked
 
@@ -1615,6 +1933,9 @@ defmodule Mondek.NotificationQualification do
           eligible_candidate(c)
       end
 
+    # A changed choice cannot join this frozen batch. Release just that
+    # member for direct requalification, retaining the original credit.
+    result = if result == :pending_choice, do: :requalify, else: result
     %{result: result, gates: c.gates, row: o, at: c.at}
   end
 
@@ -1651,6 +1972,9 @@ defmodule Mondek.NotificationQualification do
 
       true ->
         case eligible_candidate(c) do
+          :pending_choice ->
+            :busy
+
           :blocked ->
             block(o, c.at)
 
@@ -1695,11 +2019,18 @@ defmodule Mondek.NotificationQualification do
     end
   end
 
-  defp refresh_allowed?(%{kind: "condition"} = c, %{"purpose" => "failure"} = p) do
+  defp refresh_allowed?(%{kind: "condition"} = c, %{"purpose" => "failure"}) do
     old = c.row.projection
 
     old["event"] != c.id and
-      NotificationProjection.permitted?(old["manifest"], c.active, p["recipient"], c.denied)
+      disclosed?(c, old)
+  end
+
+  defp refresh_allowed?(%{kind: "individual"} = c, %{"purpose" => "failure", "choice_id" => id}) do
+    old = c.row.projection
+
+    old["choice_id"] == id and old["event"] != c.id and
+      c.evidence["revision"] > c.row.attention_revision and disclosed?(c, old)
   end
 
   defp refresh_allowed?(_, _), do: false
@@ -1715,7 +2046,8 @@ defmodule Mondek.NotificationQualification do
     )
   end
 
-  defp review_revisions(c) do
+  @doc false
+  def review_revisions(c) do
     owner =
       case c.native do
         {_, _} -> Repo.get!(Mondek.Incident, owner_id(c))
@@ -1746,7 +2078,7 @@ defmodule Mondek.NotificationQualification do
     p = o.projection
     body = NotificationProjection.body(p["body"])
 
-    unless NotificationProjection.permitted?(p["manifest"], c.active, p["recipient"], c.denied) and
+    unless disclosed?(c, p) and
              NotificationProjection.matches?(p["manifest"], body),
            do: Repo.rollback(:unsafe_projection)
 

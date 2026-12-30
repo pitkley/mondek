@@ -19,6 +19,7 @@ defmodule Mondek.NotificationDispatcher do
 
     Supervisor.init(
       [
+        Supervisor.child_spec({Lane, {:omission, nil, 2, 0}}, id: :omission),
         Supervisor.child_spec({Lane, {:deadline, nil, 8, 0}}, id: :deadline),
         Supervisor.child_spec({Lane, {:dispatch, source, active, waiting}}, id: :dispatch)
       ],
@@ -85,6 +86,7 @@ defmodule Mondek.NotificationDispatcher do
         task =
           Task.Supervisor.async_nolink(acc.tasks, fn ->
             case kind do
+              :omission -> Mondek.NotificationOmission.expire(id)
               :dispatch -> NotificationDispatch.run(id, source)
               :deadline -> NotificationDispatch.release(id, "timeout", :due)
               :overflow -> NotificationDispatch.release(id, "saturated", :waiting)
@@ -96,6 +98,22 @@ defmodule Mondek.NotificationDispatcher do
       end)
     rescue
       _ in [DBConnection.ConnectionError, Postgrex.Error] -> state
+    end
+
+    defp jobs(%{mode: :omission, running: busy, limit: limit, retry: retry}) do
+      ids = Enum.map(Map.values(busy), &elem(&1, 1))
+
+      rows =
+        Repo.cached_query!(
+          """
+            SELECT id FROM notification_omissions WHERE state='waiting'
+              AND due_at<=statement_timestamp() AND NOT (id=ANY($1::bigint[]))
+            ORDER BY due_at,id LIMIT $2
+          """,
+          [ids ++ Map.keys(retry), limit - length(ids)]
+        ).rows
+
+      for [id] <- rows, do: {:omission, id}
     end
 
     defp jobs(%{mode: :deadline, running: busy, limit: limit}) when map_size(busy) == limit,

@@ -95,7 +95,8 @@ defmodule Mondek.NotificationCollection do
            state in ~w(direct held blocked)}
       end
 
-    if not released do
+    if not released and
+         not (p["choice_id"] != nil and DateTime.compare(deadline, row.inserted_at) != :gt) do
       Repo.cached_query!(
         """
         INSERT INTO notification_window_members
@@ -157,7 +158,9 @@ defmodule Mondek.NotificationCollection do
       ).rows
 
     at = row.inserted_at
+
     start = Enum.min([at, DateTime.from_naive!(capture, "Etc/UTC")], DateTime)
+
     maintenance = Mondek.Maintenance.last_release(incident, assignment, start, at)
     ends = for %NaiveDateTime{} = t <- [ack, case_ack], do: DateTime.from_naive!(t, "Etc/UTC")
 
@@ -368,6 +371,7 @@ defmodule Mondek.NotificationCollection do
           other ->
             disposition =
               case other do
+                :requalify -> "direct"
                 :held -> "held"
                 :blocked -> "blocked"
                 {:ok, _} -> "direct"

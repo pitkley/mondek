@@ -96,4 +96,6 @@ Send `POST /api/v1/incidents/monitoring-loss/{id}/acknowledge` with `revision` s
 
 ## Notification project changes
 
+Operator-only POST operations under `/api/v1/notification-project/` include `decisions` with optional `filter` and `page`, `review-send-now` with the numeric `omission` ID, and `send-now` with that ID and the returned `review_token`. Reviews expire after five minutes and bind the operator, event, selection, controls and route. A conflict requires another review. The result distinguishes a new reservation from an already due action. Neither result proves receiver acceptance.
+
 The [preview](NOTIFICATION-PROJECT.md) is read-only. An operator can [activate routing](NOTIFICATION-CUTOVER.md) by posting the reviewed manifest, revision and token to `/api/v1/notification-project/apply`. No additional deployment setting is required. Treat review tokens as short-lived confirmations bound to the reviewed inputs. Handle a stale review by fetching current evidence and asking the operator to decide again. See the [route list](API-ROUTES.md) and [request schemas](../contracts/http/v1/openapi.json).

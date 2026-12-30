@@ -155,6 +155,42 @@ defmodule Mondek.NotificationDispatchTest do
     assert [["later", "urgent"]] = outcome()
     assert [[ceiling]] = rows("SELECT ceiling FROM notification_choice_scopes")
     assert DateTime.to_iso8601(ceiling) == until_at
+    assert [[^ceiling]] = rows("SELECT due_at FROM notification_omissions")
+    rows("UPDATE notification_omissions SET due_at=clock_timestamp()")
+    start_supervised!({NotificationDispatcher, source: c.source})
+
+    assert Enum.any?(1..100, fn _ ->
+             Process.sleep(10)
+             rows("SELECT state FROM notification_omissions") == [["expired"]]
+           end)
+
+    assert {:ok, [page, _]} = NotificationQualification.stage(c.event)
+    assert page.destination == "webhook:a"
+    refute_receive {:request, _, _, _}
+  end
+
+  test "a hold arriving during I/O invalidates a proposed deferral", c do
+    task = run(c)
+    assert_receive {:request, pid, _, _}, 1000
+    i = Repo.one!(Incident)
+
+    assert {:ok, _} =
+             Monitoring.acknowledge(
+               i.id,
+               %{
+                 "mode" => "until_incident_ends",
+                 "revision" => i.acknowledgement_revision,
+                 "attention_revision" => i.attention_revision
+               },
+               "Checking",
+               at()
+             )
+
+    send(pid, {:reply, 2})
+    Task.await(task)
+    assert [["fallback", _]] = outcome()
+    assert [] = rows("SELECT id FROM notification_omissions")
+    assert {:ok, []} = NotificationQualification.stage(c.event)
   end
 
   test "a staging wake with an already elapsed rule budget never calls the provider", c do
