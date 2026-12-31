@@ -10858,6 +10858,177 @@
         ]
       }
     },
+    "/api/v1/notification-project/withdraw-provider": {
+      "post": {
+        "callbacks": {},
+        "deprecated": false,
+        "description": "Experimental same-release contract. Review tokens and revisions retain their domain scope; source and definition revisions are not Git revisions.",
+        "operationId": "withdrawNotificationProvider",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "review_token": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "review_token"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "Operation input. Reviewed and runner semantics are enforced by the domain context.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "revision": {
+                      "type": "integer"
+                    },
+                    "work": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "earliest_due": {
+                          "format": "date-time",
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "no_reminder": {
+                          "type": "integer"
+                        },
+                        "pending": {
+                          "type": "integer"
+                        },
+                        "scheduled": {
+                          "type": "integer"
+                        },
+                        "started": {
+                          "type": "integer"
+                        },
+                        "undelivered_replacements": {
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "revision",
+                    "work"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Withdraw provider",
+        "tags": [
+          "Notifications"
+        ]
+      }
+    },
     "/api/v1/runners/{id}": {
       "get": {
         "callbacks": {},
@@ -14432,6 +14603,9 @@
                                 "id": {
                                   "type": "string"
                                 },
+                                "provider": {
+                                  "type": "string"
+                                },
                                 "routes": {
                                   "items": {
                                     "type": "string"
@@ -14697,6 +14871,49 @@
                 "schema": {
                   "additionalProperties": false,
                   "properties": {
+                    "delegated_work": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "earliest_due": {
+                          "format": "date-time",
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "no_reminder": {
+                          "type": "integer"
+                        },
+                        "pending": {
+                          "type": "integer"
+                        },
+                        "scheduled": {
+                          "type": "integer"
+                        },
+                        "started": {
+                          "type": "integer"
+                        },
+                        "undelivered_replacements": {
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "delegation": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "capacity": {
+                          "additionalProperties": true,
+                          "type": "object"
+                        },
+                        "diagnostics": {
+                          "additionalProperties": true,
+                          "type": "object"
+                        },
+                        "removal": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
                     "legacy_work": {
                       "additionalProperties": false,
                       "properties": {
@@ -15296,6 +15513,117 @@
                                 "impact_key": {
                                   "nullable": true,
                                   "type": "string"
+                                },
+                                "provider": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "audiences": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "context": {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "approved": {
+                                            "type": "boolean"
+                                          },
+                                          "code": {
+                                            "type": "string"
+                                          },
+                                          "complete": {
+                                            "type": "boolean"
+                                          },
+                                          "mapped": {
+                                            "type": "boolean"
+                                          },
+                                          "required": {
+                                            "type": "boolean"
+                                          },
+                                          "unknown": {
+                                            "enum": [
+                                              "fallback",
+                                              "omit"
+                                            ],
+                                            "type": "string"
+                                          }
+                                        },
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "inputs": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "max_decision_ms": {
+                                      "type": "integer"
+                                    },
+                                    "outcomes": {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "omit": {
+                                            "items": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "action": {
+                                                  "type": "string"
+                                                },
+                                                "until": {
+                                                  "oneOf": [
+                                                    {
+                                                      "type": "integer"
+                                                    },
+                                                    {
+                                                      "enum": [
+                                                        "material_change"
+                                                      ],
+                                                      "type": "string"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "type": "object"
+                                            },
+                                            "type": "array"
+                                          },
+                                          "send": {
+                                            "items": {
+                                              "type": "string"
+                                            },
+                                            "type": "array"
+                                          }
+                                        },
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "reasons": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "status": {
+                                      "enum": [
+                                        "fallback_required_input",
+                                        "conditional"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "transport_timeout_ms": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "type": "object"
                                 },
                                 "reason": {
                                   "nullable": true,
@@ -30782,6 +31110,178 @@
         ]
       }
     },
+    "/api/v1/notification-project/review-provider-withdrawal": {
+      "post": {
+        "callbacks": {},
+        "deprecated": false,
+        "description": "Experimental same-release contract. Review tokens and revisions retain their domain scope; source and definition revisions are not Git revisions.",
+        "operationId": "reviewNotificationProviderWithdrawal",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "type": "object"
+              }
+            }
+          },
+          "description": "Operation input. Reviewed and runner semantics are enforced by the domain context.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "review_token": {
+                      "type": "string"
+                    },
+                    "revision": {
+                      "type": "integer"
+                    },
+                    "terms": {
+                      "type": "string"
+                    },
+                    "work": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "earliest_due": {
+                          "format": "date-time",
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "no_reminder": {
+                          "type": "integer"
+                        },
+                        "pending": {
+                          "type": "integer"
+                        },
+                        "scheduled": {
+                          "type": "integer"
+                        },
+                        "started": {
+                          "type": "integer"
+                        },
+                        "undelivered_replacements": {
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "revision",
+                    "terms",
+                    "work",
+                    "review_token"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Acceptable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Review provider withdrawal",
+        "tags": [
+          "Notifications"
+        ]
+      }
+    },
     "/api/v1/maintenance-series/preview": {
       "post": {
         "callbacks": {},
@@ -32254,6 +32754,32 @@
                 "schema": {
                   "additionalProperties": false,
                   "properties": {
+                    "delegated_work": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "earliest_due": {
+                          "format": "date-time",
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "no_reminder": {
+                          "type": "integer"
+                        },
+                        "pending": {
+                          "type": "integer"
+                        },
+                        "scheduled": {
+                          "type": "integer"
+                        },
+                        "started": {
+                          "type": "integer"
+                        },
+                        "undelivered_replacements": {
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
                     "destinations": {
                       "items": {
                         "type": "string"

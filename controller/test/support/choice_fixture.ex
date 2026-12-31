@@ -57,7 +57,12 @@ defmodule Mondek.ChoiceFixture do
     }
   end
 
-  def additional(count) do
+  def additional(
+        count,
+        stage \\ fn event ->
+          assert {:ok, [_]} = NotificationStagingWorker.stage_choices(event, [group()], 0, 1)
+        end
+      ) do
     ids =
       for i <- 1..count do
         {:ok, a} =
@@ -82,7 +87,7 @@ defmodule Mondek.ChoiceFixture do
           [report["id"]]
         ).rows
 
-      assert {:ok, [_]} = NotificationStagingWorker.stage_choices(event, [group()], 0, 1)
+      stage.(event)
     end
   end
 

@@ -2,7 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule NotificationDispatchProfile do
   use Mondek.DataCase, async: false
-  alias Mondek.{ChoiceFixture, NotificationDispatcher}
+  alias Mondek.{ChoiceFixture, NotificationDispatch, NotificationDispatcher}
+
+  defp additional(c, count) do
+    version = NotificationDispatch.revision(c.source)
+
+    ChoiceFixture.additional(count, fn event ->
+      assert {:ok, [_]} = NotificationDispatch.stage(event, c.source, version)
+    end)
+  end
 
   defmodule Holder do
     use Oban.Worker
@@ -41,7 +49,7 @@ defmodule NotificationDispatchProfile do
   @moduletag :tmp_dir
   test "eight simultaneous omission votes fall back under quota contention", %{tmp_dir: dir} do
     c = ChoiceFixture.dispatch(dir)
-    ChoiceFixture.additional(7)
+    additional(c, 7)
 
     Repo.query!(
       "UPDATE notification_selections SET eligible=now(),deadline=now()+interval '2 seconds'"
@@ -117,7 +125,7 @@ defmodule NotificationDispatchProfile do
         end
 
       c = ChoiceFixture.dispatch(dir)
-      ChoiceFixture.additional(49)
+      additional(c, 49)
       # Align all synthetic eligibility times before starting the supervisor.
       anchor = System.monotonic_time(:microsecond)
 

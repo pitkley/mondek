@@ -74,6 +74,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
       S.record(
         %{
           id: S.string(),
+          provider: S.string(),
           routes: %{S.array(S.string()) | minItems: 1, maxItems: 16, uniqueItems: true},
           selectable: %{S.array(selectable) | maxItems: 15},
           alternatives: alternatives(send)
@@ -120,6 +121,38 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
     %{S.array(alternative) | maxItems: 15}
   end
 
+  defp provider do
+    field =
+      S.record(%{
+        code: S.string(),
+        required: S.boolean(),
+        approved: S.boolean(),
+        mapped: S.boolean(),
+        complete: S.boolean(),
+        unknown: S.enum(~w(fallback omit))
+      })
+
+    omit =
+      S.record(%{
+        action: S.string(),
+        until: %OpenApiSpex.Schema{oneOf: [S.integer(), S.enum(["material_change"])]}
+      })
+
+    outcome = S.record(%{send: S.array(S.string()), omit: S.array(omit)})
+
+    S.record(%{
+      id: S.string(),
+      transport_timeout_ms: S.integer(),
+      max_decision_ms: S.integer(),
+      status: S.enum(~w(fallback_required_input conditional)),
+      inputs: S.array(S.string()),
+      audiences: S.array(S.string()),
+      context: S.array(field),
+      reasons: S.array(S.string()),
+      outcomes: S.array(outcome)
+    })
+  end
+
   defp choice_group do
     send =
       S.record(
@@ -139,6 +172,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
     S.record(
       %{
         id: S.string(),
+        provider: provider(),
         severity: S.enum(~w(WARN CRIT)),
         impact_key: S.nullable(S.string()),
         selectable: S.array(S.string()),
@@ -338,7 +372,10 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
             })
           ),
         transitions: S.object(),
+        delegated_work: S.delegated_work(),
         existing_work: S.object(),
+        delegation:
+          S.record(%{capacity: S.object(), diagnostics: S.object(), removal: S.string()}),
         page: S.integer(),
         page_size: S.integer(),
         total: S.integer(),

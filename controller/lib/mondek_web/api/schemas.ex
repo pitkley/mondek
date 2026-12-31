@@ -11,6 +11,18 @@ defmodule MondekWeb.API.Schemas do
   def number, do: %Schema{type: :number}
   def boolean, do: %Schema{type: :boolean}
   def time, do: nullable(%Schema{type: :string, format: :"date-time"})
+
+  def delegated_work do
+    record(%{
+      pending: integer(),
+      started: integer(),
+      scheduled: integer(),
+      no_reminder: integer(),
+      earliest_due: time(),
+      undelivered_replacements: integer()
+    })
+  end
+
   def object, do: %Schema{type: :object, additionalProperties: true}
   def array(item), do: %Schema{type: :array, items: item}
   def enum(values), do: %Schema{type: :string, enum: values}
@@ -612,6 +624,7 @@ defmodule MondekWeb.API.Schemas do
             %{
               revision: integer(),
               review_token: string(),
+              delegated_work: delegated_work(),
               disclosure: string(),
               destinations: array(string()),
               drainers: array(string()),
@@ -704,6 +717,20 @@ defmodule MondekWeb.API.Schemas do
             },
             [:items, :more, :diagnostics]
           )
+
+        :review_provider_withdrawal ->
+          record(
+            %{
+              revision: integer(),
+              terms: string(),
+              work: delegated_work(),
+              review_token: string()
+            },
+            ~w(revision terms work review_token)a
+          )
+
+        :withdraw_provider ->
+          record(%{revision: integer(), work: delegated_work()}, [:revision, :work])
 
         :review_send_now ->
           record(

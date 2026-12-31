@@ -14,6 +14,8 @@ defmodule Mondek.NotificationOmission do
   @active_limit 64
   @minute_limit 16
 
+  def limits, do: %{active: @active_limit, per_minute: @minute_limit}
+
   def capacity?(_, []), do: true
 
   def capacity?(scope, omissions) do

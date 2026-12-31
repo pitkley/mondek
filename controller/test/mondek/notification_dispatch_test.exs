@@ -120,6 +120,43 @@ defmodule Mondek.NotificationDispatchTest do
     end
   end
 
+  test "a staging job after withdrawal keeps ordinary delivery", c do
+    expected = NotificationDispatch.revision(c.source)
+    NotificationDispatch.publish(c.source, nil)
+
+    assert [{:ok, rows}] =
+             ChoiceFixture.additional(1, &NotificationDispatch.stage(&1, c.source, expected))
+
+    assert Enum.any?(rows, &(&1.destination == "webhook:a"))
+    assert [[1]] = rows("SELECT count(*) FROM notification_selections")
+  end
+
+  test "a replacement cannot receive a queued reservation from an earlier publication", c do
+    expected = NotificationDispatch.revision(c.source)
+
+    assert [{:ok, [_]}] =
+             ChoiceFixture.additional(1, &NotificationDispatch.stage(&1, c.source, expected))
+
+    [[id, ^expected]] =
+      rows(
+        "SELECT id,provider_revision FROM notification_selections WHERE provider_revision IS NOT NULL"
+      )
+
+    NotificationDispatch.publish(c.source, c.config)
+    NotificationDispatch.run(id, c.source)
+
+    assert [["fallback", nil]] =
+             rows("SELECT outcome,started_at FROM notification_selections WHERE id=#{id}")
+
+    refute_receive {:request, _, _, _}
+  end
+
+  test "startup without a source releases pending choices", _ do
+    start_supervised!({NotificationDispatcher, source: nil})
+    assert [["fallback", "removed"]] = await_outcome()
+    refute_receive {:request, _, _, _}
+  end
+
   test "removal releases an in-flight call without waiting for a reply", c do
     start_supervised!({NotificationDispatcher, source: c.source})
     assert_receive {:request, pid, _, _}, 1000
@@ -157,7 +194,7 @@ defmodule Mondek.NotificationDispatchTest do
     assert DateTime.to_iso8601(ceiling) == until_at
     assert [[^ceiling]] = rows("SELECT due_at FROM notification_omissions")
     rows("UPDATE notification_omissions SET due_at=clock_timestamp()")
-    start_supervised!({NotificationDispatcher, source: c.source})
+    start_supervised!({NotificationDispatcher, source: nil})
 
     assert Enum.any?(1..100, fn _ ->
              Process.sleep(10)

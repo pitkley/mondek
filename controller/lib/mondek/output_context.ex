@@ -55,7 +55,8 @@ defmodule Mondek.OutputContext do
 
   defp field?(_), do: false
 
-  defp code?(s),
+  @doc false
+  def code?(s),
     do: is_binary(s) and s != "unknown" and Regex.match?(~r/\A[a-z][a-z0-9_]{0,31}\z/, s)
 
   def report?(report, definition, mode) do

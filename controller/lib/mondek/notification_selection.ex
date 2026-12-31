@@ -73,7 +73,15 @@ defmodule Mondek.NotificationSelection do
         end
 
       claim!(id, claims)
-      if complete, do: evaluate!(scope, set, menu, anchor, material, controls, eligible, wait_ms)
+
+      if complete do
+        material =
+          if snapshot = set[:snapshot],
+            do: Mondek.NotificationChoiceRevision.consume!(id, Enum.at(scope, 2), snapshot),
+            else: material
+
+        evaluate!(scope, set, menu, anchor, material, controls, eligible, wait_ms)
+      end
     end
   end
 
@@ -169,18 +177,32 @@ defmodule Mondek.NotificationSelection do
 
     frozen =
       menu
+      |> Map.put(:snapshot, set[:snapshot])
       |> Map.delete(:key)
       |> Map.put(:support, support)
       |> Map.put(:levels, Map.take(set.levels, menu.fact_ids))
 
     case Repo.cached_query!(
-           "SELECT id,outcome,deadline FROM notification_selections WHERE scope_id=$1 AND revision=$2",
+           """
+           SELECT id,outcome,deadline,CASE WHEN EXISTS
+             (SELECT FROM notification_provider_publications p WHERE p.id=d.provider_revision AND p.withdrawn_at IS NOT NULL)
+             THEN 'removed' ELSE result END
+           FROM notification_selections d WHERE scope_id=$1 AND revision=$2
+           """,
            [id, revision]
          ).rows do
       [] ->
         insert!(scope, anchor, policy, controls, frozen, eligible, wait_ms)
 
-      [[prior, outcome, due]] ->
+      [[prior, nil, _, "removed"]] ->
+        # A new material change may arrive before the withdrawal wake.
+        # Settle the prior generation and process the change exactly as
+        # if the deadline worker had already run.
+        :ok = choose!(prior, nil)
+        refreshed = [id, revision, cursor, NotificationOmission.ceiling(id)]
+        evaluate!(refreshed, set, menu, anchor, material, controls, eligible, wait_ms)
+
+      [[prior, outcome, due, _]] ->
         if is_nil(outcome) and not DateTime.before?(NotificationScheduler.now(), due) do
           choose!(prior, nil)
           prior
@@ -194,22 +216,28 @@ defmodule Mondek.NotificationSelection do
                    (is_nil(ceiling) or DateTime.before?(due, ceiling)), do: due, else: ceiling
 
             frozen = remaining!(id, frozen)
-            supersede!(prior)
 
-            Repo.cached_query!(
-              "UPDATE notification_choice_scopes SET revision=revision+1,material=$2 WHERE id=$1",
-              [id, material]
-            )
+            if revision == 3 or frozen.alternatives == [] or is_nil(set[:approved]) or
+                 set.approved.(frozen) do
+              supersede!(prior)
 
-            insert!(
-              [id, revision + 1, material, ceiling],
-              anchor,
-              policy,
-              controls,
-              frozen,
-              eligible,
-              wait_ms
-            )
+              Repo.cached_query!(
+                "UPDATE notification_choice_scopes SET revision=revision+1,material=$2 WHERE id=$1",
+                [id, material]
+              )
+
+              insert!(
+                [id, revision + 1, material, ceiling],
+                anchor,
+                policy,
+                controls,
+                frozen,
+                eligible,
+                wait_ms
+              )
+            else
+              prior
+            end
           else
             prior
           end
@@ -319,6 +347,11 @@ defmodule Mondek.NotificationSelection do
       ).rows
       |> MapSet.new(&hd/1)
 
+    reduce_menu(menu, settled)
+  end
+
+  @doc false
+  def reduce_menu(menu, settled) do
     fallback = Enum.reject(menu.fallback, &(&1.destination in settled))
 
     alternatives =
@@ -360,16 +393,33 @@ defmodule Mondek.NotificationSelection do
          eligible,
          wait
        ) do
+    {snapshot, menu} = Map.pop(menu, :snapshot)
+    material_stamp = if snapshot, do: Mondek.NotificationPublication.hash(snapshot.consumed)
+    control_stamp = if snapshot, do: snapshot.control
+    {publication, menu} = Map.pop(menu, :publication)
     deadline = DateTime.add(eligible, wait, :millisecond)
     deadline = if ceiling && DateTime.before?(ceiling, deadline), do: ceiling, else: deadline
 
     [[id]] =
       Repo.cached_query!(
         """
-        INSERT INTO notification_selections(scope_id,revision,event_id,policy_revision,material,controls,menu,deadline,eligible)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id
+        INSERT INTO notification_selections(scope_id,revision,event_id,policy_revision,material,controls,menu,deadline,eligible,provider_revision,material_stamp,control_stamp)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id
         """,
-        [scope, revision, event, policy, material, controls, menu, deadline, eligible]
+        [
+          scope,
+          revision,
+          event,
+          policy,
+          material,
+          controls,
+          menu,
+          deadline,
+          eligible,
+          publication,
+          material_stamp,
+          control_stamp
+        ]
       ).rows
 
     if menu.alternatives == [] or revision == 4 or
@@ -390,7 +440,7 @@ defmodule Mondek.NotificationSelection do
 
     case Repo.cached_query!(
            """
-           SELECT s.id,d.menu,d.eligible,d.deadline,s.ceiling,d.revision,d.result FROM notification_choice_scopes s
+           SELECT s.id,d.menu,d.eligible,d.deadline,s.ceiling,d.revision,d.result,d.provider_revision FROM notification_choice_scopes s
            JOIN notification_selections d ON d.scope_id=s.id AND d.revision=s.revision
            WHERE d.id=$1 AND d.outcome IS NULL FOR UPDATE OF s,d
            """,
@@ -399,8 +449,11 @@ defmodule Mondek.NotificationSelection do
       [] ->
         :stale
 
-      [[scope, menu, first, deadline, ceiling, revision, prior_result]] ->
-        result = if prior_result == "removed", do: "removed", else: result
+      [[scope, menu, first, deadline, ceiling, revision, prior_result, publication]] ->
+        result =
+          if prior_result == "removed" or Mondek.NotificationPublication.withdrawn?(publication),
+            do: "removed",
+            else: result
 
         if due_only and DateTime.before?(NotificationScheduler.now(), deadline),
           do: Repo.rollback(:not_due)

@@ -6,6 +6,7 @@
 import asyncio
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from urllib.error import HTTPError
@@ -35,6 +36,9 @@ async def observer(origin, mode, old):
     paths, refused, replies = [], [], []
     committed = []
     queued = state.batch(context=True) if mode in ("swap", "resume") else []
+    legacy = mode in ("plain", "plain-drop", "plain-resume")
+    if mode == "plain-resume":
+        queued = state.batch()
     mixed = []
     inventory = "inventory/context-v1"
     observations = "observations/context-v1"
@@ -56,7 +60,7 @@ async def observer(origin, mode, old):
                 "notification_context_v1",
                 "notification_urgency_v1",
             }
-        if path == "observations" and mode != "plain":
+        if path == "observations" and not legacy:
             assert all(
                 "context" not in result
                 for report in data["reports"]
@@ -69,7 +73,7 @@ async def observer(origin, mode, old):
                     if row["disposition"] == "current"
                 )
         elif path.startswith("observations"):
-            if mode == "drop":
+            if mode in ("drop", "plain-drop"):
                 committed.extend(response["dispositions"])
                 raise ConnectionError("controlled receipt loss")
             replies.extend(response["dispositions"])
@@ -116,11 +120,12 @@ async def observer(origin, mode, old):
                     assert queued and queued[0] == state.batch(context=True)[0]
                     assert runner.status()["context_hold"]["count"] >= 1
                     break
-                if mode == "drop" and committed:
+                if mode in ("drop", "plain-drop") and committed:
                     assert committed[0]["disposition"] == "current", committed
-                    assert state.batch(context=True)[0]["id"] == committed[0]["id"]
+                    held = state.batch() if legacy else state.batch(context=True)
+                    assert held[0]["id"] == committed[0]["id"]
                     break
-                if mode == "resume" and replies:
+                if mode in ("resume", "plain-resume") and replies:
                     assert queued and replies[0]["id"] == queued[0]["id"]
                     assert replies[0]["disposition"] == "duplicate", replies
                     assert replies[0]["original_disposition"] == "current"
@@ -131,7 +136,7 @@ async def observer(origin, mode, old):
             else:
                 await task
                 raise AssertionError("runner stopped")
-        if mode != "plain":
+        if not legacy:
             assert not {
                 "inventory",
                 "inventory/urgency-v1",
@@ -144,7 +149,7 @@ async def observer(origin, mode, old):
 
 
 def run(image, wheel):
-    from notification_upgrade import Upgrade
+    from notification_upgrade import DATABASE, RESTORED, Upgrade
     from urgency_upgrade import CHECK as PLAIN
 
     old, candidate = Upgrade(), Upgrade()
@@ -169,7 +174,7 @@ def run(image, wheel):
     def exercise(server, mode, name):
         directory = candidate.output / name
         directory.mkdir(exist_ok=True)
-        code = PLAIN.format(extra="", options="") if mode == "plain" else CHECK
+        code = PLAIN.format(extra="", options="") if mode.startswith("plain") else CHECK
         (directory / "checks.py").write_text(code)
         subprocess.run(
             [python, Path(__file__).resolve(), "observer", server.base, mode, old.base],
@@ -179,9 +184,18 @@ def run(image, wheel):
             timeout=65,
         )
 
-    def boot(server, tag):
+    def boot(server, tag, database=DATABASE):
         server.overlay.write_text(
-            json.dumps({"services": {"controller": {"image": tag}}})
+            json.dumps(
+                {
+                    "services": {
+                        "controller": {
+                            "image": tag,
+                            "environment": {"PGDATABASE": database},
+                        }
+                    }
+                }
+            )
         )
         server.steps.append(server.boot())
 
@@ -191,14 +205,19 @@ def run(image, wheel):
             server.compose("build", "target")
             boot(server, OLD)
         install("mondek==0.0.21")
-        exercise(candidate, "plain", "legacy")
+        exercise(candidate, "plain-drop", "legacy")
         candidate.compose("stop", "controller")
         boot(candidate, image)
-        exercise(candidate, "plain", "legacy")
+        exercise(candidate, "plain-resume", "legacy")
         install(Path(wheel).resolve(strict=True))
         exercise(old, "plain", "plain")
         exercise(old, "refused", "cold")
         exercise(candidate, "drop", "context")
+        candidate.compose("stop", "controller")
+        backup = candidate.postgres("pg_dump", "-Fc", DATABASE)
+        shutil.copytree(candidate.output / "context", candidate.output / "restored")
+        boot(candidate, image)
+        assert candidate.steps[-1] == candidate.steps[-2] != candidate.steps[0]
         install("mondek==0.0.21")
         downgrade = subprocess.run(
             [
@@ -226,6 +245,25 @@ def run(image, wheel):
             )
             >= 1
         )
+        candidate.compose("stop", "controller")
+        candidate.postgres("createdb", RESTORED)
+        candidate.postgres("pg_restore", "--exit-on-error", "-d", RESTORED, data=backup)
+        boot(candidate, image, RESTORED)
+        boots = "SELECT sum(boot) FROM runners"
+        original_boots = candidate.query(boots)
+        restored_boots = int(candidate.query(boots, RESTORED))
+        exercise(candidate, "resume", "restored")
+        assert int(candidate.query(boots, RESTORED)) == restored_boots + 1
+        assert candidate.query(boots) == original_boots
+        for db in (DATABASE, RESTORED):
+            assert (
+                candidate.query(
+                    "SELECT (SELECT count(*) FROM notification_provider_publications) + "
+                    "(SELECT count(*) FROM notification_selections)",
+                    db,
+                )
+                == "0"
+            )
         (candidate.output / "results.json").write_text(
             json.dumps({"images": candidate.steps, "success": True})
         )

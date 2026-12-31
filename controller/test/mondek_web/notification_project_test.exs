@@ -64,6 +64,7 @@ defmodule MondekWeb.NotificationProjectTest do
     assert_operation_response(conn)
     refute conn.resp_body =~ "never-expose"
     refute conn.resp_body =~ "private-label"
+    refute conn.resp_body =~ "private_label"
     result
   end
 
@@ -120,6 +121,116 @@ defmodule MondekWeb.NotificationProjectTest do
       "recipients",
       &(&1 ++ [%{"id" => "backup", "destinations" => ["c"], "fallback" => "c"}])
     )
+  end
+
+  test "private provider preview intersects audience grants and invalidates a changed private file",
+       %{tmp_dir: dir} do
+    connect()
+    path = Path.join(dir, "provider.json")
+    key = "MONDEK_NOTIFICATION_DECISIONS_CONFIG"
+    prior = System.get_env(key)
+    System.put_env(key, path)
+    on_exit(fn -> if prior, do: System.put_env(key, prior), else: System.delete_env(key) end)
+    project = put_in(choice_manifest(), ["choice_groups", Access.at(0), "provider"], "advisor")
+
+    schema = %{
+      "private_label" => %{
+        "values" => ["private_label", "other"],
+        "max_age_seconds" => 60,
+        "transitions" => []
+      }
+    }
+
+    config = %{
+      id: "advisor",
+      url: "https://private-label.invalid",
+      bearer_token: "never-expose",
+      timeout_ms: 1500,
+      reasons: ["urgent"],
+      roles: [
+        %{recipient: "ops", destination: "b", urgency: "immediate", role: "page_owner"},
+        %{recipient: "backup", destination: "c", urgency: "routine", role: "email_backup"}
+      ],
+      inputs: ~w(menu health requested_urgency capacity),
+      audiences: %{ops: ~w(menu health capacity), backup: ~w(menu health)},
+      context: %{
+        capacity: %{
+          required: true,
+          mappings: %{
+            Mondek.ContextEvidence.fingerprint(schema) => %{
+              key: "private_label",
+              values: %{"private_label" => "low"}
+            }
+          }
+        }
+      }
+    }
+
+    File.write!(path, Jason.encode!(config))
+    File.chmod!(path, 0o600)
+    preview = request(project)
+    assert preview["delegation"]["capacity"]["omissions"]["active"] > 0
+    row = Enum.find(preview["rows"], &(&1["selector"]["kind"] == "health"))
+    [group] = row["choice_groups"]
+
+    assert %{
+             "id" => "advisor",
+             "transport_timeout_ms" => 1500,
+             "max_decision_ms" => 2000,
+             "status" => "fallback_required_input",
+             "inputs" => ~w(health menu),
+             "audiences" => ~w(backup ops),
+             "context" => [%{"approved" => false, "mapped" => false, "unknown" => "fallback"}],
+             "outcomes" => [%{"send" => ["page_owner"]} | _]
+           } = group["provider"]
+
+    token = %{"review_token" => preview["review_token"]}
+    reserved = Mondek.NotificationTransactions.status().reserved
+
+    try do
+      Mondek.NotificationTransactions.reserve(not reserved)
+      assert request(project, token)["delegation"]["capacity"]["reserved"] != reserved
+    after
+      Mondek.NotificationTransactions.reserve(reserved)
+    end
+
+    File.write!(path, Jason.encode!(%{config | bearer_token: "rotated"}))
+    request(project, token, 409)
+    File.write!(path, Jason.encode!(%{config | audiences: %{ops: ["menu"]}}))
+    request(project, %{}, 422)
+    File.write!(path, Jason.encode!(config))
+    a = hd(Repo.all(Assignment))
+    definition = Mondek.Inventory.definition(a) |> Map.put("context_admitted", true)
+    configuration = Repo.get_by!(Mondek.Configuration, assignment_id: a.id, generation: 1)
+
+    Monitoring.change(configuration, %{
+      definition: put_in(definition, ["outputs", Access.at(0), "context"], schema)
+    })
+
+    request(project, token, 409)
+
+    File.write!(
+      path,
+      Jason.encode!(put_in(config, [:audiences, :backup], ~w(menu health capacity)))
+    )
+
+    assert Enum.any?(request(project)["rows"], fn row ->
+             Enum.any?(
+               row["choice_groups"] || [],
+               &match?(
+                 %{
+                   "provider" => %{
+                     "status" => "conditional",
+                     "context" => [%{"mapped" => true, "complete" => false}]
+                   }
+                 },
+                 &1
+               )
+             )
+           end)
+
+    File.chmod!(path, 0o644)
+    request(project, %{}, 422)
   end
 
   test "reviewed choices are preview-only and do not route directly to selectable recipients" do

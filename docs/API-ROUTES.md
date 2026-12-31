@@ -87,12 +87,14 @@ Runner communication and operator workflows use the same experimental same-relea
 | POST | `/api/v1/notification-project/review-exhausted` | Retained; explicit DTO | `ExhaustedNotificationsController.notification_project_review_exhausted` |
 | POST | `/api/v1/notification-project/review-exhausted-destination` | Retained; explicit DTO | `ExhaustedNotificationsController.notification_project_review_exhausted_destination` |
 | POST | `/api/v1/notification-project/review-legacy-recovery` | Retained; explicit DTO | `LegacyRecoveryController.notification_project_review_legacy_recovery` |
+| POST | `/api/v1/notification-project/review-provider-withdrawal` | Retained; explicit DTO | `NotificationsController.review_provider_withdrawal` |
 | POST | `/api/v1/notification-project/review-release` | Retained; explicit DTO | `NotificationsController.notification_project_review_release` |
 | POST | `/api/v1/notification-project/review-removal` | Retained; explicit DTO | `NotificationsController.notification_project_review_removal` |
 | POST | `/api/v1/notification-project/review-replacement` | Retained; explicit DTO | `NotificationsController.notification_project_review_replacement` |
 | POST | `/api/v1/notification-project/review-restore` | Retained; explicit DTO | `NotificationsController.notification_project_review_restore` |
 | POST | `/api/v1/notification-project/review-send-now` | Retained; explicit DTO | `NotificationsController.review_send_now` |
 | POST | `/api/v1/notification-project/send-now` | Retained; explicit DTO | `NotificationsController.send_now` |
+| POST | `/api/v1/notification-project/withdraw-provider` | Retained; explicit DTO | `NotificationsController.withdraw_provider` |
 | GET | `/api/v1/notifications` | Retained; explicit DTO | `NotificationsController.notifications` |
 | GET | `/api/v1/notifications/:id` | Retained; explicit DTO | `NotificationsController.notification` |
 | POST | `/api/v1/notifications/:id/retry` | Retained; explicit DTO | `NotificationsController.retry_notification` |

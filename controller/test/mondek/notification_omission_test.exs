@@ -107,6 +107,54 @@ defmodule Mondek.NotificationOmissionTest do
     assert [] == rows("SELECT FROM notification_choice_sends")
   end
 
+  test "a new material change before the withdrawal wake starts the next reassessment", c do
+    omit(c, "silent")
+
+    for material <- [1, 2] do
+      NotificationDispatch.publish(c.source, %{c.config | material: material})
+      version = NotificationDispatch.revision(c.source)
+      assert {:ok, [_]} = NotificationDispatch.stage(c.event, c.source, version)
+
+      assert [[^material, ^version]] =
+               rows(
+                 "SELECT revision,provider_revision FROM notification_selections WHERE outcome IS NULL"
+               )
+    end
+
+    assert [["removed"]] = rows("SELECT result FROM notification_selections WHERE revision=1")
+    assert [["waiting"]] = rows("SELECT state FROM notification_omissions")
+    assert [] == rows("SELECT FROM notification_choice_sends")
+  end
+
+  for change <- [:replace, :missing] do
+    test "an obsolete queued reassessment preserves existing silence on #{change}", c do
+      omit(c, "silent")
+      NotificationDispatch.publish(c.source, %{c.config | material: 1})
+      version = NotificationDispatch.revision(c.source)
+      assert {:ok, [_]} = NotificationDispatch.stage(c.event, c.source, version)
+
+      [[next, ^version]] =
+        rows("SELECT id,provider_revision FROM notification_selections WHERE outcome IS NULL")
+
+      case unquote(change) do
+        :replace ->
+          NotificationDispatch.publish(c.source, c.config)
+
+        :missing ->
+          rows(
+            "UPDATE notification_selections SET deadline=clock_timestamp() WHERE outcome IS NULL"
+          )
+
+          NotificationDispatch.recover(nil)
+      end
+
+      assert {:ok, :ok} = NotificationDispatch.release(next, "timeout", :due)
+      assert [["removed"]] = rows("SELECT result FROM notification_selections WHERE revision=1")
+      assert [["waiting"]] = rows("SELECT state FROM notification_omissions")
+      assert [] = rows("SELECT FROM notification_choice_sends")
+    end
+  end
+
   test "a provider outage during reassessment still applies fallback", c do
     omit(c)
     next = reassess(c, 1)
@@ -156,6 +204,29 @@ defmodule Mondek.NotificationOmissionTest do
         ])
       end)
     end)
+  end
+
+  @tag :siblings
+  test "withdrawal and a due sibling leave the remaining reassessment time to decide", c do
+    group = sibling_group()
+    assert {:ok, []} = NotificationStagingWorker.stage_choices(c.event, [group], 0, 1)
+    [[generation]] = rows("SELECT id FROM notification_selections")
+    assert {:ok, :ok} = choose(generation, "later")
+    assert {:ok, []} = NotificationStagingWorker.stage_choices(c.event, [group], 1, 1)
+    NotificationDispatch.publish(NotificationDispatch.new_source(), nil)
+    rows("UPDATE notification_omissions SET due_at=now() WHERE destination='b'")
+
+    rows(
+      "UPDATE notification_choice_scopes SET ceiling=(SELECT min(due_at) FROM notification_omissions)"
+    )
+
+    assert {:ok, _} = NotificationStagingWorker.stage_choices(c.event, [group], 2, 1)
+
+    assert [[2, nil]] =
+             rows("SELECT revision,outcome FROM notification_selections WHERE revision=2")
+
+    assert [["b"]] = rows("SELECT destination FROM notification_choice_sends")
+    assert [["waiting"]] = rows("SELECT state FROM notification_omissions WHERE destination='a'")
   end
 
   @tag :siblings
@@ -246,13 +317,15 @@ defmodule Mondek.NotificationOmissionTest do
 
   test "withdrawal sees a reassessment reserved in a concurrent transaction", c do
     omit(c)
+    NotificationDispatch.publish(c.source, %{c.config | material: 1})
+    version = NotificationDispatch.revision(c.source)
     parent = self()
 
     writer =
       Task.async(fn ->
         Repo.transaction(fn ->
           assert {:ok, [_]} =
-                   NotificationStagingWorker.stage_choices(c.event, c.config.groups, 1, 1)
+                   NotificationDispatch.stage(c.event, c.source, version)
 
           send(parent, :reserved)
           # Wait until withdrawal is blocked on this transaction.

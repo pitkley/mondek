@@ -26,46 +26,106 @@ defmodule Mondek.NotificationDispatch do
   # The fixture has one controller-wide source. Persist withdrawal on
   # outstanding decisions so a restart or competing deadline worker cannot
   # mistake it for a provider timeout during reassessment.
-  def publish(source, nil) do
-    :ets.insert(source, {:current, {Ecto.UUID.generate(), nil}})
+  def publish(source, config) do
+    version = Ecto.UUID.generate()
+    current = if config, do: Ecto.UUID.dump!(version)
+    reconcile(fn -> current end, fn -> :ets.insert(source, {:current, {version, config}}) end)
+  end
 
-    {:ok, _} =
+  @doc false
+  def recover(:installed), do: Mondek.NotificationPublication.restore()
+  def recover(source), do: reconcile(fn -> revision(source) end, fn -> true end)
+
+  defp reconcile(current, publish) do
+    {:ok, true} =
       Repo.transaction(fn ->
-        # Wait for reservations already in progress, then take a fresh
-        # statement snapshot that includes their committed decisions.
+        # Serialize publication with reservations. Stamp obsolete work before
+        # exposing the replacement or starting any recovery lane.
         Repo.cached_query!("SELECT pg_advisory_xact_lock(774032)", [])
 
         Repo.cached_query!(
           """
           UPDATE notification_selections SET result='removed',deadline=least(deadline,clock_timestamp())
-          WHERE outcome IS NULL
+          WHERE outcome IS NULL AND ($1::uuid IS NULL OR provider_revision<>$1)
           """,
-          []
+          [current.()]
         )
+
+        publish.()
       end)
 
     true
   end
 
-  def publish(source, config), do: :ets.insert(source, {:current, {Ecto.UUID.generate(), config}})
-
   def run(id, source) do
     with {:ok, config} <- configuration(source),
          {:ok, snapshot} when is_map(snapshot) <-
-           locked(id, fn c, d -> snapshot(c, d, config) end),
+           locked(id, fn c, d -> snapshot(c, d, config) || :changed end),
          {:ok, body, binding} <- prepare(snapshot, config),
          {:ok, ^config} <- configuration(source),
          {:ok, {:send, expires}} <-
            locked(id, fn c, d ->
              if is_nil(d.started_at) and snapshot(c, d, config) == snapshot and
                   configuration(source) == {:ok, config},
-                do: start!(id, binding, config.version)
+                do: start!(id, binding, config.version),
+                else: :changed
            end) do
       request(id, source, config, snapshot, body, binding, expires)
     else
-      _ -> release(id, if(revision(source), do: "unavailable", else: "removed"), :waiting)
+      {:ok, :reassess} ->
+        {:error, :reassess}
+
+      failure ->
+        locked(id, fn _, d ->
+          if is_nil(d.started_at) do
+            current = revision(source)
+
+            obsolete =
+              is_nil(current) or
+                (not is_nil(d.provider_revision) and d.provider_revision != current)
+
+            NotificationSelection.choose!(
+              id,
+              nil,
+              cond do
+                obsolete -> "removed"
+                failure == {:ok, :changed} -> "changed"
+                true -> "unavailable"
+              end
+            )
+          end
+        end)
     end
   end
+
+  # A delayed staging job carries only the expected publication identity.
+  # Resolve the groups under the same advisory lock as withdrawal.
+  @doc false
+  def stage(event, source, expected) when is_binary(expected) do
+    NotificationQualification.stage_choices(event, {:published, source, expected})
+  end
+
+  @doc false
+  def choices_locked(source, expected) do
+    true = Repo.in_transaction?()
+    Repo.cached_query!("SELECT pg_advisory_xact_lock_shared(774032)", [])
+
+    with {:ok, config} <- configuration(source),
+         ^expected <- Ecto.UUID.dump!(config.version) do
+      {config.groups, config.material, config.controls, 2000, expected}
+    else
+      _ -> nil
+    end
+  end
+
+  def revision(:installed) do
+    case Mondek.NotificationPublication.active() do
+      {id, _, _} -> id
+      nil -> nil
+    end
+  end
+
+  def revision(nil), do: nil
 
   def revision(source) do
     case configuration(source) do
@@ -73,6 +133,8 @@ defmodule Mondek.NotificationDispatch do
       _ -> nil
     end
   end
+
+  defp configuration(:installed), do: Mondek.NotificationPublication.configuration()
 
   defp configuration(source) do
     [{:current, {version, raw}}] = :ets.lookup(source, :current)
@@ -112,7 +174,7 @@ defmodule Mondek.NotificationDispatch do
     NotificationProvider.prepare(
       s.menu,
       config.profile,
-      config.permissions,
+      s.permissions,
       s.evidence,
       NotificationScheduler.now(),
       s.deadline,
@@ -128,11 +190,38 @@ defmodule Mondek.NotificationDispatch do
       c.live and not c.terminal and not c.done and c.revision == d.policy_revision and
         c.current.revision == c.revision
 
-    true = config.material == d.material and config.controls == d.controls
+    if config[:revision] do
+      true =
+        config.revision == d.policy_revision and
+          Ecto.UUID.dump!(config.version) == d.provider_revision
+    else
+      true = config.material == d.material and config.controls == d.controls
+    end
+
     project = Mondek.NotificationChoiceGroup.compile!(c.project, config.groups)
     kind = if c.kind == "condition", do: :condition, else: :individual
     input = %{kind: kind, episode_id: d.episode, event_ids: [c.id], facts: c.evidence["facts"]}
     [set] = NotificationPartitions.plan(c.revision, project, project, [input], c.available)
+
+    # Translate only the observation identifier. The full frozen level, pins,
+    # grants and menu still have to match below.
+    d =
+      if kind == :individual and c.id != d.event do
+        [old] = d.menu["fact_ids"]
+        [fact] = c.evidence["facts"]
+        new = fact["id"]
+
+        frozen =
+          d.menu
+          |> Map.put("fact_ids", [new])
+          |> Map.put("levels", %{new => Map.fetch!(d.menu["levels"], old)})
+          |> Map.update!("support", fn [%{"fact" => ^old} = s] -> [%{s | "fact" => new}] end)
+          |> Map.update!("covered_warning_ids", fn ids -> if old in ids, do: [new], else: [] end)
+
+        %{d | menu: frozen}
+      else
+        d
+      end
 
     menu =
       Enum.find(Mondek.NotificationOmission.menus(set), fn m ->
@@ -200,6 +289,56 @@ defmodule Mondek.NotificationDispatch do
         a <- menu.fallback,
         do: true = [f, a.recipient, a.destination] in claims
 
+    {permissions, evidence} =
+      if config[:revision] do
+        permissions = Mondek.NotificationPublication.authorize!(config, menu, c, current)
+
+        local =
+          Mondek.NotificationChoiceRevision.capture(
+            c,
+            %{menu | fallback: current.fallback, alternatives: current.alternatives},
+            config
+          )
+
+        if Mondek.NotificationPublication.hash(local.consumed) != d.material_stamp,
+          do: throw(:reassess)
+
+        true = local.control == d.control_stamp
+
+        true =
+          Enum.all?(menu.support, fn {_, _, pins} ->
+            Enum.all?(pins, fn p ->
+              i = local.evidence.contributions[p["incident_id"]]
+              i && not i.retired && i.generation == p["context_generation"]
+            end)
+          end)
+
+        {permissions, local.evidence}
+      else
+        {config.permissions, fixture_evidence(c, config, support, menu)}
+      end
+
+    %{
+      menu: menu,
+      permissions: permissions,
+      evidence: evidence,
+      eligible: d.eligible,
+      ceiling: d.ceiling,
+      deadline: d.deadline
+    }
+  rescue
+    _ in [
+      ArgumentError,
+      KeyError,
+      MatchError,
+      BadMapError,
+      FunctionClauseError,
+      Protocol.UndefinedError
+    ] ->
+      nil
+  end
+
+  defp fixture_evidence(c, config, support, menu) do
     pins = Enum.flat_map(support, & &1.pins)
     contributions = ContextEvaluation.contributions(pins)
 
@@ -217,23 +356,7 @@ defmodule Mondek.NotificationDispatch do
         ContextEvidence.current(streams, c.at) |> Map.new(&{{&1.stream_id, &1.key}, &1})
       end
 
-    %{
-      menu: menu,
-      evidence: %{contributions: contributions, rows: rows},
-      eligible: d.eligible,
-      ceiling: d.ceiling,
-      deadline: d.deadline
-    }
-  rescue
-    _ in [
-      ArgumentError,
-      KeyError,
-      MatchError,
-      BadMapError,
-      FunctionClauseError,
-      Protocol.UndefinedError
-    ] ->
-      nil
+    %{contributions: contributions, rows: rows}
   end
 
   defp start!(id, binding, version) do
@@ -242,7 +365,7 @@ defmodule Mondek.NotificationDispatch do
     case Repo.cached_query!(
            """
            UPDATE notification_selections SET provider_revision=$4,request_id=$2,started_at=clock_timestamp(),deadline=$3
-           WHERE id=$1 AND outcome IS NULL AND started_at IS NULL AND $3<=deadline AND clock_timestamp()<$3
+           WHERE id=$1 AND outcome IS NULL AND started_at IS NULL AND (provider_revision IS NULL OR provider_revision=$4) AND $3<=deadline AND clock_timestamp()<$3
            RETURNING started_at
            """,
            [id, Ecto.UUID.dump!(binding.id), binding.deadline, Ecto.UUID.dump!(version)]
@@ -324,9 +447,21 @@ defmodule Mondek.NotificationDispatch do
   end
 
   def release(id, reason, guard) do
-    locked(id, fn _, d ->
+    locked(id, fn c, d ->
+      # A failed write or invalid reply can race a control or evidence change.
+      reason =
+        with true <- not is_nil(d.material_stamp) and guard == d.request_id,
+             {:ok, config} <- configuration(:installed),
+             nil <- snapshot(c, d, config) do
+          "changed"
+        else
+          _ -> reason
+        end
+
       if (guard == :waiting and is_nil(d.started_at)) or guard == d.request_id or
-           guard == :removed,
+           (guard == :removed and
+              (is_nil(d.material_stamp) or
+                 Mondek.NotificationPublication.withdrawn?(d.provider_revision))),
          do: NotificationSelection.choose!(id, nil, reason)
     end)
   end
@@ -343,14 +478,16 @@ defmodule Mondek.NotificationDispatch do
   defp attempt(id, fun) do
     case Repo.cached_query!(
            """
-           SELECT coalesce(h.event_id,d.event_id)::text FROM notification_selections d
+           SELECT coalesce(h.event_id,d.event_id)::text,CASE WHEN d.material_stamp IS NOT NULL AND s.kind='individual' THEN s.id END FROM notification_selections d
            JOIN notification_choice_scopes s ON s.id=d.scope_id
            LEFT JOIN notification_condition_heads h ON s.kind='condition' AND h.owner_id=s.episode
            WHERE d.id=$1 AND d.outcome IS NULL
            """,
            [id]
          ).rows do
-      [[event]] ->
+      [[event, scope]] ->
+        event = if scope, do: Mondek.NotificationChoiceRevision.event(scope, event), else: event
+
         NotificationQualification.with_choice(event, fn c ->
           if c.kind == "condition" and
                Repo.cached_query!(
@@ -362,7 +499,7 @@ defmodule Mondek.NotificationDispatch do
           case Repo.cached_query!(
                  """
                  SELECT s.id,s.episode::text,s.ceiling,d.menu,d.deadline,d.eligible,d.material,d.controls,
-                   d.policy_revision,d.started_at,d.request_id::text,d.event_id::text
+                   d.policy_revision,d.started_at,d.request_id::text,d.event_id::text,d.provider_revision,d.material_stamp,d.control_stamp
                  FROM notification_choice_scopes s JOIN notification_selections d ON d.scope_id=s.id AND d.revision=s.revision
                  WHERE d.id=$1 AND d.outcome IS NULL FOR UPDATE OF s,d
                  """,
@@ -381,23 +518,37 @@ defmodule Mondek.NotificationDispatch do
                 policy,
                 started,
                 key,
-                original_event
+                original_event,
+                publication,
+                material_stamp,
+                control_stamp
               ]
             ] ->
-              fun.(c, %{
-                event: original_event,
-                scope_id: scope,
-                episode: episode,
-                ceiling: ceiling,
-                menu: menu,
-                deadline: deadline,
-                eligible: eligible,
-                material: material,
-                controls: controls,
-                policy_revision: policy,
-                started_at: started,
-                request_id: key
-              })
+              try do
+                fun.(c, %{
+                  event: original_event,
+                  provider_revision: publication,
+                  material_stamp: material_stamp,
+                  control_stamp: control_stamp,
+                  scope_id: scope,
+                  episode: episode,
+                  ceiling: ceiling,
+                  menu: menu,
+                  deadline: deadline,
+                  eligible: eligible,
+                  material: material,
+                  controls: controls,
+                  policy_revision: policy,
+                  started_at: started,
+                  request_id: key
+                })
+              catch
+                :reassess ->
+                  # Do not settle the old fallback before staging has a chance
+                  # to supersede it. The original deadline remains enforceable.
+                  Mondek.NotificationStagingWorker.enqueue!(c.id)
+                  :reassess
+              end
 
             [] ->
               :stale
