@@ -106,4 +106,31 @@ Add other participants through `selectable`, using the same scoped health mappin
 
 Declare up to 16 groups and up to 15 alternatives per group. Include both `sends` and `omissions` on every alternative, even when empty. List the complete set of sends with recipient, owned destination and urgency. Each omitted fallback destination needs exactly one disposition. Use `replaced` with a substitute send, `until_change` for silence, or `defer` with a whole number of seconds from 1 to 86,400. To lower urgency, choose a different destination and account for the original page. An unchanged Routine send keeps its ordinary grouping eligibility. New sends bypass collection. The preview's receiver text distinguishes requested from selected urgency.
 
+### Review a named provider offline
+
+Add `"provider": "advisor"` to the example’s `restore` group to see what the provider could learn. All named groups in one proposal must use the same provider. Unnamed groups still support menu comparison. Set `MONDEK_NOTIFICATION_DECISIONS_CONFIG` to an owner-only JSON file (mode `0600`) outside the repository. Use separate credentials. This example uses a placeholder.
+
+```json
+{
+  "id": "advisor",
+  "url": "https://advisor.example.invalid/choose",
+  "bearer_token": "replace-me",
+  "timeout_ms": 1500,
+  "reasons": ["urgent", "uncertain"],
+  "roles": [
+    {"recipient": "ops", "destination": "pager", "urgency": "immediate", "role": "page_owner"},
+    {"recipient": "backup", "destination": "mail", "urgency": "routine", "role": "email_backup"}
+  ],
+  "inputs": ["menu", "health", "requested_urgency"],
+  "audiences": {"ops": ["menu", "health"], "backup": ["menu", "health"]},
+  "context": {}
+}
+```
+
+Check each decision’s `provider` summary. Both audiences allow the menu and health here, so requested urgency stays private. Compare the role-based outcomes with the local fallback and alternatives. A numeric omission end is seconds from first eligibility. `material_change` means no automatic reminder. The transport timeout is within the two-second decision window, which includes queueing. Neither time bounds delivery to a receiver. Review is hypothetical and grants no permission to transmit a menu.
+
+For optional coarse evidence, add the coarse code to the relevant input lists and define it in `context`. Each field has a boolean `required` and a `mappings` object keyed by admitted schema fingerprint. A mapping specifies a source `key` and a `values` object translating local codes to allowed coarse values. Review shows whether the mapping covers all values without revealing source labels. A required field without approval or a matching mapping forces fallback. Conditional decisions still require current, unambiguous evidence at execution. Unknown optional fields are omitted.
+
+The top-level `delegation` section shows reference dispatcher limits, transaction capacity, omission quotas, current diagnostics and removal behavior. The preview token binds the private file contents, admitted and desired schemas, restrictions, capacity and inventory across pages. Changing the file requires a fresh preview, even for credential rotation. No file is read for an unnamed proposal.
+
 Inventory preview shows hypothetical scenarios separately. The [offline comparison](NOTIFICATION-COMPARISON.md#offline-choice-partitions) also handles simultaneous facts from one failure episode. Neither path contacts a provider or executes a timed replay.

@@ -202,6 +202,14 @@ defmodule MondekWeb.Router do
          API.V1.NotificationsController,
          :notification_decisions, log: false
 
+    post "/notification-project/review-provider-withdrawal",
+         API.V1.NotificationsController,
+         :review_provider_withdrawal, log: false
+
+    post "/notification-project/withdraw-provider",
+         API.V1.NotificationsController,
+         :withdraw_provider, log: false
+
     post "/notification-project/review-send-now",
          API.V1.NotificationsController,
          :review_send_now, log: false

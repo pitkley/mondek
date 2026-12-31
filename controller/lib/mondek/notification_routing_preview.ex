@@ -15,9 +15,10 @@ defmodule Mondek.NotificationRoutingPreview do
 
   def page(scopes, number), do: Enum.slice(scopes, (number - 1) * @page_size, @page_size)
 
-  def evaluate(project, scopes, available, page) do
+  def evaluate(project, scopes, available, page, approving \\ false) do
     initial = %{
       rows: [],
+      approvals: MapSet.new(),
       evaluations: 0,
       seen: MapSet.new(),
       blocked: 0,
@@ -43,9 +44,17 @@ defmodule Mondek.NotificationRoutingPreview do
             do: [row | state.rows],
             else: state.rows
 
+        approvals =
+          if approving do
+            Mondek.NotificationPublication.collect(project, scope, row, state.approvals)
+          else
+            state.approvals
+          end
+
         %{
           state
-          | rows: rows,
+          | approvals: approvals,
+            rows: rows,
             evaluations: evaluations,
             seen: MapSet.union(state.seen, marks),
             blocked: state.blocked + count(row.status == "blocked"),
@@ -57,7 +66,7 @@ defmodule Mondek.NotificationRoutingPreview do
     conflicts = possible_ties(project.routes)
     ids = MapSet.new(scopes, &NotificationProject.block_selector/1)
 
-    %{
+    report = %{
       page: page,
       page_size: @page_size,
       total: length(scopes),
@@ -70,6 +79,8 @@ defmodule Mondek.NotificationRoutingPreview do
       conflict_count: length(conflicts),
       rules: diagnostics(project, state.seen)
     }
+
+    if approving, do: {report, state.approvals}, else: report
   end
 
   @doc false
@@ -130,6 +141,7 @@ defmodule Mondek.NotificationRoutingPreview do
       |> Enum.flat_map(fn {_, actions} ->
         NotificationChoices.menus(project, project, actions, supporters, available)
       end)
+      |> Enum.map(&Mondek.NotificationProviderPreview.annotate(project, scope, &1))
 
     selectable = Enum.flat_map(groups, & &1.selectable)
 

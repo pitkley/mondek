@@ -4,6 +4,7 @@ defmodule Mondek.NotificationReviewInventory do
   @moduledoc "Bounded, read-only snapshot for an operator's notification project preview."
   import Ecto.Query
   require Mondek.NotificationUrgency
+  require Mondek.ContextEvidence
 
   alias Mondek.{
     Assignment,
@@ -33,8 +34,42 @@ defmodule Mondek.NotificationReviewInventory do
       |> Map.put(:work, work(page, at))
       |> include_context(context_page)
       |> include_restrictions(project)
+      |> include_schemas(project)
     end)
   end
+
+  @doc false
+  def delegation_boundary(project),
+    do: boundary() |> include_restrictions(project) |> include_schemas(project)
+
+  # Keep the extra schema read off the ordinary routing and activation paths.
+  defp include_schemas(inventory, %{choice_groups: _}) do
+    rows =
+      Repo.all(
+        from s in ResultStream,
+          join: a in Assignment,
+          on: a.id == s.assignment_id,
+          left_join: d in Configuration,
+          on: d.assignment_id == a.id and d.generation == a.desired_generation,
+          left_join: c in Configuration,
+          on:
+            c.assignment_id == a.id and c.generation == a.authorized_generation and
+              a.authorized_generation >= s.admission_generation,
+          where: is_nil(s.retired_at) and is_nil(a.retired_at),
+          select:
+            {s.id, Mondek.ContextEvidence.context_schema(c.definition, s.result_key),
+             Mondek.ContextEvidence.context_schema(d.definition, s.result_key)}
+      )
+
+    schemas =
+      Map.new(rows, fn {id, current, desired} -> {"output:" <> id, {current, desired}} end)
+
+    update_in(inventory.scopes, fn scopes ->
+      Enum.map(scopes, &Map.put(&1, :schemas, schemas[&1.id]))
+    end)
+  end
+
+  defp include_schemas(inventory, _), do: inventory
 
   defp include_restrictions(inventory, %{choice_groups: _} = project) do
     denied = Mondek.NotificationRestrictions.by_scope(Map.keys(project.recipients))

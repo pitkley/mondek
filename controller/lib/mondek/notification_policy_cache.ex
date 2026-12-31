@@ -78,7 +78,7 @@ defmodule Mondek.NotificationPolicyCache do
         {nil, nil}
 
       snapshot ->
-        {Map.delete(snapshot, :manifest), NotificationProject.compile!(snapshot.manifest)}
+        {Map.delete(snapshot, :manifest), NotificationProject.compile_preview!(snapshot.manifest)}
     end
   end
 

@@ -51,6 +51,24 @@ defmodule Mondek.ContextEvidence do
     now
   end
 
+  # Select only the admitted schema for this output, even for large shared
+  # incidents. Do not retain source-defined fields in the frozen route input.
+  defmacro context_schema(definition, key) do
+    quote do
+      fragment(
+        """
+        CASE WHEN ?->'context_admitted' = 'true'::jsonb THEN
+          (SELECT output->'context' FROM jsonb_array_elements(?->'outputs') AS output
+           WHERE output->>'key' = ?)
+        END
+        """,
+        unquote(definition),
+        unquote(definition),
+        unquote(key)
+      )
+    end
+  end
+
   def fingerprint(schema) do
     :crypto.hash(:sha256, :erlang.term_to_binary(schema, [:deterministic]))
     |> Base.encode16(case: :lower)

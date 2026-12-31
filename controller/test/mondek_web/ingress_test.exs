@@ -33,7 +33,9 @@ defmodule MondekWeb.IngressTest do
   end
 
   test "notification decision inspection and rescue require operator access", %{port: port} do
-    for action <- ~w(decisions review-send-now send-now), surface <- [:runner, :policy, :mcp] do
+    for action <-
+          ~w(decisions review-send-now send-now review-provider-withdrawal withdraw-provider),
+        surface <- [:runner, :policy, :mcp] do
       assert request(port, "POST", "/api/v1/notification-project/" <> action, hop(surface), "{}") =~
                "HTTP/1.1 403"
     end

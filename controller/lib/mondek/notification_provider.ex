@@ -12,17 +12,28 @@ defmodule Mondek.NotificationProvider do
   @max_request 16_384
   @max_reply 1_024
 
+  @doc false
+  def validate_vocabulary!(roles, reasons) do
+    require_valid(
+      is_list(reasons) and reasons != [] and Enum.uniq(reasons) == reasons and
+        Enum.all?(reasons, &(&1 in @reasons))
+    )
+
+    require_valid(
+      Enum.all?(roles, fn {{_, _, urgency}, role} ->
+        role in @roles and
+          ((urgency == "immediate" and String.starts_with?(role, "page_")) or
+             (urgency == "routine" and not String.starts_with?(role, "page_")))
+      end)
+    )
+  end
+
   @doc "Describe the complete menu for independent provider and audience approval."
   def review(menu, profile) do
     {identity, _, _} = menu.key
     {generation, _, _, _} = identity
     NotificationProviderFacts.validate!(profile.context)
     reasons = profile.reasons
-
-    require_valid(
-      is_list(reasons) and reasons != [] and Enum.uniq(reasons) == reasons and
-        Enum.all?(reasons, &(&1 in @reasons))
-    )
 
     require_valid(menu.decision_required and length(menu.alternatives) in 1..15)
 
@@ -42,13 +53,7 @@ defmodule Mondek.NotificationProvider do
         length(Enum.uniq(Map.values(roles))) == length(actions)
     )
 
-    require_valid(
-      Enum.all?(roles, fn {{_, _, urgency}, role} ->
-        role in @roles and
-          ((urgency == "immediate" and String.starts_with?(role, "page_")) or
-             (urgency == "routine" and not String.starts_with?(role, "page_")))
-      end)
-    )
+    validate_vocabulary!(roles, reasons)
 
     baseline = Map.new(menu.fallback, &{{&1.recipient, &1.destination}, &1.urgency})
 

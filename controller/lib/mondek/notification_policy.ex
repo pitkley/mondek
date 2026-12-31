@@ -82,36 +82,7 @@ defmodule Mondek.NotificationPolicy do
              "review_token" => review_token
            }) do
       project = NotificationProject.compile!(manifest)
-      file = Application.fetch_env!(:mondek, :notification_destinations)
-      mounted = NotificationProjectPreview.mounted_file()
-      owned = Map.keys(project.endpoints) |> Enum.sort()
-      endpoints = Map.take(NotificationActivation.endpoint_identities(file), owned)
-
-      bindings =
-        for id <- owned do
-          {identity(file, id), native_identity(id, endpoints[id]), project.endpoints[id]}
-        end
-
-      change(live, project, fn ->
-        guard_mode!(live)
-
-        if live and not live?() and Mondek.NotificationAdoption.blocks_activation?(),
-          do: Repo.rollback(:unsent_legacy_work)
-
-        if live, do: Mondek.NotificationCapacity.verify!(project)
-        NotificationProjectPreview.verify!(manifest, review_token, mounted)
-
-        case {snapshot!(expected_revision), live?(expected_revision)} do
-          {%{manifest: ^manifest, endpoints: ^endpoints}, ^live} ->
-            expected_revision
-
-          _ ->
-            check_moves!(bindings)
-            revision = record!(expected_revision, manifest, endpoints, actor, live)
-            Enum.each(bindings, &bind!(&1, revision))
-            revision
-        end
-      end)
+      install_project(project, manifest, review_token, expected_revision, actor, live, nil)
     else
       {:ok, %{valid: false}} -> {:error, :invalid_project}
       {:ok, _} -> {:error, :stale_revision}
@@ -120,6 +91,72 @@ defmodule Mondek.NotificationPolicy do
   end
 
   def install(_, _, _, _, _), do: {:error, :stale_review}
+
+  # Internal loopback qualification only. The public apply boundary stays
+  # closed to version 2 until rollout qualification.
+  if Mix.env() == :test do
+    @doc false
+    def rehearse_install(manifest, token, actor) do
+      with {:ok, %{valid: true, revision: revision}, plan} <-
+             NotificationProjectPreview.prepare_install(manifest, actor),
+           {:ok, proof} <-
+             Phoenix.Token.verify(MondekWeb.Endpoint, "review-notification-publication-v1", token,
+               max_age: 900
+             ),
+           true <- plan.project.provider_review.loopback,
+           true <- proof == plan.proof and MapSet.size(plan.approvals) > 0 do
+        install_project(plan.project, manifest, token, revision, actor, true, plan)
+      else
+        _ -> {:error, :stale_review}
+      end
+    end
+  end
+
+  defp install_project(project, manifest, review_token, expected_revision, actor, live, plan) do
+    file = Application.fetch_env!(:mondek, :notification_destinations)
+    mounted = NotificationProjectPreview.mounted_file()
+    owned = Map.keys(project.endpoints) |> Enum.sort()
+    endpoints = Map.take(NotificationActivation.endpoint_identities(file), owned)
+
+    bindings =
+      for id <- owned do
+        {identity(file, id), native_identity(id, endpoints[id]), project.endpoints[id]}
+      end
+
+    change(live, Map.delete(project, :provider_review), fn ->
+      guard_mode!(live)
+
+      if live and not live?() and Mondek.NotificationAdoption.blocks_activation?(),
+        do: Repo.rollback(:unsent_legacy_work)
+
+      if live, do: Mondek.NotificationCapacity.verify!(project)
+
+      if plan,
+        do: NotificationProjectPreview.verify_install!(project, manifest, mounted, plan),
+        else: NotificationProjectPreview.verify!(manifest, review_token, mounted)
+
+      case {snapshot!(expected_revision), live?(expected_revision)} do
+        {%{manifest: ^manifest, endpoints: ^endpoints}, ^live} when is_nil(plan) ->
+          expected_revision
+
+        _ ->
+          check_moves!(bindings)
+          revision = record!(expected_revision, manifest, endpoints, actor, live)
+
+          if plan,
+            do:
+              Mondek.NotificationPublication.publish!(
+                revision,
+                actor,
+                project.provider_review,
+                plan.approvals
+              )
+
+          Enum.each(bindings, &bind!(&1, revision))
+          revision
+      end
+    end)
+  end
 
   def review_removal do
     with file when is_map(file) <- Application.get_env(:mondek, :notification_destinations),
@@ -132,6 +169,7 @@ defmodule Mondek.NotificationPolicy do
          revision: inventory.revision,
          destinations: file.active_ids,
          drainers: Enum.sort(Map.keys(file.destinations) -- file.active_ids),
+         delegated_work: Mondek.NotificationPublication.work(),
          disclosure: :all_installation_scopes,
          scopes: Enum.map(inventory.scopes, & &1.id),
          review_token: Phoenix.Token.sign(MondekWeb.Endpoint, @remove_salt, digest)
@@ -237,6 +275,10 @@ defmodule Mondek.NotificationPolicy do
 
   defp record!(previous, manifest, endpoints, actor, live) do
     revision = previous + 1
+
+    if match?(%{manifest: %{"version" => 2}}, snapshot!(previous)) or
+         match?(%{"version" => 2}, manifest),
+       do: Mondek.NotificationPublication.withdraw!(actor)
 
     Repo.query!(
       "INSERT INTO notification_policy_snapshots(revision,manifest,endpoints,actor,live) VALUES ($1,$2,$3,$4,$5)",

@@ -34,16 +34,27 @@ class Receiver(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(json.dumps(calls).encode())
+        self.wfile.write(
+            json.dumps(
+                calls
+                if self.path == "/evidence"
+                else [[c["path"], c["body"]] for c in calls]
+            ).encode()
+        )
 
     def do_POST(self):
-        calls.append(
-            [
-                self.path,
-                json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
-            ]
+        status = (
+            503 if self.path == "/ops" and Path("/tmp/reject-ops").exists() else 204
         )
-        self.send_response(204)
+        calls.append(
+            dict(
+                path=self.path,
+                body=json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+                status=status,
+                occurrence=self.headers.get("x-mondek-occurrence"),
+            )
+        )
+        self.send_response(status)
         self.end_headers()
 
 

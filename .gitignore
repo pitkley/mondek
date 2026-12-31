@@ -15,6 +15,7 @@ deps/
 erl_crash.dump
 cover/
 /controller/priv/static/assets/
+/controller/tmp/
 
 # Python.
 .venv/

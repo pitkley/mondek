@@ -2,6 +2,8 @@
 
 **Applying a reviewed project turns on routing.** No deployment flag is required. Upgrading or previewing a proposal leaves the current delivery policy in place. Start with a [private destination file](NOTIFICATION-DESTINATIONS.md). A live revision persists across controller restarts. To return to installation-wide delivery use reviewed removal. Never edit the policy pointer directly.
 
+Before restoring, isolate provider and notification traffic and compare the backup time with the last withdrawal, recipient denials, accepted calls and manual sends. Follow [coordinated recovery](UPGRADING.md#output-context-after-0021) even if the private files still match. A restored ledger can repeat a call or reopen an earlier permission. Check current work and actual receipts before using send-now. The packaged controller continues to reject version 2 apply.
+
 ## Review and apply
 
 1. Back up PostgreSQL and matching configuration and follow the [upgrade procedure](UPGRADING.md#guarded-routing-rehearsal). Stop older controllers before migration. Keep historical receivers available until their obligations settle.
@@ -13,6 +15,8 @@
 ## Inspect routing decisions
 
 Use **Notifications → Routing decisions and reminders** to inspect delegated work, including omissions with no delivery. The list separates the original health and requested urgency from the choice and the latest delivery for each obligation. Follow the incident to check current health and acknowledge it. Filter skipped reminders separately from blocked or exhausted attempts. The counters above the list are local to the controller.
+
+Project and removal previews include `delegated_work`. Inspect pending and started decisions, reminders with a due time, omissions without an automatic reminder and undelivered replacements. A policy revision change can block a replacement that relies on a selectable grant. Its original page can remain omitted. Review the affected destinations and use send-now separately for eligible actions. Withdrawing the provider alone preserves the current delivery policy.
 
 Choose **Review send-now** on a skipped action and confirm the incident, recipient and destination. **Send now** requests up to the displayed number of deliveries through the original route. Shared conditions can have several eligible facts. Confirmation reports the number reserved. Stale or held work requires a fresh review. A reservation is not receiver acceptance. Use ordinary retry for an attempted delivery. Only internal rehearsals create delegated work while version 2 activation remains disabled.
 

@@ -17,18 +17,52 @@ defmodule Mondek.NotificationProjectPreview do
 
   @salt "notification-project-preview-v1"
 
-  def review(%{"manifest" => manifest} = request) do
-    project = NotificationProject.compile_preview!(manifest)
+  def review(request), do: preview(request, nil)
+
+  @doc false
+  def review_install(manifest, actor) do
+    with {:ok, report, _} <- prepare_install(manifest, actor), do: {:ok, report}
+  end
+
+  @doc false
+  def prepare_install(%{"version" => 2} = manifest, actor) do
+    Mondek.NotificationPolicy.validate_actor!(actor)
+    preview(%{"manifest" => manifest}, actor)
+  end
+
+  defp preview(%{"manifest" => manifest} = request, actor) do
+    project =
+      NotificationProject.compile_preview!(manifest) |> Mondek.NotificationProviderPreview.load()
+
     page = page!(request, "page")
     work_page = page!(request, "work_page")
     file = Application.get_env(:mondek, :notification_destinations)
     mounted = mounted_file()
 
     with {:ok, inventory} <- NotificationReviewInventory.read(work_page, page, project) do
-      build(project, manifest, inventory, file, mounted, page, request["review_token"])
+      inventory = with_capacity(inventory, project, manifest)
+      build(project, manifest, inventory, file, mounted, page, request["review_token"], actor)
     end
   rescue
     error in ArgumentError -> {:error, {:invalid, Exception.message(error)}}
+  end
+
+  defp with_capacity(inventory, project, manifest) do
+    if manifest["version"] == 2 do
+      capacity =
+        Mondek.NotificationTransactions.status()
+        |> Map.take([:limit, :reserved])
+        |> Map.put(:dispatcher, Mondek.NotificationDispatcher.defaults())
+        |> Map.put(:omissions, Mondek.NotificationOmission.limits())
+
+      Map.merge(inventory, %{
+        publication: Mondek.NotificationPublication.active(),
+        provider_stamp: get_in(project, [:provider_review, :stamp]),
+        decision_capacity: capacity
+      })
+    else
+      inventory
+    end
   end
 
   defp page!(request, field) do
@@ -85,7 +119,9 @@ defmodule Mondek.NotificationProjectPreview do
               Map.get(scope, :denied, []) |> Enum.uniq() |> Enum.sort()
             end)
 
-          {state, denied}
+          {:offline_provider_preview_v1, state, denied,
+           Enum.map(inventory.scopes, & &1[:schemas]), inventory[:provider_stamp],
+           inventory[:publication], Map.delete(inventory[:decision_capacity] || %{}, :reserved)}
 
         _ ->
           state
@@ -112,6 +148,8 @@ defmodule Mondek.NotificationProjectPreview do
   end
 
   @doc false
+  def verify!(%{"version" => 2}, _, _), do: Mondek.Repo.rollback(:stale_review)
+
   def verify!(manifest, token, mounted) do
     inventory = NotificationReviewInventory.boundary()
     file = Application.get_env(:mondek, :notification_destinations)
@@ -122,7 +160,17 @@ defmodule Mondek.NotificationProjectPreview do
     inventory.revision
   end
 
-  defp build(project, manifest, inventory, file, mounted, page, token) do
+  def verify_install!(project, manifest, mounted, plan) do
+    inventory =
+      NotificationReviewInventory.delegation_boundary(project) |> with_capacity(project, manifest)
+
+    file = Application.get_env(:mondek, :notification_destinations)
+
+    unless digest(manifest, inventory, file, mounted) == plan.boundary,
+      do: Mondek.Repo.rollback(:stale_review)
+  end
+
+  defp build(project, manifest, inventory, file, mounted, page, token, actor) do
     current = identity(file)
     candidate = identity(mounted)
     enabled = NotificationDelivery.enabled?()
@@ -131,9 +179,23 @@ defmodule Mondek.NotificationProjectPreview do
     if valid?(token, digest) do
       available = MapSet.new(Map.keys(current.endpoints))
 
-      review =
-        NotificationRoutingPreview.evaluate(project, inventory.scopes, available, page)
-        |> NotificationBatchPolicy.preview(project, inventory.scopes, file)
+      {review, approvals} =
+        if actor do
+          unless project[:provider_review] && Enum.all?(project.choice_groups, & &1["provider"]),
+            do: raise(ArgumentError, "Every group needs a provider")
+
+          NotificationRoutingPreview.evaluate(
+            Map.put(project, :target_revision, inventory.revision + 1),
+            inventory.scopes,
+            available,
+            page,
+            true
+          )
+        else
+          {NotificationRoutingPreview.evaluate(project, inventory.scopes, available, page), nil}
+        end
+
+      review = NotificationBatchPolicy.preview(review, project, inventory.scopes, file)
 
       missing = (Map.keys(project.endpoints) -- Map.keys(current.endpoints)) |> Enum.sort()
 
@@ -220,10 +282,36 @@ defmodule Mondek.NotificationProjectPreview do
               end
           },
           legacy_work: Mondek.NotificationAdoption.inventory(inventory.work.page),
+          delegated_work: Mondek.NotificationPublication.work(),
           existing_work: inventory.work
         })
 
-      {:ok, report}
+      report =
+        if manifest["version"] == 2 do
+          Map.put(report, :delegation, %{
+            capacity: inventory.decision_capacity,
+            diagnostics: Mondek.NotificationOmission.diagnostics(),
+            removal:
+              "Pending decisions fall back. Existing omissions keep their original terms. Review send-now separately for eligible skipped actions."
+          })
+        else
+          report
+        end
+
+      if actor do
+        proof =
+          Mondek.NotificationPublication.hash(
+            {actor, digest, Enum.sort(approvals), :preserve_existing_omissions}
+          )
+
+        approval =
+          Phoenix.Token.sign(MondekWeb.Endpoint, "review-notification-publication-v1", proof)
+
+        {:ok, %{report | review_token: approval},
+         %{boundary: digest, proof: proof, approvals: approvals, project: project}}
+      else
+        {:ok, report}
+      end
     else
       {:error,
        {:conflict,

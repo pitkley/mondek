@@ -69,6 +69,8 @@ defmodule MondekWeb.API.Contract do
           notification_project_resolve_legacy_recovery:
             "resolveLegacyRecoveryNotificationProject",
           notification_decisions: "listNotificationDecisions",
+          review_provider_withdrawal: "reviewNotificationProviderWithdrawal",
+          withdraw_provider: "withdrawNotificationProvider",
           review_send_now: "reviewNotificationSendNow",
           send_now: "sendNotificationNow",
           notification_project_list_exhausted: "listExhaustedNotificationProject",
@@ -420,6 +422,12 @@ defmodule MondekWeb.API.Contract do
           filter: S.enum(Mondek.NotificationDecisions.filters()),
           page: %{S.integer() | minimum: 1, maximum: 10000}
         })
+
+      :review_provider_withdrawal ->
+        S.record(%{})
+
+      :withdraw_provider ->
+        S.record(%{review_token: S.string()}, [:review_token])
 
       :review_send_now ->
         S.record(%{omission: S.integer()}, [:omission])

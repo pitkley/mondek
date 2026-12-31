@@ -6,25 +6,50 @@ defmodule Mondek.NotificationDispatcher do
   PostgreSQL owns the waiting queue. Neither lane uses a staging or Oban slot.
   """
   use Supervisor
-  alias Mondek.NotificationDispatcher.Lane
+  alias Mondek.NotificationDispatcher.LaneSupervisor
+
+  def defaults, do: %{active: 8, waiting: 32}
 
   def start_link(opts), do: Supervisor.start_link(__MODULE__, opts, name: __MODULE__)
 
   @impl true
   def init(opts) do
     source = Keyword.fetch!(opts, :source)
-    active = Keyword.get(opts, :active, 8)
-    waiting = Keyword.get(opts, :waiting, 32)
-    true = is_reference(source) and active in 1..8 and waiting in 0..32
+    active = Keyword.get(opts, :active, defaults().active)
+    waiting = Keyword.get(opts, :waiting, defaults().waiting)
+
+    true =
+      (source == :installed or is_nil(source) or is_reference(source)) and active in 1..8 and
+        waiting in 0..32
+
+    if source != :installed, do: Mondek.NotificationDispatch.recover(source)
 
     Supervisor.init(
       [
-        Supervisor.child_spec({Lane, {:omission, nil, 2, 0}}, id: :omission),
-        Supervisor.child_spec({Lane, {:deadline, nil, 8, 0}}, id: :deadline),
-        Supervisor.child_spec({Lane, {:dispatch, source, active, waiting}}, id: :dispatch)
+        Supervisor.child_spec({LaneSupervisor, {:omission, nil, 2, 0}}, id: :omission),
+        Supervisor.child_spec({LaneSupervisor, {:deadline, nil, 8, 0}}, id: :deadline),
+        Supervisor.child_spec({LaneSupervisor, {:dispatch, source, active, waiting}},
+          id: :dispatch
+        )
       ],
       strategy: :one_for_one
     )
+  end
+
+  # A repeatedly failing HTTP worker must not spend the restart budget of
+  # either timer. After a burst, delay only the failing lane's next start.
+  defmodule LaneSupervisor do
+    @moduledoc false
+    use Supervisor
+    def start_link(args), do: Supervisor.start_link(__MODULE__, args)
+    @impl true
+    def init(args) do
+      Supervisor.init([{Mondek.NotificationDispatcher.Lane, args}],
+        strategy: :one_for_one,
+        max_restarts: 8,
+        max_seconds: 1
+      )
+    end
   end
 
   defmodule Lane do
@@ -33,10 +58,21 @@ defmodule Mondek.NotificationDispatcher do
     alias Mondek.{NotificationDispatch, Repo}
     require Repo
 
-    def start_link(args), do: GenServer.start_link(__MODULE__, args)
+    def start_link(args) do
+      # start_link/1 runs in this lane's own supervisor.
+      previous = Process.get(:lane_started_at)
+
+      if previous,
+        do: Process.sleep(max(0, 300 - (System.monotonic_time(:millisecond) - previous)))
+
+      Process.put(:lane_started_at, System.monotonic_time(:millisecond))
+      GenServer.start_link(__MODULE__, args)
+    end
+
     @impl true
     def init({mode, source, limit, queue}) do
       {:ok, tasks} = Task.Supervisor.start_link()
+      if mode == :dispatch and source == :installed, do: send(self(), :reload)
       send(self(), :scan)
 
       {:ok,
@@ -52,6 +88,19 @@ defmodule Mondek.NotificationDispatcher do
     end
 
     @impl true
+    def handle_info(:reload, state) do
+      # Keep private file reads and database retries off the deadline lanes.
+      if Mondek.NotificationPublication.configuration() == :unavailable,
+        do: Mondek.NotificationPublication.restore()
+
+      Process.send_after(self(), :reload, 500)
+      {:noreply, state}
+    rescue
+      _ in [DBConnection.ConnectionError, Postgrex.Error] ->
+        Process.send_after(self(), :reload, 500)
+        {:noreply, state}
+    end
+
     def handle_info(:scan, state) do
       next = scan(state)
       # Refill freed deadline slots promptly during a synchronized burst.
@@ -147,7 +196,7 @@ defmodule Mondek.NotificationDispatcher do
         obsolete =
           Repo.cached_query!(
             """
-            SELECT id FROM notification_selections WHERE outcome IS NULL AND started_at IS NOT NULL
+            SELECT id FROM notification_selections WHERE outcome IS NULL AND provider_revision IS NOT NULL
               AND provider_revision IS DISTINCT FROM $1 AND NOT (id=ANY($2::bigint[]))
             ORDER BY deadline,id LIMIT $3
             """,

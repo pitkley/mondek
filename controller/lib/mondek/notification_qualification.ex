@@ -101,7 +101,16 @@ defmodule Mondek.NotificationQualification do
       unless c.kind in ~w(individual condition) and c.project == c.active,
         do: Repo.rollback(:ineligible)
 
-      stage_locked(Map.put(c, :choices, choices))
+      case choices do
+        {:published, source, expected} ->
+          case Mondek.NotificationDispatch.choices_locked(source, expected) do
+            nil -> stage_locked(c)
+            current -> stage_locked(Map.put(c, :choices, current))
+          end
+
+        fixture ->
+          stage_locked(Map.put(c, :choices, fixture))
+      end
     end)
   end
 
@@ -805,7 +814,7 @@ defmodule Mondek.NotificationQualification do
   defp stage_candidates(c, candidates) do
     if owner_id(c), do: Mondek.NotificationOmission.carry!(c, owner_id(c), candidates)
 
-    if choices = c[:choices] do
+    if choices = c[:choices] || Mondek.NotificationPublication.choices(c) do
       episode = owner_id(c)
 
       existing =

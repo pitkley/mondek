@@ -22,7 +22,13 @@ defmodule MondekWeb.API.V1.NotificationsController do
   def open_api_operation(:retry_notification),
     do: MondekWeb.API.Contract.operation(:retry_notification)
 
-  for operation <- [:notification_decisions, :review_send_now, :send_now] do
+  for operation <- [
+        :notification_decisions,
+        :review_send_now,
+        :send_now,
+        :review_provider_withdrawal,
+        :withdraw_provider
+      ] do
     def open_api_operation(unquote(operation)),
       do: MondekWeb.API.Contract.operation(unquote(operation))
   end
@@ -32,6 +38,20 @@ defmodule MondekWeb.API.V1.NotificationsController do
       reply(
         conn,
         Mondek.NotificationDecisions.list(Map.get(p, "filter", "all"), Map.get(p, "page", 1))
+      )
+
+  def review_provider_withdrawal(conn, _),
+    do:
+      decision_result(
+        conn,
+        Mondek.NotificationPublication.review_withdrawal(operator_actor(conn))
+      )
+
+  def withdraw_provider(conn, p),
+    do:
+      decision_result(
+        conn,
+        Mondek.NotificationPublication.withdraw(p["review_token"], operator_actor(conn))
       )
 
   def review_send_now(conn, p),

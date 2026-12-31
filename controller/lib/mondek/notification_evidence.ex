@@ -6,6 +6,7 @@ defmodule Mondek.NotificationEvidence do
   reject stale support but never reconstruct a transition from current state.
   """
   import Ecto.Query
+  require Mondek.ContextEvidence
   require Mondek.NotificationUrgency
 
   alias Mondek.{
@@ -36,6 +37,13 @@ defmodule Mondek.NotificationEvidence do
         "condition" -> cycles(owner, revision, evidence)
         "individual" -> {pin_individual(evidence, revision), nil}
         _ -> {evidence, nil}
+      end
+
+    evidence =
+      if kind in ~w(individual condition) do
+        pin_provider(evidence, Mondek.NotificationPolicyCache.capture_project!(revision))
+      else
+        evidence
       end
 
     Repo.query!(
@@ -152,30 +160,45 @@ defmodule Mondek.NotificationEvidence do
     end
   end
 
+  # Keep selectable grants local to their group. Never add them to ordinary
+  # recipient mappings or to the condition's delivery continuity cycles.
+  defp pin_provider(evidence, %{choice_groups: groups} = project) do
+    denied = NotificationRestrictions.by_scope(Map.keys(project.recipients))
+    pins = Enum.flat_map(evidence.facts, & &1.supporters) |> Enum.uniq_by(& &1.id)
+
+    grants =
+      for group <- groups, into: %{} do
+        mappings = project.mappings ++ group["selectable"]
+
+        visible =
+          for pin <- pins, into: %{} do
+            scope = NotificationRestrictions.scope_key(pin.id, pin.selector)
+            blocked = Map.get(denied, "*", []) ++ Map.get(denied, scope, [])
+
+            recipients =
+              for rule <- mappings,
+                  rule["recipient"] not in blocked,
+                  Mondek.NotificationRoute.matches?(pin.selector, rule["match"]),
+                  uniq: true,
+                  do: rule["recipient"]
+
+            {pin.id, recipients}
+          end
+
+        {group["id"], visible}
+      end
+
+    Map.put(evidence, :provider_grants, grants)
+  end
+
+  defp pin_provider(evidence, _), do: evidence
+
   defp pin_grants(evidence, visible) do
     if Enum.any?(evidence.facts, fn f -> Enum.any?(f.supporters, & &1.context_fingerprint) end) do
       grants = Enum.group_by(visible, &elem(&1, 1), &elem(&1, 0))
       Map.put(evidence, :context_grants, Map.new(grants, fn {id, rs} -> {id, Enum.sort(rs)} end))
     else
       evidence
-    end
-  end
-
-  # Select only the admitted schema for this output, even for large shared
-  # incidents. Do not retain source-defined fields in the frozen route input.
-  defmacrop context_schema(definition, key) do
-    quote do
-      fragment(
-        """
-        CASE WHEN ?->'context_admitted' = 'true'::jsonb THEN
-          (SELECT output->'context' FROM jsonb_array_elements(?->'outputs') AS output
-           WHERE output->>'key' = ?)
-        END
-        """,
-        unquote(definition),
-        unquote(definition),
-        unquote(key)
-      )
     end
   end
 
@@ -211,7 +234,7 @@ defmodule Mondek.NotificationEvidence do
           where: s.id == ^stream,
           select:
             {s, a, Mondek.NotificationUrgency.declarations(c.definition, s.result_key),
-             c.generation, context_schema(c.definition, s.result_key)}
+             c.generation, ContextEvidence.context_schema(c.definition, s.result_key)}
       )
 
     # The reducer's transition is independent of every legacy recipient's
@@ -305,7 +328,7 @@ defmodule Mondek.NotificationEvidence do
           order_by: i.id,
           select:
             {i, s, a, Mondek.NotificationUrgency.declarations(c.definition, s.result_key),
-             c.generation, context_schema(c.definition, s.result_key)}
+             c.generation, ContextEvidence.context_schema(c.definition, s.result_key)}
       )
 
     members =

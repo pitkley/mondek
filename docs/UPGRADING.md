@@ -12,6 +12,10 @@ The [packaged consumer-state qualification](CONSUMER-STATE-PACKAGED-QUALIFICATIO
 
 ## Output context after 0.0.21
 
+Stop writers and take a coordinated PostgreSQL backup and stopped journal copies. Record the controller image, installed wheels, signing secret reference, private configuration revisions and last accepted receiver identities. Preserve the matching files securely. Rehearse restore into a fresh database and separate journal directories with delivery and provider egress blocked. Reconcile calls since the backup against the receiver logs before allowing traffic. An older snapshot can lose the record of an accepted request, a manual rescue, a denial or a provider withdrawal. An old matching file could then authorize a withdrawn provider again. Keep provider credentials unavailable, reapply restrictions and review withdrawal before reconnecting. Never run old binaries over the migrated database.
+
+Check the same occurrence IDs, versions, obligations and destination identities across startup. Inspect the failed attempts and open Routine members before cutover, then reconcile retries and grouped members at the receivers. A healthy restart alone cannot prove that the correct endpoints received each message. See the [packaged rehearsals](../tests/e2e/README.md#output-context-upgrade).
+
 Startup migration `20270107010000` adds empty choice scopes, selections, event claims and send records. It leaves existing notification work unchanged. Only internal fixtures reserve choices. Installed policies still use deterministic delivery and cannot enable provider calls.
 
 Startup migration `20270107020000` adds nullable request identity, provider revision, timing and outcome metadata with indexes for internal choice dispatch. There is no backfill or new provider setting. Existing installations do not start a dispatcher.
@@ -23,6 +27,8 @@ Startup migration `20270107040000` adds per-action omission timers and limits se
 Startup migration `20270107050000` records omission creation and manual rescue times and indexes quota, diagnostic and retention queries. Existing fixture omissions use the recorded selection time. Rollback removes these timestamps and indexes. The original delivery ledger remains intact.
 
 Migration `20270108010000` records operator send-now reservations separately from delivery receipts. Attribution remains while the omission is retained and at least through the history window. Rolling this migration back deletes that audit. Back it up first. No provider is activated on upgrade.
+
+Migration `20270108020000` creates the notification provider publication history and per-output menu approvals. It adds nullable evidence cursors and control stamps to the existing decision ledger. No historical event gains a grant. No worker starts and no private provider file is required on upgrade. Public version 2 apply remains disabled. Rolling back drops the publication history, approvals and cursors. Restore the matching database backup, private configuration and controller signing secret together for an internal rehearsal. Changing the signing secret invalidates the private file identity and requires a fresh review.
 
 Back up PostgreSQL and each stopped runner state directory together before upgrading. Controller startup migration `20270105010000` adds an assignment admission marker, initially false. Existing raw fields do not authorize context. Upgrade controllers and [gateway routes](CONTROLLER-AUTH.md) first, then runners, then enable [output declarations](../runner/README.md#optional-output-context). No provider calls or notification changes are enabled.
 

@@ -24,7 +24,8 @@ defmodule Mondek.NotificationProject do
 
     groups =
       Enum.map(groups, fn group ->
-        fields!(group, ~w(id routes selectable alternatives))
+        fields!(group, ~w(id routes selectable alternatives provider))
+        if Map.has_key?(group, "provider"), do: Urgency.id!(group["provider"])
         grants = list!(Map.get(group, "selectable", []), 0..15, "selectable")
         Map.put(group, "selectable", Enum.map(grants, &mapping!(&1, project.recipients)))
       end)
