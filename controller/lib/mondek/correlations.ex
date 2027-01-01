@@ -65,10 +65,11 @@ defmodule Mondek.Correlations do
   @limit 250
 
   def lock!(mode \\ :exclusive) do
-    function =
-      if mode == :shared, do: "pg_advisory_xact_lock_shared", else: "pg_advisory_xact_lock"
+    require Mondek.Repo
 
-    Repo.query!("SELECT #{function}(774021)")
+    if mode == :shared,
+      do: Repo.cached_query!("SELECT pg_advisory_xact_lock_shared(774021)"),
+      else: Repo.cached_query!("SELECT pg_advisory_xact_lock(774021)")
   end
 
   def preview(proposal, at \\ Monitoring.now()), do: preview_with(proposal, at, @salt)

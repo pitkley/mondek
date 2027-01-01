@@ -187,15 +187,23 @@ defmodule Mondek.NotificationStagingWorker do
     id = Ecto.UUID.dump!(event)
 
     case Repo.cached_query!(
-           "SELECT policy_revision,staging_version,kind FROM notification_decision_work WHERE event_id=$1 AND staging_job=$2",
+           """
+           SELECT w.policy_revision,w.staging_version,w.kind,
+                  pinned.live AND active.live
+           FROM notification_decision_work w
+           JOIN notification_policy_snapshots pinned ON pinned.revision=w.policy_revision
+           CROSS JOIN notification_policy_pointer p
+           JOIN notification_policy_snapshots active ON active.revision=p.revision
+           WHERE w.event_id=$1 AND w.staging_job=$2
+           """,
            [id, job]
          ).rows do
-      [[revision, _, "monitoring"]] ->
+      [[revision, _, "monitoring", _]] ->
         Mondek.NotificationPolicyCache.warm!(revision)
         result(NotificationQualification.stage_page(event, job))
 
-      [[revision, version, kind]] ->
-        case stage(event, revision, kind) do
+      [[revision, version, kind, live]] ->
+        case stage(event, revision, kind, live) do
           :ok ->
             case Repo.cached_query!(
                    "UPDATE notification_decision_work SET staging_job=NULL WHERE event_id=$1 AND staging_job=$2 AND staging_version=$3",
@@ -214,8 +222,8 @@ defmodule Mondek.NotificationStagingWorker do
     end
   end
 
-  defp stage(event, revision, kind) do
-    if NotificationPolicy.live?(revision) and NotificationPolicy.live?() do
+  defp stage(event, revision, kind, live) do
+    if live do
       Mondek.NotificationPolicyCache.warm!(revision)
 
       if kind == "individual" do

@@ -3,6 +3,7 @@
 defmodule Mondek.MonitoringLoss do
   @moduledoc "Persisted monitoring gaps and operator episodes, independent of measured target health."
   import Ecto.Query
+  require Mondek.Repo
   import Mondek.MonitoringMembership, only: [member: 1]
 
   alias Mondek.{
@@ -35,9 +36,9 @@ defmodule Mondek.MonitoringLoss do
   # runners. Hold the sweep gate first, then serialize this runner. A hash
   # collision only adds contention. Never upgrade the shared gate.
   defp lock_runner!(runner_id) do
-    Repo.query!("SELECT pg_advisory_xact_lock_shared(774015)")
+    Repo.cached_query!("SELECT pg_advisory_xact_lock_shared(774015)")
 
-    Repo.query!("SELECT pg_advisory_xact_lock(774015, hashtext($1::uuid::text))", [
+    Repo.cached_query!("SELECT pg_advisory_xact_lock(774015, hashtext($1::uuid::text))", [
       Ecto.UUID.dump!(runner_id)
     ])
 
@@ -53,6 +54,9 @@ defmodule Mondek.MonitoringLoss do
 
     if Repo.exists?(from g in MonitoringGap, where: like(g.scope_key, "coverage:%")) do
       lock_coverage!(runner_id)
+      true
+    else
+      false
     end
   end
 
@@ -215,11 +219,37 @@ defmodule Mondek.MonitoringLoss do
   end
 
   @doc false
-  def reconcile_report!(assignment, at) do
-    lock_runner_change!(assignment.runner_id)
-    runner = Repo.get!(Runner, assignment.runner_id)
-    reconcile_loaded_runner!(runner, at, assignment.id)
-    if assignment.source_id, do: observe_coverage!(assignment.source_id, at)
+  def reconcile_report!(%{runner_id: id} = assignment, %Runner{id: id} = runner, at) do
+    coverage? = lock_runner_change!(id)
+
+    if coverage? or not healthy_report?(assignment, runner, at) do
+      reconcile_loaded_runner!(runner, at, assignment.id)
+    end
+
+    if coverage? and assignment.source_id != nil, do: observe_coverage!(assignment.source_id, at)
+  end
+
+  # Under the sweep and runner locks a healthy report has no loss work
+  # only when the entire runner has neither gaps nor an open episode.
+  # Check every active stream, including outputs omitted from this report.
+  defp healthy_report?(assignment, runner, at) do
+    scope = "runner:" <> runner.id
+
+    with true <- Monitoring.fresh?(Monitoring.iso(runner.last_seen_at), contact_seconds(), at),
+         [_ | _] = rows <-
+           Repo.cached_query!(
+             """
+             SELECT current FROM result_streams
+             WHERE assignment_id=$1 AND retired_at IS NULL
+               AND NOT EXISTS (SELECT FROM monitoring_gaps WHERE scope_key=$2)
+               AND NOT EXISTS (SELECT FROM monitoring_incidents WHERE scope_key=$2 AND status='open')
+             """,
+             [assignment.id, scope]
+           ).rows do
+      Enum.all?(rows, fn [current] -> knowledge(current, assignment, runner, at) == "fresh" end)
+    else
+      _ -> false
+    end
   end
 
   defp reconcile_loaded_runner!(%Runner{id: runner_id} = runner, at, assignment_id) do
@@ -554,7 +584,7 @@ defmodule Mondek.MonitoringLoss do
     ids = Repo.all(from g in query, select: g.identity)
     count = length(ids)
     claims_changed? = count > 0 and kind == "runner" and refresh_deferrals!(query, at)
-    members = Repo.all(from g in query, limit: @snapshot_limit)
+    members = if count == 0, do: [], else: Repo.all(from g in query, limit: @snapshot_limit)
 
     snapshot = Enum.map(members, &member/1)
 

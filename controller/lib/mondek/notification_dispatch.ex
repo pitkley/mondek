@@ -446,7 +446,27 @@ defmodule Mondek.NotificationDispatch do
     end)
   end
 
-  def release(id, reason, guard) do
+  # A stalled initial call can time out alongside every other active call.
+  # Avoid tying up the pool behind exclusive activation for work that can
+  # only restore the baseline. Early failures and reassessments still need
+  # the full live checks, including preservation of prior omissions.
+  def release(id, "unavailable", request) when is_binary(request) do
+    case Repo.cached_query!(
+           """
+           SELECT revision=0 AND deadline<=statement_timestamp()
+           FROM notification_selections WHERE id=$1 AND request_id=$2 AND outcome IS NULL
+           """,
+           [id, Ecto.UUID.dump!(request)]
+         ).rows do
+      [[true]] -> release(id, "timeout", :due)
+      [[false]] -> release_locked(id, "unavailable", request)
+      [] -> {:ok, :stale}
+    end
+  end
+
+  def release(id, reason, guard), do: release_locked(id, reason, guard)
+
+  defp release_locked(id, reason, guard) do
     locked(id, fn c, d ->
       # A failed write or invalid reply can race a control or evidence change.
       reason =

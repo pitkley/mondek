@@ -25,14 +25,14 @@ defmodule Mondek.NotificationReviewInventory do
   @health_limit @limit + 1
   @work_page 10
 
-  def read(page, context_page \\ nil, project \\ nil) do
+  def read(page, context_page \\ nil, project \\ nil, install \\ false) do
     Mondek.Investigation.read(fn ->
       at = Monitoring.now()
 
       unless Mondek.NotificationActivation.current?(),
         do: Repo.rollback(:stale_notification_config)
 
-      boundary(true, project)
+      boundary(true, project, if(install, do: :prepare, else: :full))
       |> Map.put(:work, work(page, at))
       |> include_context(context_page)
       |> include_restrictions(project)
@@ -42,6 +42,10 @@ defmodule Mondek.NotificationReviewInventory do
   @doc false
   def delegation_boundary(project),
     do: boundary(false, project) |> include_restrictions(project)
+
+  @doc false
+  def install_boundary(project),
+    do: boundary(false, project, :verify) |> include_restrictions(project)
 
   defp include_restrictions(inventory, %{choice_groups: _} = project) do
     denied = Mondek.NotificationRestrictions.by_scope(Map.keys(project.recipients))
@@ -115,19 +119,29 @@ defmodule Mondek.NotificationReviewInventory do
     boundary(live, nil)
   end
 
-  defp boundary(live, project) do
+  defp boundary(live, project, mode \\ :full) do
     schemas = match?(%{choice_groups: _}, project)
-    outputs = health(live, schemas)
+    outputs = health(live, schemas, mode)
     lost = losses(outputs, live)
     scopes = outputs ++ if(schemas, do: Enum.map(lost, &Map.put(&1, :schemas, nil)), else: lost)
     if length(scopes) > @limit, do: raise(ArgumentError, "Preview supports at most 5000 scopes")
 
-    %{
-      scopes: Enum.sort_by(scopes, & &1.id),
+    scopes = Enum.sort_by(scopes, & &1.id)
+
+    inventory = %{
+      scopes: scopes,
       revision: Mondek.NotificationPolicy.active_revision!(),
       generation:
         Repo.query!("SELECT generation, file_revision FROM notification_activation").rows
     }
+
+    if mode == :full do
+      inventory
+    else
+      {versions, clean} = Enum.unzip(Enum.map(scopes, &Map.pop(&1, :configuration_version)))
+
+      Map.put(%{inventory | scopes: clean}, :versions, versions)
+    end
   end
 
   # Only choice reviews need context. Keep the two admission markers independent
@@ -144,52 +158,82 @@ defmodule Mondek.NotificationReviewInventory do
     end
   end
 
-  defp health(live, schemas \\ false) do
-    query =
-      from s in ResultStream,
-        join: a in Assignment,
-        on: a.id == s.assignment_id,
-        left_join: d in Configuration,
-        on: d.assignment_id == a.id and d.generation == a.desired_generation,
-        left_join: c in Configuration,
-        on:
-          c.assignment_id == a.id and c.generation == a.authorized_generation and
-            a.authorized_generation != a.desired_generation,
-        left_join: i in Incident,
-        on: ^live and i.stream_id == s.id and i.status == "open",
-        left_join: m in CorrelationMembership,
-        on:
-          ^live and is_nil(m.ended_at) and
-            (m.incident_id == i.id or m.condition_incident_id == i.condition_incident_id),
-        where: is_nil(s.retired_at) and is_nil(a.retired_at),
-        limit: @health_limit,
-        select: %{
-          row:
-            {s.id, a.runner_id, a.source_id, a.source_key, s.result_key, s.environment, s.target,
-             s.condition, i.id, i.condition_incident_id, i.health, i.impacts, m.case_id,
-             a.interval_seconds, s.admission_generation, a.authorized_generation,
-             a.desired_generation}
-        }
+  defp health_query(live) do
+    from s in ResultStream,
+      join: a in Assignment,
+      on: a.id == s.assignment_id,
+      left_join: d in Configuration,
+      on: d.assignment_id == a.id and d.generation == a.desired_generation,
+      left_join: c in Configuration,
+      on:
+        c.assignment_id == a.id and c.generation == a.authorized_generation and
+          a.authorized_generation != a.desired_generation,
+      left_join: i in Incident,
+      on: ^live and i.stream_id == s.id and i.status == "open",
+      left_join: m in CorrelationMembership,
+      on:
+        ^live and is_nil(m.ended_at) and
+          (m.incident_id == i.id or m.condition_incident_id == i.condition_incident_id),
+      where: is_nil(s.retired_at) and is_nil(a.retired_at),
+      limit: @health_limit,
+      select: %{
+        row:
+          {s.id, a.runner_id, a.source_id, a.source_key, s.result_key, s.environment, s.target,
+           s.condition, i.id, i.condition_incident_id, i.health, i.impacts, m.case_id,
+           a.interval_seconds, s.admission_generation, a.authorized_generation,
+           a.desired_generation}
+      }
+  end
 
+  defp health(live, schemas \\ false, mode \\ :full) do
+    query = health_query(live)
+    # Physical row versions are strictly local to one prepare/verify pair.
+    # Include both joins and the inputs that decide admission even when a
+    # generation has no configuration row. Never put these in review tokens.
     query =
-      if schemas do
-        select_merge(query, [s, a, d, c], %{
-          current:
-            review_fields(
-              c.definition,
-              s.result_key,
-              a.authorized_generation >= s.admission_generation
-            ),
-          proposed: review_fields(d.definition, s.result_key, true)
-        })
+      if mode == :full do
+        query
       else
-        select_merge(query, [s, _a, d, c], %{
-          current: Mondek.NotificationUrgency.declaration_pair(c.definition, s.result_key),
-          proposed: Mondek.NotificationUrgency.declaration_pair(d.definition, s.result_key)
+        select_merge(query, [s, a, d, c], %{
+          version: {
+            a.id,
+            s.admission_generation,
+            a.authorized_generation,
+            a.desired_generation,
+            d.id,
+            fragment("?.xmin::text", d),
+            fragment("?.ctid::text", d),
+            c.id,
+            fragment("?.xmin::text", c),
+            fragment("?.ctid::text", c)
+          }
         })
       end
 
-    Enum.map(Repo.all(query), fn %{row: row, current: current, proposed: proposed} ->
+    query =
+      cond do
+        mode == :verify ->
+          query
+
+        schemas ->
+          select_merge(query, [s, a, d, c], %{
+            current:
+              review_fields(
+                c.definition,
+                s.result_key,
+                a.authorized_generation >= s.admission_generation
+              ),
+            proposed: review_fields(d.definition, s.result_key, true)
+          })
+
+        true ->
+          select_merge(query, [s, _a, d, c], %{
+            current: Mondek.NotificationUrgency.declaration_pair(c.definition, s.result_key),
+            proposed: Mondek.NotificationUrgency.declaration_pair(d.definition, s.result_key)
+          })
+      end
+
+    Enum.map(Repo.all(query), fn %{row: row} = result ->
       {stream, runner, source, check, output, environment, target, condition, incident, group,
        health, impacts, case_id, interval, admitted, assignment_generation, desired} = row
 
@@ -197,8 +241,8 @@ defmodule Mondek.NotificationReviewInventory do
       authorized =
         if assignment_generation && assignment_generation >= admitted, do: assignment_generation
 
-      {proposed, desired_schema} = split_fields(proposed, schemas)
-      {current, current_schema} = split_fields(current, schemas)
+      {proposed, desired_schema} = split_fields(result[:proposed], schemas and mode != :verify)
+      {current, current_schema} = split_fields(result[:current], schemas and mode != :verify)
       selector = health_selector(runner, source, check, output, environment, target, condition)
 
       scope = %{
@@ -224,6 +268,9 @@ defmodule Mondek.NotificationReviewInventory do
             }
           )
       }
+
+      scope =
+        if mode == :full, do: scope, else: Map.put(scope, :configuration_version, result.version)
 
       if schemas do
         current_schema = if authorized == desired, do: desired_schema, else: current_schema

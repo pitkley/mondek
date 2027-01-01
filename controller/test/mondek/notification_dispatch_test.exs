@@ -32,11 +32,25 @@ defmodule Mondek.NotificationDispatchTest do
   end
 
   test "one committed start precedes one bounded HTTP call, then staging wakes", c do
-    workers = for _ <- 1..4, do: run(c)
+    parent = self()
+
+    workers =
+      for _ <- 1..4 do
+        Task.async(fn ->
+          result = NotificationDispatch.run(c.id, c.source)
+          send(parent, :finished)
+          result
+        end)
+      end
+
     assert_receive {:request, pid, request, [key]}, 1000
     assert request["request_id"] == key
     assert request["purpose"] == "notification"
     assert request["facts"] == %{"health" => "CRIT"}
+
+    # Losing dispatches can briefly lock the row for their own checks.
+    # Isolate the outstanding HTTP call before probing its lock lifetime.
+    for _ <- 1..3, do: assert_receive(:finished, 1000)
 
     assert [[^key, true]] =
              rows(
@@ -118,6 +132,20 @@ defmodule Mondek.NotificationDispatchTest do
       Process.sleep(10)
       wait_for(n, tries - 1)
     end
+  end
+
+  test "deadline workers drain more than one page without dispatching expired calls" do
+    ChoiceFixture.additional(40)
+    rows("UPDATE notification_selections SET deadline=clock_timestamp()")
+    start_supervised!({NotificationDispatcher.Lane, {:deadline, nil, 8, 0}})
+    wait_for(41, 500)
+
+    assert [[41, 0]] =
+             rows(
+               "SELECT count(*),count(started_at) FROM notification_selections WHERE outcome='fallback'"
+             )
+
+    refute_receive {:request, _, _, _}
   end
 
   test "a staging job after withdrawal keeps ordinary delivery", c do
@@ -302,6 +330,23 @@ defmodule Mondek.NotificationDispatchTest do
 
     assert [[nil, nil]] = outcome()
     assert [] = rows("SELECT * FROM notification_choice_sends")
+  end
+
+  test "an expired stalled call restores baseline during exclusive activation", c do
+    task = run(c)
+    assert_receive {:request, pid, _, _}, 1000
+    rows("UPDATE notification_selections SET deadline=clock_timestamp()")
+    assert {:ok, :stale} = NotificationDispatch.release(c.id, "unavailable", Ecto.UUID.generate())
+    assert [[nil, nil]] = outcome()
+
+    assert {:ok, :verified} =
+             Mondek.NotificationActivation.exclusive(fn ->
+               send(pid, :outage)
+               assert [["fallback", "timeout"]] = await_outcome()
+               :verified
+             end)
+
+    Task.await(task)
   end
 
   test "a provider reply racing the deadline worker commits one fallback and one wake", c do

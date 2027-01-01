@@ -97,37 +97,39 @@ defmodule Mondek.NotificationCollection do
 
     if not released and
          not (p["choice_id"] != nil and DateTime.compare(deadline, row.inserted_at) != :gt) do
-      Repo.cached_query!(
-        """
-        INSERT INTO notification_window_members
-          (occurrence_id,obligation_id,incident_id,recipient,endpoint,attention_revision,version,epoch,
-           partition_key,definition,job_id,first_at,deadline,due_at,estimated_bytes,state)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12,$13,$14,'candidate')
-        """,
-        [
-          dump(row.id),
-          dump(row.obligation_id),
-          dump(row.incident_id),
-          p["recipient"],
-          p["endpoint"],
-          row.attention_revision,
-          row.message_version,
-          key,
-          definition,
-          job.id,
-          first,
-          deadline,
-          row.inserted_at,
-          estimate
-        ]
-      )
-
-      Repo.cached_query!(
-        "UPDATE occurrences SET collection_revision=0,first_eligible_at=coalesce(first_eligible_at,$2) WHERE id=$1",
-        [dump(row.id), first]
-      )
-
-      Repo.cached_query!("SELECT pg_notify('public.oban_mondek_due','{}')")
+      [[_]] =
+        Repo.cached_query!(
+          """
+          WITH member AS (
+            INSERT INTO notification_window_members
+              (occurrence_id,obligation_id,incident_id,recipient,endpoint,attention_revision,version,epoch,
+               partition_key,definition,job_id,first_at,deadline,due_at,estimated_bytes,state)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12,$13,$14,'candidate')
+            RETURNING occurrence_id,first_at
+          ), marked AS (
+            UPDATE occurrences o SET collection_revision=0,
+              first_eligible_at=coalesce(o.first_eligible_at,m.first_at)
+            FROM member m WHERE o.id=m.occurrence_id RETURNING o.id
+          )
+          SELECT pg_notify('public.oban_mondek_due','{}') FROM marked
+          """,
+          [
+            dump(row.id),
+            dump(row.obligation_id),
+            dump(row.incident_id),
+            p["recipient"],
+            p["endpoint"],
+            row.attention_revision,
+            row.message_version,
+            key,
+            definition,
+            job.id,
+            first,
+            deadline,
+            row.inserted_at,
+            estimate
+          ]
+        ).rows
 
       {1, _} =
         Repo.update_all(from(j in Oban.Job, where: j.id == ^job.id and j.state == "available"),
@@ -140,8 +142,20 @@ defmodule Mondek.NotificationCollection do
   # release can move it forward. A superseded acknowledgement's original
   # expiry must not extend an interval after it was ended manually.
   defp first_ready(row) do
-    incident = Repo.get!(Mondek.Incident, row.incident_id)
-    assignment = Repo.get!(Mondek.Assignment, incident.assignment_id)
+    # Staging already owns the assignment. Read the maintenance selectors
+    # together without loading configuration or current measurement data.
+    {incident, assignment, stream} =
+      Repo.one!(
+        from i in Mondek.Incident,
+          join: a in Mondek.Assignment,
+          on: a.id == i.assignment_id,
+          left_join: s in Mondek.ResultStream,
+          on: s.id == i.stream_id,
+          where: i.id == ^row.incident_id,
+          select:
+            {struct(i, [:id, :stream_id, :environment]),
+             struct(a, [:id, :source_id, :source_key]), struct(s, [:id, :target])}
+      )
 
     [[capture, ack, case_ack]] =
       Repo.cached_query!(
@@ -161,7 +175,7 @@ defmodule Mondek.NotificationCollection do
 
     start = Enum.min([at, DateTime.from_naive!(capture, "Etc/UTC")], DateTime)
 
-    maintenance = Mondek.Maintenance.last_release(incident, assignment, start, at)
+    maintenance = Mondek.Maintenance.last_release(incident, assignment, start, at, stream)
     ends = for %NaiveDateTime{} = t <- [ack, case_ack], do: DateTime.from_naive!(t, "Etc/UTC")
 
     [start, maintenance | ends]

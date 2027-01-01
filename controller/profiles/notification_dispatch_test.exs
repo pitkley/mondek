@@ -176,7 +176,7 @@ defmodule NotificationDispatchProfile do
 
         review =
           Task.async(fn ->
-            wait_until(deadline - 50_000)
+            wait_until(deadline - 20_000)
 
             requested = now_us()
 
@@ -197,6 +197,16 @@ defmodule NotificationDispatchProfile do
         {:ok, :ok} = Task.await(blocker)
         {requested, acquired, begin, finish, committed, reads} = Task.await(review)
         [health] = reads
+
+        IO.puts(
+          "OVERLAP " <>
+            Jason.encode!(%{
+              exclusive_ms: (committed - acquired) / 1000,
+              begin_ms: (begin - deadline) / 1000,
+              finish_ms: (finish - deadline) / 1000,
+              blocked_ms: (blocked - deadline) / 1000
+            })
+        )
 
         assert deadline <= blocked and blocked < released and blocked < finish
         assert begin < deadline and deadline < finish
@@ -233,6 +243,7 @@ defmodule NotificationDispatchProfile do
           pool_size: Repo.config()[:pool_size],
           context: context?(),
           expiry: expiry_summary(stats, times, deadline),
+          transport: Enum.frequencies_by(:ets.lookup(stats, :transport), &elem(&1, 1)),
           overlapping_jobs: overlapping,
           queries: metrics,
           held_ms: held_ms,
@@ -483,6 +494,18 @@ defmodule NotificationDispatchProfile do
 
       defp trace_expiry(meta, times, stats) do
         cond do
+          meta.query =~ "SELECT revision=0 AND deadline<=statement_timestamp()" ->
+            {:ok, %{rows: rows}} = meta.result
+
+            path =
+              case rows do
+                [[true]] -> :due
+                [[false]] -> :locked
+                [] -> :stale
+              end
+
+            :ets.insert(stats, {:transport, path})
+
           meta.query =~ "AND deadline<=statement_timestamp() AND NOT" ->
             {:ok, %{rows: rows}} = meta.result
             at = now_us()

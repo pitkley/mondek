@@ -787,7 +787,17 @@ defmodule Mondek.Monitoring do
 
           dispositions =
             Mondek.NotificationPolicyCache.during_upload(fn ->
-              Enum.map(params["reports"], &admit(&1, runner, at, mode))
+              # Only the first report per assignment can reuse the locked row.
+              # A later report must see sequence and state changes in this upload.
+              initial = Map.new(locked_assignments, &{&1.id, &1})
+
+              {results, _} =
+                Enum.map_reduce(params["reports"], initial, fn report, remaining ->
+                  {assignment, remaining} = Map.pop(remaining, report["assignment_id"])
+                  {admit(report, runner, at, mode, assignment), remaining}
+                end)
+
+              results
             end)
 
           receipt = %{"version" => 1, "dispositions" => dispositions}
@@ -802,11 +812,11 @@ defmodule Mondek.Monitoring do
     end
   end
 
-  defp admit(report, runner, at, mode) do
+  defp admit(report, runner, at, mode, locked) do
     id = report["id"]
 
     with :ok <- Mondek.Protocol.report(report, at),
-         %Assignment{} = a <- lookup_assignment(report["assignment_id"], false),
+         %Assignment{} = a <- locked || lookup_assignment(report["assignment_id"], false),
          true <- a.runner_id == runner.id and report["installation_id"] == runner.id,
          %Configuration{} = configuration <-
            Repo.get_by(Configuration, assignment_id: a.id, generation: report["generation"]),
@@ -847,7 +857,7 @@ defmodule Mondek.Monitoring do
               disposition: disposition
             })
 
-          if current?, do: reduce(a, observation, at, streams, configuration)
+          if current?, do: reduce(a, observation, at, streams, configuration, runner)
 
           %{"id" => id, "disposition" => disposition}
           |> then(fn result ->
@@ -923,7 +933,7 @@ defmodule Mondek.Monitoring do
     end)
   end
 
-  defp reduce(a, o, at, streams, configuration) do
+  defp reduce(a, o, at, streams, configuration, runner) do
     # Owner locks are held. Consume effective deadlines before this observation
     # can close an incident or replace the supporting evidence.
     if configuration.definition["context_admitted"] == true do
@@ -1012,7 +1022,7 @@ defmodule Mondek.Monitoring do
 
     # Reduce every admitted report in order. A recovery followed by another
     # failure in one upload is two episodes, never one continuous gap.
-    Mondek.MonitoringLoss.reconcile_report!(a, at)
+    Mondek.MonitoringLoss.reconcile_report!(a, runner, at)
   end
 
   defp project(a, o, at) do

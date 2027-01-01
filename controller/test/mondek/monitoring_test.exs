@@ -372,6 +372,16 @@ defmodule Mondek.MonitoringTest do
     assert Repo.aggregate(Oban.Job, :count) == 1
   end
 
+  test "ordered reports reread the sequence advanced earlier in the upload" do
+    connect()
+    latest = measurement("OK", 10)
+    reports = [latest, measurement("CRIT", 9), latest]
+    assert {:ok, %{"dispositions" => results}} = Monitoring.ingest(envelope(reports), at())
+    assert Enum.map(results, & &1["disposition"]) == ~w(current historical duplicate)
+    assert Repo.get!(Assignment, latest["assignment_id"]).last_sequence == 10
+    refute Repo.exists?(Incident)
+  end
+
   test "admission progress survives receipt pruning" do
     connect()
     report = measurement("OK", 10)

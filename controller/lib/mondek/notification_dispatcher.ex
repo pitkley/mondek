@@ -81,6 +81,7 @@ defmodule Mondek.NotificationDispatcher do
          source: source,
          limit: limit,
          queue: queue,
+         due: [],
          running: %{},
          tasks: tasks,
          retry: %{}
@@ -123,12 +124,29 @@ defmodule Mondek.NotificationDispatcher do
       {{_, id}, running} = Map.pop!(state.running, ref)
       if failed, do: Process.send_after(self(), {:retry, id}, 250)
       retry = if failed, do: Map.put(state.retry, id, true), else: state.retry
-      {:noreply, %{state | running: running, retry: retry}}
+      next = %{state | running: running, retry: retry}
+      {:noreply, if(next.due == [], do: next, else: launch_due(next))}
     end
 
     defp scan(state) do
-      jobs = jobs(state)
+      if state.mode == :deadline do
+        due = if state.due == [], do: jobs(state), else: state.due
+        launch_due(%{state | due: due})
+      else
+        launch(state, jobs(state))
+      end
+    rescue
+      _ in [DBConnection.ConnectionError, Postgrex.Error] -> state
+    end
 
+    # Cache only a bounded page of already due IDs. The transaction still
+    # checks ownership, deadline and outcome. Restart simply scans again.
+    defp launch_due(state) do
+      {jobs, due} = Enum.split(state.due, state.limit - map_size(state.running))
+      launch(%{state | due: due}, jobs)
+    end
+
+    defp launch(state, jobs) do
       Enum.reduce(jobs, state, fn {kind, id}, acc ->
         source = state.source
 
@@ -145,8 +163,6 @@ defmodule Mondek.NotificationDispatcher do
 
         put_in(acc.running[task.ref], {kind, id})
       end)
-    rescue
-      _ in [DBConnection.ConnectionError, Postgrex.Error] -> state
     end
 
     defp jobs(%{mode: :omission, running: busy, limit: limit, retry: retry}) do
@@ -168,7 +184,7 @@ defmodule Mondek.NotificationDispatcher do
     defp jobs(%{mode: :deadline, running: busy, limit: limit}) when map_size(busy) == limit,
       do: []
 
-    defp jobs(%{mode: :deadline, running: busy, limit: limit, retry: retry}) do
+    defp jobs(%{mode: :deadline, running: busy, retry: retry}) do
       ids = Enum.map(Map.values(busy), &elem(&1, 1))
 
       rows =
@@ -176,9 +192,9 @@ defmodule Mondek.NotificationDispatcher do
           """
           SELECT id FROM notification_selections WHERE outcome IS NULL
             AND deadline<=statement_timestamp() AND NOT (id=ANY($1::bigint[]))
-          ORDER BY deadline,id LIMIT $2
+          ORDER BY deadline,id LIMIT 40
           """,
-          [ids ++ Map.keys(retry), limit - length(ids)]
+          [ids ++ Map.keys(retry)]
         ).rows
 
       for [id] <- rows, do: {:deadline, id}

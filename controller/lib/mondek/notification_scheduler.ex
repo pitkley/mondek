@@ -8,6 +8,7 @@ defmodule Mondek.NotificationScheduler do
   """
   use GenServer
   require Logger
+  require Mondek.Repo
   alias Mondek.{NotificationCaseProbe, Repo}
 
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
@@ -91,7 +92,7 @@ defmodule Mondek.NotificationScheduler do
   end
 
   def now do
-    [[at]] = Repo.query!("SELECT clock_timestamp()").rows
+    [[at]] = Repo.cached_query!("SELECT clock_timestamp()").rows
     at
   end
 
