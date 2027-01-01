@@ -35,6 +35,44 @@ defmodule Mondek.ChoiceFixture do
     %{event: event, episode: episode}
   end
 
+  def private_provider(dir, timeout) do
+    key = "MONDEK_NOTIFICATION_DECISIONS_CONFIG"
+    old = System.get_env(key)
+    path = Path.join(dir, "private.json")
+
+    ExUnit.Callbacks.on_exit(fn ->
+      if old, do: System.put_env(key, old), else: System.delete_env(key)
+      Mondek.NotificationTransactions.reserve(false)
+    end)
+
+    server =
+      ExUnit.Callbacks.start_supervised!(
+        Supervisor.child_spec({Bandit, plug: {__MODULE__, self()}, ip: {127, 0, 0, 1}, port: 0},
+          id: :private_provider
+        )
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+
+    profile = %{
+      id: "advisor",
+      url: "http://127.0.0.1:#{port}/choose",
+      bearer_token: "private-token",
+      timeout_ms: timeout,
+      reasons: ["urgent"],
+      inputs: ~w(menu health),
+      audiences: %{ops: ~w(menu health)},
+      context: %{},
+      roles: [%{recipient: "ops", destination: "a", urgency: "immediate", role: "page_owner"}]
+    }
+
+    File.write!(path, Jason.encode!(profile))
+    File.chmod!(path, 0o600)
+    System.put_env(key, path)
+
+    {path, profile}
+  end
+
   def group do
     omit = %{"recipient" => "ops", "destination" => "a"}
 
@@ -63,6 +101,10 @@ defmodule Mondek.ChoiceFixture do
           assert {:ok, [_]} = NotificationStagingWorker.stage_choices(event, [group()], 0, 1)
         end
       ) do
+    count |> assignments() |> fire(stage)
+  end
+
+  def assignments(count) do
     ids =
       for i <- 1..count do
         {:ok, a} =
@@ -77,6 +119,10 @@ defmodule Mondek.ChoiceFixture do
 
     {:ok, _} = connect(%{"prepared" => Map.new(ids, &{&1, 1})})
 
+    ids
+  end
+
+  def fire(ids, stage) do
     for id <- ids do
       report = measurement("CRIT", 1, %{"assignment_id" => id})
       assert disposition(ingest(report)) == "current"

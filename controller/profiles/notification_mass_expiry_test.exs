@@ -18,6 +18,16 @@ defmodule NotificationMassExpiryProfile do
       key = make_ref()
       :ok = :telemetry.attach(key, [:mondek, :repo, :query], &__MODULE__.observe/4, {self(), key})
       on_exit(fn -> :telemetry.detach(key) end)
+
+      table =
+        if @mode in ["qualify", "control"] do
+          table = :ets.new(:report_queries, [:public, :duplicate_bag])
+          :ok = :telemetry.attach(table, [:mondek, :repo, :query], &__MODULE__.timing/4, table)
+          on_exit(fn -> :telemetry.detach(table) end)
+          table
+        end
+
+      sampler = if table, do: Task.async(fn -> sample([]) end)
       background = NotificationIngestion.start(probe)
       started = System.monotonic_time(:millisecond)
 
@@ -25,8 +35,11 @@ defmodule NotificationMassExpiryProfile do
         Process.sleep(750)
       else
         try do
-          start_supervised!(ContextExpiry)
+          scanner = start_supervised!(ContextExpiry)
           await_expiry(started + 30_000)
+          # PostgreSQL may expose the final commit before the worker emits its timing.
+          # Finish that callback before shutting down the registered process.
+          :sys.get_state(scanner)
         after
           stop_supervised!(ContextExpiry)
         end
@@ -34,6 +47,16 @@ defmodule NotificationMassExpiryProfile do
 
       elapsed = System.monotonic_time(:millisecond) - started
       results = NotificationIngestion.stop(background)
+
+      diagnostics =
+        if sampler do
+          send(sampler.pid, :stop)
+          snapshots = Task.await(sampler)
+          :ok = :telemetry.detach(table)
+          timings = :ets.lookup(table, background.pid)
+          assert timings != []
+          {timings, snapshots}
+        end
 
       stats =
         Map.drop(results, [:samples])
@@ -73,7 +96,7 @@ defmodule NotificationMassExpiryProfile do
                 last > sample.started_us,
                 do: page
 
-          %{position: index, pages: overlapping}
+          Map.merge(%{position: index, pages: overlapping}, delays(sample, diagnostics))
         end
 
       IO.puts(
@@ -103,6 +126,61 @@ defmodule NotificationMassExpiryProfile do
   end
 
   def observe(_, _, _, _), do: :ok
+
+  # Retain durations only. The profile never needs SQL text or parameters.
+  def timing(_, %{query_time: time}, _, table) do
+    :ets.insert(
+      table,
+      {self(), System.monotonic_time(:microsecond),
+       System.convert_time_unit(time, :native, :microsecond)}
+    )
+  end
+
+  def timing(_, _, _, _), do: :ok
+
+  defp sample(acc) do
+    before = System.monotonic_time(:microsecond)
+
+    [[waiting]] =
+      Repo.query!(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'"
+      ).rows
+
+    after_query = System.monotonic_time(:microsecond)
+
+    receive do
+      :stop -> acc
+    after
+      10 ->
+        resumed = System.monotonic_time(:microsecond)
+        sample([{before, resumed, waiting, max(0, resumed - after_query - 10_000)} | acc])
+    end
+  end
+
+  defp delays(_, nil), do: %{}
+
+  defp delays(s, {timings, snapshots}) do
+    queries = for {_, at, us} <- timings, at >= s.started_us and at <= s.finished_us, do: us
+
+    overlaps =
+      for {first, last, waiting, gap} <- snapshots,
+          first < s.finished_us and last > s.started_us,
+          do: {waiting, gap}
+
+    gap = Enum.max(Enum.map(overlaps, &elem(&1, 1)), fn -> nil end)
+
+    %{
+      queries: length(queries),
+      query_ms: Enum.sum(queries) / 1000,
+      longest_query_ms: Enum.max(queries, fn -> 0 end) / 1000,
+      checkout_ms: s.checkout_ms,
+      activation_ms: s.activation_ms,
+      loss_lock_ms: s.loss_lock_ms,
+      lock_samples: Enum.count(overlaps, fn {n, _} -> n > 0 end),
+      samples: length(overlaps),
+      sampler_lateness_ms: if(gap, do: gap / 1000)
+    }
+  end
 
   defp await_expiry(limit) do
     assert System.monotonic_time(:millisecond) < limit

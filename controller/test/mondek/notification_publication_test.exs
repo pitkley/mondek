@@ -26,36 +26,7 @@ defmodule Mondek.NotificationPublicationTest do
     NotificationFanout.configure(dir)
     unless ctx[:empty_source_fixture], do: connect()
     unless ctx[:empty_source_fixture], do: NotificationComparisonFixture.install!()
-    key = "MONDEK_NOTIFICATION_DECISIONS_CONFIG"
-    old = System.get_env(key)
-    path = Path.join(dir, "private.json")
-
-    on_exit(fn ->
-      if old, do: System.put_env(key, old), else: System.delete_env(key)
-      Mondek.NotificationTransactions.reserve(false)
-    end)
-
-    server =
-      start_supervised!({Bandit, plug: {ChoiceFixture, self()}, ip: {127, 0, 0, 1}, port: 0})
-
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-
-    profile = %{
-      id: "advisor",
-      url: "http://127.0.0.1:#{port}/choose",
-      bearer_token: "private-token",
-      timeout_ms: 1500,
-      reasons: ["urgent"],
-      inputs: ~w(menu health),
-      audiences: %{ops: ~w(menu health)},
-      context: %{},
-      roles: [%{recipient: "ops", destination: "a", urgency: "immediate", role: "page_owner"}]
-    }
-
-    File.write!(path, Jason.encode!(profile))
-    File.chmod!(path, 0o600)
-    System.put_env(key, path)
-
+    {path, profile} = ChoiceFixture.private_provider(dir, 1500)
     %{path: path, profile: profile, manifest: if(!ctx[:empty_source_fixture], do: manifest())}
   end
 

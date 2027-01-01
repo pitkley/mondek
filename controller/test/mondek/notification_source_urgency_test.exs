@@ -40,6 +40,109 @@ defmodule Mondek.NotificationSourceUrgencyTest do
     ).rows
   end
 
+  test "inventory skips malformed legacy outputs and selects the admitted output by key" do
+    check = Map.put(F.check(), "urgency", %{"warn" => "routine"})
+    [a] = F.assignments(publish([check]))
+    config = Repo.get_by!(Mondek.Configuration, assignment_id: a.id, generation: 1)
+
+    read = fn definition ->
+      Monitoring.change(config, %{definition: definition})
+
+      scope =
+        Mondek.NotificationReviewInventory.boundary().scopes
+        |> Enum.find(&(&1.selector["check_key"] == a.source_key))
+
+      scope.source_urgency.current
+    end
+
+    assert read.(%{"outputs" => "legacy"}) == %{}
+
+    for marker <- ["true", 1, false, nil] do
+      assert read.(%{"urgency_admitted" => marker, "outputs" => "legacy"}) == %{}
+    end
+
+    other = %{"key" => "other", "urgency" => %{"crit" => "immediate"}}
+    health = %{"key" => "health", "urgency" => %{"crit" => "routine"}}
+    definition = %{"urgency_admitted" => true, "outputs" => [other]}
+    assert read.(definition) == %{"check" => %{}, "output" => %{}}
+
+    assert read.(%{definition | "outputs" => [other, health]}) ==
+             %{"check" => %{}, "output" => health["urgency"]}
+  end
+
+  test "choice reviews retain an explicit nil schema for coverage loss" do
+    p =
+      F.publication(
+        [F.candidate(F.check())],
+        Map.take(control(), ~w(installation_id session_id boot))
+      )
+
+    assert {:ok, _} = Inventory.reconcile(p, at())
+    assert {:ok, _} = F.activate(p)
+
+    project = %{choice_groups: [], recipients: %{}}
+    inventory = Mondek.NotificationReviewInventory.delegation_boundary(project)
+    assert [%{schemas: nil}] = Enum.filter(inventory.scopes, &(&1.selector["kind"] == "coverage"))
+  end
+
+  test "choice reviews bind schemas independently of urgency and only after output admission" do
+    alias Mondek.{Configuration, NotificationReviewInventory, ResultStream}
+    [a] = F.assignments(publish([Map.put(F.check(), "urgency", %{"warn" => "routine"})]))
+    stream = Repo.get_by!(ResultStream, assignment_id: a.id)
+    first = Repo.get_by!(Configuration, assignment_id: a.id, generation: 1)
+    project = %{choice_groups: [], recipients: %{}}
+    old = %{"old" => %{"type" => "boolean"}}
+    next = %{"next" => %{"type" => "boolean"}}
+
+    read = fn ->
+      inventory = NotificationReviewInventory.delegation_boundary(project)
+      {:ok, preview} = NotificationReviewInventory.read(1, nil, project)
+      assert inventory.scopes == preview.scopes
+      assert [%{schemas: nil}] = Enum.filter(inventory.scopes, &(&1.selector["kind"] == "runner"))
+      Enum.find(inventory.scopes, &(&1.id == "output:" <> stream.id))
+    end
+
+    assert read.().schemas == {nil, nil}
+
+    definition = %{
+      "context_admitted" => true,
+      "outputs" => [
+        %{"key" => "other", "context" => next},
+        %{"key" => "health", "context" => old}
+      ]
+    }
+
+    Monitoring.change(first, %{definition: definition})
+    assert read.().schemas == {old, old}
+    assert read.().source_urgency.current == %{}
+
+    proposed =
+      first.definition
+      |> Map.put("context_admitted", true)
+      |> put_in(["outputs", Access.at(0), "context"], next)
+
+    second =
+      Repo.insert!(%Configuration{
+        assignment_id: a.id,
+        generation: 2,
+        params: first.params,
+        saved_at: at(),
+        definition: proposed
+      })
+
+    a = Monitoring.change(a, %{desired_generation: 2})
+    assert read.().schemas == {old, next}
+    assert read.().source_urgency.desired["check"] == %{"warn" => "routine"}
+
+    Monitoring.change(stream, %{admission_generation: 2})
+    assert read.().schemas == {nil, next}
+    Monitoring.change(a, %{authorized_generation: 2})
+    assert read.().schemas == {next, next}
+    Monitoring.change(second, %{definition: Map.put(proposed, "context_admitted", "true")})
+    assert read.().schemas == {nil, nil}
+    refute Enum.any?(NotificationReviewInventory.boundary().scopes, &Map.has_key?(&1, :schemas))
+  end
+
   test "output exception is frozen before staging and never disclosed in retries" do
     check =
       F.check()
@@ -94,6 +197,26 @@ defmodule Mondek.NotificationSourceUrgencyTest do
       [fast, slow] = F.assignments(p)
       assert disposition(ingest(sample(slow, "CRIT", 1))) == "current"
       [[event, original]] = work()
+      critical = Enum.find(original["facts"], &(&1["severity"] == "CRIT"))
+      [supporter] = critical["supporters"]
+      assert supporter["incident_id"] == Repo.get_by!(Incident, assignment_id: slow.id).id
+      assert supporter["severity"] == "CRIT"
+      assert supporter["context_generation"] == slow.authorized_generation
+      assert supporter["declarations"]["check"] == %{"crit" => "routine"}
+
+      assert supporter["selector"] == %{
+               "kind" => "health",
+               "runner_id" => slow.runner_id,
+               "source_id" => slow.source_id,
+               "check_key" => slow.source_key,
+               "output_key" => "health",
+               "environment" => "production",
+               "target_kind" => "service",
+               "target_key" => "service",
+               "condition_namespace" => "shared.storage",
+               "condition_key" => "orders.disk"
+             }
+
       assert {:ok, [first | _]} = Q.stage(event)
       assert first.projection["delivery_class"] == "routine"
       assert disposition(ingest(sample(fast, "CRIT", 1))) == "current"

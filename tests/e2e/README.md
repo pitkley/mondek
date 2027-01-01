@@ -12,7 +12,7 @@ Reconnect samples the runner's bounded spool throughout controller restart while
 
 Use a local candidate controller and wheel. The manual test installs the published 0.0.21 wheel and needs the pinned 0.0.21 controller image. It uses two disposable Compose projects on loopback. It checks ordinary traffic in both directions, migration, refused feature paths across discovery and submission, a lost receipt, journal downgrade refusal and duplicate identity after restart. A stopped database and journal pair is restored separately. The restored runner must advance only the restored database and recover the same duplicate receipt.
 
-The second test holds an Immediate retry and two Routine members in an open window on the old controller. It verifies destination and obligation continuity, receiver counts, failed-attempt identities, preview-only version 2 and a second startup. Both rehearsals require a local Docker engine. They leave the provider disabled.
+The second test holds an Immediate retry and two Routine members in an open window on the old controller. It restores a stopped backup offline and compares pending work, destination and obligation identities and failed attempts. It then upgrades the original database and checks the retried body and occurrence header, receiver counts across a second startup and preview-only version 2. Both rehearsals require a local Docker engine. They leave the provider disabled.
 
 ```sh
 wheels=$(mktemp -d)
