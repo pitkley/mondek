@@ -164,6 +164,8 @@ devenv shell -- env MONDEK_RESTART=accepted MONDEK_RELAY_US=750 python3 tests/pe
 
 ### Populated notification upgrades
 
+See the [0.0.21 packaged rehearsals](../tests/e2e/README.md#output-context-upgrade) for an open Routine window, a pending Immediate retry, lost receipts and coordinated journal restore. The [installed dispatcher qualification](NOTIFICATION-CAPACITY.md#installed-dispatcher-qualification) covers test-build publication, process crashes and withdrawal after restore.
+
 Use an isolated PostgreSQL service on port 55433. From the repository root run these commands separately. Set the variables inside the devenv shell so the requested checkpoint reaches the relay.
 
 ```sh

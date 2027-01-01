@@ -30,11 +30,12 @@ defmodule Mondek.NotificationRoutingPreview do
 
     state =
       scopes
-      |> Enum.with_index()
-      |> Enum.reduce(initial, fn {scope, index}, state ->
+      |> groups(project, offset, approving)
+      |> Enum.reduce(initial, fn [{scope, index} | _] = group, state ->
+        size = length(group)
         {row, marks} = review_scope(project, scope, available)
 
-        evaluations = state.evaluations + length(row.actions) + choice_cost(row)
+        evaluations = state.evaluations + size * (length(row.actions) + choice_cost(row))
 
         if evaluations > 100_000,
           do: raise(ArgumentError, "Preview exceeds 100000 action scenarios")
@@ -57,14 +58,21 @@ defmodule Mondek.NotificationRoutingPreview do
             rows: rows,
             evaluations: evaluations,
             seen: MapSet.union(state.seen, marks),
-            blocked: state.blocked + count(row.status == "blocked"),
-            excluded: state.excluded + count(row.status == "intentionally_blocked"),
-            missed_immediate: state.missed_immediate + row.missed_immediate
+            blocked: state.blocked + size * count(row.status == "blocked"),
+            excluded: state.excluded + size * count(row.status == "intentionally_blocked"),
+            missed_immediate: state.missed_immediate + size * row.missed_immediate
         }
       end)
 
     conflicts = possible_ties(project.routes)
-    ids = MapSet.new(scopes, &NotificationProject.block_selector/1)
+
+    unknown_blocks =
+      if MapSet.size(project.blocks) == 0 do
+        []
+      else
+        ids = MapSet.new(scopes, &NotificationProject.block_selector/1)
+        MapSet.difference(project.blocks, ids) |> Enum.sort()
+      end
 
     report = %{
       page: page,
@@ -74,7 +82,7 @@ defmodule Mondek.NotificationRoutingPreview do
       blocked: state.blocked,
       missed_immediate: state.missed_immediate,
       excluded: state.excluded,
-      unknown_blocks: MapSet.difference(project.blocks, ids) |> Enum.sort(),
+      unknown_blocks: unknown_blocks,
       conflicts: Enum.take(conflicts, 100),
       conflict_count: length(conflicts),
       rules: diagnostics(project, state.seen)
@@ -85,17 +93,45 @@ defmodule Mondek.NotificationRoutingPreview do
 
   @doc false
   def issues(project, scopes, available) do
-    for scope <- scopes,
-        {row, _} = review_scope(project, scope, available),
+    for [{first, _} | _] = group <- groups(scopes, project, nil, false),
+        {row, _} = review_scope(project, first, available),
         {reason, urgent} <- failures(row) ++ choice_failures(row),
+        {scope, _} <- group,
         into: %{} do
       key =
         :crypto.hash(
           :sha256,
-          :erlang.term_to_binary({row.block_selector, reason}, [:deterministic])
+          :erlang.term_to_binary({NotificationProject.block_selector(scope), reason}, [
+            :deterministic
+          ])
         )
 
       {Base.encode16(key, case: :lower), urgent}
+    end
+  end
+
+  # Only off-page aggregate counts and diagnostics can share an evaluation.
+  # Without overrides or blocks, the rules inspect only their match keys,
+  # current urgency, impacts and denials. Always keep full rows and approvals
+  # individual, and derive each issue identity from its own scope.
+  defp groups(scopes, project, offset, approving) do
+    indexed = Enum.with_index(scopes)
+
+    if approving or Map.has_key?(project, :choice_groups) or project.overrides != [] or
+         MapSet.size(project.blocks) > 0 do
+      Enum.map(indexed, &[&1])
+    else
+      keys =
+        Enum.flat_map(project.mappings ++ project.routes, &Map.keys(&1["match"])) |> Enum.uniq()
+
+      Enum.chunk_by(indexed, fn
+        {%{selector: %{"kind" => "health"} = fact} = scope, index}
+        when is_nil(offset) or index < offset or index >= offset + @page_size ->
+          {Map.take(fact, keys), scope[:source_urgency][:current], scope.impacts, scope[:denied]}
+
+        {_, index} ->
+          index
+      end)
     end
   end
 

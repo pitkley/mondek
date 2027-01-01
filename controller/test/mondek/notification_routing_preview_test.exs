@@ -46,6 +46,73 @@ defmodule Mondek.NotificationRoutingPreviewTest do
     NotificationRoutingPreview.evaluate(project, scopes, MapSet.new(~w(mail pager other)), page)
   end
 
+  test "aggregate routing keeps each visible row and each failure identity across pages" do
+    scopes =
+      for n <- 1..35 do
+        scope = %{
+          @scope
+          | id: "output:#{n}",
+            selector: %{@selector | "check_key" => "check-#{n}"}
+        }
+
+        case n do
+          6 -> Map.put(scope, :denied, ["ops"])
+          7 -> %{scope | selector: %{@selector | "source_id" => "other"}}
+          8 -> Map.put(scope, :source_urgency, %{current: %{"check" => %{"warn" => "immediate"}}})
+          9 -> %{scope | impacts: ["disk"]}
+          _ -> scope
+        end
+      end
+
+    project = NotificationProject.compile!(@manifest)
+    # An unrelated block forces individual evaluation of every scope.
+    individual = %{project | blocks: MapSet.new(["runner:" <> @runner])}
+
+    for available <- [MapSet.new(~w(mail pager)), MapSet.new(~w(mail))] do
+      for page <- 1..4 do
+        expected = NotificationRoutingPreview.evaluate(individual, scopes, available, page)
+
+        assert NotificationRoutingPreview.evaluate(project, scopes, available, page) ==
+                 %{expected | unknown_blocks: []}
+      end
+
+      assert NotificationRoutingPreview.issues(project, scopes, available) ==
+               NotificationRoutingPreview.issues(individual, scopes, available)
+    end
+  end
+
+  test "repeated issue selectors preserve the last urgency across groups" do
+    project = NotificationProject.compile!(@manifest)
+    unmapped = put_in(@scope, [:selector, "source_id"], "unknown")
+
+    routine =
+      Map.merge(unmapped, %{
+        id: "output:other",
+        source_urgency: %{current: %{"check" => %{"crit" => "routine"}}}
+      })
+
+    loss = %{
+      id: "runner:" <> @runner,
+      selector: %{"kind" => "runner", "runner_id" => @runner},
+      open: nil,
+      impacts: []
+    }
+
+    available = MapSet.new(~w(mail pager other))
+    issues = fn scopes -> NotificationRoutingPreview.issues(project, scopes, available) end
+    refute issues.([unmapped]) == issues.([routine])
+
+    for {first, last} <- [{routine, unmapped}, {unmapped, routine}] do
+      assert issues.([first, first, loss, last, last]) == issues.([loss, last])
+    end
+  end
+
+  test "off-page groups count every action toward the scenario limit" do
+    assert_raise ArgumentError, ~r/100000 action scenarios/, fn ->
+      review(%{}, List.duplicate(@scope, 50_001))
+    end
+  end
+
   test "batch preview distinguishes shared targets, slow publishers and unmapped outputs" do
     selector = Map.drop(@selector, ~w(condition_key condition_namespace))
     runner = Ecto.UUID.generate()

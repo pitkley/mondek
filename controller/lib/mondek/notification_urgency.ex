@@ -13,25 +13,44 @@ defmodule Mondek.NotificationUrgency do
 
   # Unmarked legacy definitions may have arbitrary fields with these names.
   # Keep the parameter schema and other outputs out of captured evidence.
-  defmacro declarations(definition, key) do
+  # The empty JSON path returns the whole decompressed definition. OFFSET 0
+  # prevents PostgreSQL from inlining it into three separate field reads.
+  defmacro declaration_pair(definition, key) do
+    quote do
+      fragment(
+        "(SELECT ? FROM (SELECT ? #> '{}' AS doc OFFSET 0) AS cfg)",
+        Mondek.NotificationUrgency.declaration_fields(fragment("cfg.doc"), unquote(key)),
+        unquote(definition)
+      )
+    end
+  end
+
+  @doc false
+  defmacro declaration_fields(doc, key) do
     quote do
       fragment(
         """
         CASE WHEN ?->'urgency_admitted' = 'true'::jsonb THEN
-          jsonb_build_object(
-            'check', coalesce(?->'urgency', '{}'::jsonb),
-            'output', coalesce((SELECT output->'urgency'
+          ARRAY[
+            coalesce(?->'urgency', '{}'::jsonb),
+            coalesce((SELECT output->'urgency'
               FROM jsonb_array_elements(?->'outputs') AS output
-              WHERE output->>'key' = ?), '{}'::jsonb))
-        ELSE '{}'::jsonb END
+              WHERE output->>'key' = ?), '{}'::jsonb)]
+        END
         """,
-        unquote(definition),
-        unquote(definition),
-        unquote(definition),
+        unquote(doc),
+        unquote(doc),
+        unquote(doc),
         unquote(key)
       )
     end
   end
+
+  # Avoid constructing and decoding a JSON object for every generation in
+  # the inventory. SQL NULL distinguishes legacy definitions from admitted
+  # definitions with two empty preferences.
+  def declarations(nil), do: %{}
+  def declarations([check, output]), do: %{"check" => check, "output" => output}
 
   @doc "Validate version 1 and index the winning overrides, independent of sample inventory."
   def compile!(%{"version" => 1} = project) do

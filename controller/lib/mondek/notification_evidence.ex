@@ -233,7 +233,7 @@ defmodule Mondek.NotificationEvidence do
           on: c.assignment_id == s.assignment_id and c.generation == o.generation,
           where: s.id == ^stream,
           select:
-            {s, a, Mondek.NotificationUrgency.declarations(c.definition, s.result_key),
+            {s, a, Mondek.NotificationUrgency.declaration_pair(c.definition, s.result_key),
              c.generation, ContextEvidence.context_schema(c.definition, s.result_key)}
       )
 
@@ -327,7 +327,10 @@ defmodule Mondek.NotificationEvidence do
           where: i.condition_incident_id == ^id and i.status == "open",
           order_by: i.id,
           select:
-            {i, s, a, Mondek.NotificationUrgency.declarations(c.definition, s.result_key),
+            {map(i, [:id, :health, :impacts]),
+             map(s, [:id, :result_key, :environment, :target, :condition]),
+             map(a, [:runner_id, :source_id, :source_key, :authorized_generation]),
+             Mondek.NotificationUrgency.declaration_pair(c.definition, s.result_key),
              c.generation, ContextEvidence.context_schema(c.definition, s.result_key)}
       )
 
@@ -386,7 +389,7 @@ defmodule Mondek.NotificationEvidence do
   defp support(s, a, declarations, incident, generation, schema) do
     %{
       id: "output:" <> s.id,
-      declarations: declarations,
+      declarations: Mondek.NotificationUrgency.declarations(declarations),
       context_generation: a.authorized_generation,
       context_fingerprint:
         if(is_map(schema) and generation == a.authorized_generation,

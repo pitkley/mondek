@@ -691,7 +691,7 @@ Times in milliseconds show median wall time / median Ecto query time summed with
 
 The generation checks added database work. The scans stayed well within the ten-second scheduling interval and the exclusive gate stayed well within the 1.9-second transaction timeout. Keep the generation joins for now. Query counts stayed at 24 for scans, 46 for applies and 16 for shared capture across all sizes. Large shared events still read and encode more evidence. Local runs overlapped other tests and did not measure production contention or sustained ingest throughput.
 
-Run in the development shell with an isolated Compose project and an unused port. The test truncates fixture tables. Copy the profile into a separate 0.0.20 source tree with dependencies installed and run only `plain` there with `MONDEK_TEST_DATABASE=mondek_urgency_baseline`. Run the following in the candidate checkout. Each `MEASURE` line carries a JSON sample.
+Run in the development shell with an isolated Compose project and an unused port. The test truncates fixture tables. Copy the profile and [its inventory fixture](../controller/profiles/notification_inventory_fixture.exs) into the profiles directory of a separate 0.0.20 source tree with dependencies installed and run only `plain` there with `MONDEK_TEST_DATABASE=mondek_urgency_baseline`. Run the following in the candidate checkout. Each `MEASURE` line carries a JSON sample.
 
 ```sh
 export PGPORT=55437 MIX_ENV=test MONDEK_TEST_DATABASE=mondek_urgency_profile
@@ -910,3 +910,458 @@ At `9296f0f` the deadline worker restores the frozen baseline under the native o
 | 3 | 28.6 / 59.6 / 86.4 | 61.2 / 130.3 / 149.1 |
 
 This closes only the internal timeout measurement. Include contended owner locks and independent due work in the live capacity tests.
+
+### Installed dispatcher qualification
+
+Use a fresh disposable Compose project on the free loopback port below. The profile truncates tables and kills only the controller process it starts for each crash trial. Run from the repository root in devenv with no external database or notification settings. Keep the host idle throughout. Preserve the logs outside the checkout. The baseline above must also run on this host and image.
+
+```sh
+export PGPORT=55438 MIX_ENV=test
+logs=$(mktemp -d)
+docker compose -p mondek-dispatch-trial up -d --wait postgres
+(
+  set -e
+  cd controller
+  export MONDEK_DISPATCH_INSTALLED=1
+  for i in 1 2 3; do
+    MONDEK_TEST_DATABASE=mondek_dispatch_profile$i MONDEK_DISPATCH_WAVES=13 \
+      mix test profiles/notification_dispatch_test.exs --seed 0 >"$logs/wave$i" 2>&1
+  done
+  MONDEK_TEST_DATABASE=mondek_dispatch_profile4 MONDEK_DISPATCH_RESTORE=1 \
+    mix test profiles/notification_dispatch_test.exs --only restore >"$logs/restore" 2>&1
+)
+python tests/performance/dispatch_summary.py "$logs/wave1" "$logs/wave2" "$logs/wave3"
+docker compose -p mondek-dispatch-trial down --volumes
+```
+
+[The test build](../controller/profiles/notification_dispatch_test.exs) reviews and installs a loopback provider after admitting the synthetic inventory. A separate [controller process](../controller/profiles/notification_dispatch_child.exs) starts the scheduler, expiry worker and dispatcher for the crash series. The packaged controller still refuses live version 2. Run the [packaged upgrade tests](../tests/e2e/README.md#output-context-upgrade) separately.
+
+Each trial uses fresh owners for 13 waves per path. Eight valid replies wait 50 ms each in parallel. One selects silence and seven explicitly choose the ordinary page. This separates reply timing from contention for a shared omission lock. The independent quota test uses the in-memory fixture and holds that lock through all eight votes. Invalid JSON, abstention and HTTP 503 each have their own eight-request waves. Reply timing starts just before the loopback handler is signalled to respond and ends when the polling connection sees a committed decision. This upper bound includes local transport and observation delay. Connection refusal starts before dispatcher startup with the loopback listener stopped. Withdrawal starts just before the operator transaction with all eight calls outstanding. These conservative intervals include detection.
+
+Stalled waves use eight started and 32 queued decisions. Saturated waves add ten refusals. Eligibility is aligned before dispatcher startup. Refusal timing includes discovery from before alignment. The deadline estimate uses a monotonic reading before the database clock sample, so observed lag includes the round trip. Staging workers stay occupied through commit. These simultaneous trials count authorized sends and waiting omissions. Ten separate Immediate probes run one second apart, through a supervised dispatcher and a named Oban instance with actual staging and delivery workers. They measure database attempt start and loopback arrival from the selection timestamp. These probes include queue latency. For stalled and saturated waves the log also reports per-wave counts and p50 / p95 / maximum milliseconds for pool checkout, SQL containing `FOR UPDATE` and selection discovery queries. Locking query times include execution and any waits.
+
+Kill the first controller with all 40 unresolved and restart after every deadline. Recovery timing begins before signalling the replacement process to start the scheduler. Record downtime and the amount already overdue independently. The [summary](../tests/performance/dispatch_summary.py) requires three complete logs, checks the sample populations and evaluates nearest-rank percentiles separately per trial. The summary requires clean controller sources at the same commit, hostname hash and PostgreSQL version, with three distinct databases. Verify the separate restore log independently. Separate restart cases check a hold, incident closure and withdrawal during downtime. The restore exercise copies the stopped database before withdrawal, verifies that matching credentials again resolve the old publication in the copy, and repeats withdrawal before starting dispatch. This ordering depends on the operator. With matching private credentials, a restore can revive an approval before reconciliation. No test sends to an external receiver.
+
+For the companion load comparison, run `python tests/performance/dispatch_load.py "$logs/compare"` from the repository root in the same shell **before** removing the disposable Compose project. The [driver](../tests/performance/dispatch_load.py) waits for an installed wave before running the inventory, expiry, mass expiry and matched continued Routine profiles. It records how many waves finish while each command runs, including its setup. Inspect both sets of logs even if the driver succeeds. Each batch exercises ten waves with fresh owners. Review the gaps between batches separately. These independent controller VMs use the same PostgreSQL server and storage, with distinct databases and pools. This measures resource contention. It cannot certify competition inside one production controller's pool or queues.
+
+### Rollout rehearsal on the agents host
+
+**Live activation remains blocked.** These measurements use a six-CPU Linux x86-64 host with PostgreSQL 18.6 in an isolated Compose project (`postgres@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2`). The controller runtime is unchanged from `d0419d8`. All triples below are nearest-rank p50 / p95 / maximum in milliseconds unless marked otherwise. Thresholds above are unchanged.
+
+The packaged 0.0.21 upgrade to local image `76087aa770d0` preserved one failed Immediate attempt and two waiting members in an open window. The offline dump restored those identities. On the forward path the receiver saw the same occurrence and body on rejection and successful retry, one audit delivery and one two-member burst. Four obligations settled. After another boot there were no additional calls during the observation window. The separate journal rehearsal recovered the original duplicate receipt after migration, restart and paired restore. Preview worked and live version 2 was refused.
+
+#### Direct workloads without a choice provider
+
+| Sample | Time | Other measurements |
+| --- | --- | --- |
+| Apply, 5,000 scopes, 4,996 pending | 474.8 / 527.1 / 527.1 | Exclusive gate 192.1 / 210.6 / 210.6, 50 queries |
+| Health scan | 256.7 / 276.8 / 276.8 | 24 queries |
+| Capture one contributor | 10.6 / 13.4 / 13.4 | 17 queries |
+| Capture 500 contributors | 84.2 / 90.0 / 90.0 | 17 queries |
+| Refresh after scan | 53.9 / 67.5 / 83.7 | Scan 86.6 / 94.6 / 95.6 |
+| Refresh during scan | 131.7 / 163.2 / 204.8 | Assignment query 70.1 / 83.4 / 87.9 |
+| Refresh during ten-incident scan | 149.5 / 162.4 / 162.4 | Assignment query 88.8 / 96.8 / 96.8 |
+
+Apply, exclusive time and health scan all exceeded their maxima in the seven measured iterations. The 512-contribution scan during refresh took 86.9 / 107.4 / 111.6 ms and used 17 queries. The offline 500-contributor sample had 100 plans at 5.721 / 6.683 / 8.241 ms, preparation at 1.086 / 1.184 / 1.788 ms and resolution at 0.011 / 0.018 / 0.039 ms. Both sizes sent 816 bytes.
+
+Three ordinary 5,000-stream waves drained in 1.121 / 1.129 / 1.068 seconds respectively, with 12, 12 and 11 unrelated reports and zero errors. Their report admission triples were 12.2 / 73.1 / 73.1, 10.7 / 37.0 / 37.0 and 10.8 / 19.2 / 19.2. Checkout p95 stayed below 0.33 ms. The first wave missed the 50 ms target. Its two slow reports took 73.1 ms during page 1 and 57.5 ms during pages 9 and 10.
+
+| Continued Routine run | Immediate queue | Staging | Attempt from job insert | Receiver from eligibility | Background ingestion |
+| --- | --- | --- | --- | --- | --- |
+| Pilot with competing build | 77.6 / 188.2 / 188.2 | 44.1 / 440.8 / 440.8 | 170.6 / 749.3 / 749.3 | 120.0 / 1132.7 / 1132.7 | 31.2 / 131.6 / 543.9 |
+| Quiet 1 | 39.8 / 50.9 / 50.9 | 28.4 / 46.9 / 46.9 | 92.9 / 130.0 / 130.0 | 80.8 / 201.4 / 201.4 | 17.1 / 25.9 / 105.1 |
+| Quiet 2 | 41.5 / 95.8 / 95.8 | 28.6 / 72.6 / 72.6 | 93.4 / 170.3 / 170.3 | 79.8 / 227.6 / 227.6 | 17.5 / 29.9 / 178.0 |
+| Quiet 3 | 38.3 / 70.6 / 70.6 | 31.0 / 56.6 / 56.6 | 91.2 / 155.2 / 155.2 | 77.9 / 172.2 / 172.2 | 18.0 / 29.0 / 174.7 |
+
+The pilot took 53.58 s and missed 410 joins. Those members went direct. PostgreSQL logged 30 lock timeouts on commit and five statement timeouts. Receipt to settlement reached 9.02 s. This overlap with image work does not establish a cause. All 1,010 messages reconciled, including credits. Each quiet run delivered ten pages and 100 summaries of ten without a timeout, missed member or unexpected duplicate. Latest joins were 21.69, 22.89 and 22.50 s and drains were 34.44, 34.66 and 35.13 s. Maximum receipt to settlement was 56 ms. Overall checkout p95 was at most 0.68 ms. No background report failed.
+
+#### Installed test build at `4830f8f`
+
+The initial pilot passed 92 of 93 tests. Stalled wave 5 reached 629.7 ms queued lag, exceeding both the per-wave p95 and maximum limits. Read-only review activity overlapped this pilot. The probe subsequently added reason checks, actual queued delivery for spaced pages, withdrawal, connection refusal and SQL telemetry. Each of three clean trials passed 119 tests and the numeric summary. This does not erase the pilot failure.
+
+| Path and samples per trial | Trial 1 | Trial 2 | Trial 3 |
+| --- | --- | --- | --- |
+| Valid, 104 | 43.3 / 56.6 / 59.7 | 50.7 / 60.6 / 69.6 | 42.1 / 56.6 / 62.5 |
+| Page subset, 91 | 43.1 / 55.3 / 57.3 | 49.7 / 58.6 / 62.8 | 40.9 / 55.7 / 57.4 |
+| Silence subset, 13 | 51.5 / 59.7 / 59.7 | 59.8 / 69.6 / 69.6 | 54.0 / 62.5 / 62.5 |
+| Abstain, 104 | 35.1 / 130.8 / 179.2 | 33.0 / 42.3 / 58.4 | 33.5 / 42.9 / 50.4 |
+| Invalid reply, 104 | 35.7 / 47.4 / 74.6 | 32.8 / 51.9 / 58.1 | 33.6 / 41.6 / 51.3 |
+| HTTP 503, 104 | 33.1 / 43.9 / 52.1 | 31.6 / 39.6 / 48.9 | 32.5 / 41.2 / 47.1 |
+| Connection refused, 104 | 120.6 / 137.1 / 147.9 | 118.1 / 139.2 / 146.0 | 119.0 / 169.9 / 190.8 |
+| Withdrawal, 104 | 47.3 / 58.9 / 63.9 | 40.2 / 59.9 / 63.0 | 41.7 / 54.2 / 56.9 |
+| Capacity refusal, 130 | 150.1 / 166.6 / 166.6 | 146.9 / 161.0 / 161.0 | 147.6 / 177.9 / 177.9 |
+| Stalled started, 104 | 47.3 / 78.2 / 92.5 | 52.6 / 79.1 / 92.8 | 51.3 / 114.9 / 114.9 |
+| Stalled queued, 416 | 85.9 / 124.5 / 143.5 | 92.0 / 125.9 / 141.4 | 91.7 / 179.4 / 206.2 |
+| Saturated started, 104 | 46.1 / 75.3 / 83.1 | 45.5 / 75.1 / 83.3 | 44.3 / 73.3 / 77.5 |
+| Saturated queued, 416 | 86.8 / 120.6 / 134.3 | 87.9 / 120.3 / 131.8 | 83.0 / 119.5 / 127.1 |
+| Recovery started, 104 | 110.0 / 143.7 / 160.6 | 114.7 / 152.9 / 204.1 | 112.8 / 123.2 / 138.7 |
+| Recovery queued, 416 | 186.8 / 226.1 / 250.6 | 194.1 / 359.3 / 620.8 | 186.2 / 224.9 / 263.4 |
+| Downtime, 13 | 2534.4 / 2635.2 / 2635.2 | 2519.4 / 2555.1 / 2555.1 | 2528.7 / 2564.5 / 2564.5 |
+| Already overdue, 13 | 884.2 / 989.5 / 989.5 | 888.8 / 1007.5 / 1007.5 | 884.6 / 934.9 / 934.9 |
+| Started from deadline including downtime, 104 | 1002.4 / 1133.2 / 1150.1 | 1006.9 / 1160.5 / 1211.6 | 999.0 / 1052.4 / 1059.2 |
+| Queued from deadline including downtime, 416 | 1073.9 / 1190.7 / 1240.1 | 1078.1 / 1366.9 / 1628.3 | 1077.1 / 1148.3 / 1178.8 |
+| Spaced attempt, 10 | 85.8 / 107.3 / 107.3 | 85.6 / 123.9 / 123.9 | 81.7 / 128.9 / 128.9 |
+| Spaced receiver, 10 | 116.7 / 126.6 / 126.6 | 103.3 / 136.8 / 136.8 | 96.2 / 148.7 / 148.7 |
+
+The valid series includes 39 silences and 273 explicit pages across all trials. Every quota contention wave returned eight fallbacks with zero omissions, maximum 37.8 ms. All 390 excess choices fell back before expiry. All 1,560 overdue choices across 39 process kills resolved with timeout and no new provider call. The downtime and deadline rows use elapsed time including downtime where applicable. Only recovery from scheduler startup uses the restart thresholds. All 30 spaced probes reached the approved destination and all 30 independent support deliveries arrived, with 60 distinct accepted attempts. There were no missed probes or unexpected repeats.
+
+For the 78 stalled and saturated waves, each wave recorded 264–277 selection discovery queries, 144–181 locking queries and 663–699 checkout observations. Taking the largest observed value for each per-wave statistic gives 1.20 / 1.94 / 11.25 ms for discovery, 1.07 / 15.59 / 79.84 ms for locking SQL and 0.083 / 4.476 / 89.561 ms for checkout. These include the concurrent observation workload. Connection refusal and withdrawal timings bound detection and processing together. The test does not isolate a kernel transport timestamp.
+
+#### Companion workloads
+
+One comparison per mode ran on the same host and server with independent databases, no external traffic and unchanged direct fixtures. Each included seven inventory samples, 20 refreshes after scan, 20 overlapping refreshes, seven ten-incident overlaps, three mass expiries and ten direct pages during a 1,000-member Routine drain. In that order of workload groups (inventory, refreshes, mass, drain), completed choice waves numbered 9 / 34 / 8 / 26 for valid replies, 3 / 11 / 3 / 9 for stalled and 2 / 10 / 3 / 8 for saturated. These counts include setup and teardown. Pauses between waves mean they do not prove overlap for every individual request. The driver now evaluates inventory, refresh, mass expiry and continued Routine limits from the logs, including targets that the underlying profile can leave out of its issues list.
+
+| Direct path | Valid replies | Stalled | Saturated |
+| --- | --- | --- | --- |
+| Apply | 541.8 / 648.4 / 648.4 | 548.5 / 643.5 / 643.5 | 523.7 / 613.3 / 613.3 |
+| Exclusive | 221.0 / 246.7 / 246.7 | 211.0 / 277.7 / 277.7 | 206.9 / 240.3 / 240.3 |
+| Health scan | 284.5 / 375.6 / 375.6 | 277.7 / 308.7 / 308.7 | 274.6 / 390.1 / 390.1 |
+| Capture 500 | 97.3 / 121.9 / 121.9 | 98.9 / 147.6 / 147.6 | 93.7 / 112.3 / 112.3 |
+| Refresh after scan | 72.2 / 96.3 / 144.0 | 57.6 / 76.9 / 154.0 | 65.0 / 83.2 / 87.3 |
+| Refresh during scan | 161.3 / 218.5 / 242.1 | 142.8 / 178.7 / 206.2 | 148.7 / 165.1 / 190.7 |
+| Overlapping assignment query | 84.1 / 122.1 / 186.7 | 74.6 / 97.5 / 115.7 | 82.7 / 94.4 / 94.9 |
+| Overlapping scan | 103.9 / 145.0 / 201.6 | 93.9 / 114.3 / 131.0 | 100.3 / 128.4 / 128.9 |
+| Refresh during ten-incident scan | 168.4 / 208.4 / 208.4 | 159.4 / 256.4 / 256.4 | 156.8 / 174.9 / 174.9 |
+| Ten-incident assignment query | 97.7 / 135.8 / 135.8 | 96.4 / 132.7 / 132.7 | 91.7 / 96.5 / 96.5 |
+| Mass expiry wave 1 admission | 14.3 / 90.3 / 90.3 | 11.1 / 65.1 / 65.1 | 11.1 / 66.7 / 66.7 |
+| Mass expiry wave 2 admission | 11.3 / 39.7 / 39.7 | 9.9 / 32.1 / 32.1 | 13.2 / 52.6 / 52.6 |
+| Mass expiry wave 3 admission | 14.8 / 47.2 / 47.2 | 12.5 / 33.4 / 33.4 | 15.4 / 49.0 / 49.0 |
+| Direct Immediate queue | 50.1 / 88.1 / 88.1 | 43.8 / 59.2 / 59.2 | 46.1 / 59.3 / 59.3 |
+| Staging | 37.0 / 159.1 / 159.1 | 32.9 / 78.7 / 78.7 | 36.7 / 101.7 / 101.7 |
+| Attempt from staging job insert | 118.9 / 255.6 / 255.6 | 111.8 / 151.6 / 151.6 | 115.5 / 176.2 / 176.2 |
+| Receiver from eligibility | 98.8 / 303.6 / 303.6 | 101.1 / 203.0 / 203.0 | 98.8 / 269.2 / 269.2 |
+| Background admission during drain | 20.4 / 45.7 / 163.2 | 19.0 / 33.6 / 207.5 | 19.6 / 34.2 / 147.9 |
+
+All three modes exceeded the apply, exclusive, scan and capture maxima. Capture remained at 17 queries. Mass expiry drained within 1.38 s with no errors and checkout p95 below 1.5 ms, but four waves missed admission p95. All 30 pages arrived. Valid and saturated traffic exceeded the receiver budget. Latest joins were 26.48, 25.24 and 24.39 s, so only saturated met the join budget. Drains took 35.71, 34.81 and 35.58 s. Each had 100 correct bursts, zero direct releases, zero database timeouts, zero unexpected repeats and no failed background reports. Overall checkout p95 stayed below 0.85 ms.
+
+The companion dispatcher completed 80 valid waves at 43.8 / 89.8 / 159.0 ms including 80 silences. Over 30 waves each, stalled started and queued lag were 50.7 / 101.5 / 137.2 and 93.4 / 167.5 / 651.4 ms. Saturated started and queued lag were 45.7 / 76.0 / 146.4 and 86.7 / 134.8 / 426.3 ms. The 300 refusals took 170.3 / 244.9 / 323.2 ms. **Two waves failed.** Stalled batch 3 wave 7 reached 651.4 ms queued with a maximum checkout of 117.2 ms and locking SQL of 114.0 ms. Saturated batch 3 wave 1 had queued p95 421.1 ms, maximum checkout 118.1 ms and locking SQL 123.1 ms. The stalled batch included database teardown and a forced checkpoint with 7.679 seconds spent syncing. Timing alone cannot attribute the lag to storage.
+
+The companion test does not establish same-pool behavior or deliberate contention on a specific assignment lock. The 5,000-scope synthetic review does not install a 5,000-output provider. Recheck in one controller before any live decision. Operator agreement on replay labels is still outstanding. Keep version 2 disabled.
+
+#### Supplemental mass expiry series
+
+With `MONDEK_EXPIRY_SERIES=qualify` or `control`, the profile records query durations and samples heavyweight lock waits across the profile database every 10 ms plus query time. It records sampler wakeup lateness during slow admissions. A zero lock sample count cannot exclude short waits, lightweight locks or I/O. Compare these instrumented runs with each other. The extra sampling changes the workload relative to the ordinary waves.
+
+Before `444841b`, series 1 logged all 15 waves and 171 reports, p95 21.0 ms and maximum 74.9 ms. Wave 1 missed the individual admission target. Series 2 logged 14 waves and 161 reports, p95 23.3 ms and maximum 71.7 ms. Waves 1, 2 and 15 missed the target. Wave 4 had all 5,000 transitions but lacked one page timing. This invalidated the series. The observer could shut down the scanner after seeing the commit and before receiving its callback. The replacement series waits for that callback inside the elapsed interval.
+
+Each replacement series used 15 waves in a fresh VM with the full first report included. All 90 waves completed without report errors. Three scanner-on series passed the supplemental aggregate limit. Scanner-off control 3 exceeded 50 ms at p95. This comparison does not clear the original per-wave misses or establish a cause.
+
+| Scanner | Series | Reports | Admission p50 / p95 / max (ms) | Highest wave checkout p95 (ms) | Longest observation (s) | Lowest reports/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| On | 1 | 176 | 11.6 / 23.7 / 64.9 | 1.24 | 1.200 | 9.99 |
+| On | 2 | 171 | 11.1 / 24.2 / 74.7 | 0.59 | 1.181 | 9.95 |
+| On | 3 | 171 | 11.0 / 25.6 / 69.9 | 1.19 | 1.169 | 9.97 |
+| Off | 1 | 120 | 17.3 / 25.9 / 59.4 | 0.33 | 0.752 | 10.64 |
+| Off | 2 | 120 | 16.9 / 25.3 / 55.7 | 0.26 | 0.752 | 10.64 |
+| Off | 3 | 120 | 16.9 / 51.7 / 65.9 | 0.66 | 0.751 | 10.65 |
+
+Each scanner-on series had one report at or above 50 ms, the first report of wave 1 during page 1. The respective times were 64.932, 74.694 and 69.907 ms, with 28.698, 30.652 and 26.457 ms in measured queries. The first control reports took 59.420, 55.650 and 54.834 ms without a scanner. Control 3 wave 9 also had slow reports at positions 1, 3, 4, 5, 6 and 7, taking 65.889, 51.716, 62.424, 52.342, 65.670 and 57.741 ms respectively. Measured queries accounted for 49.4–62.8 ms per report in that cluster, including one query per report taking 36.5–49.4 ms. Across all slow reports, four to six overlapping samples per report found no heavyweight lock waits. Maximum sampler lateness was 4.16 ms.
+
+### Inventory and database follow-up on the agents host
+
+A fresh disposable PostgreSQL 18.6 instance on the same host repeated the pending urgency inventory at `2757bf9`. The two inventory reads during apply still validate the complete review boundary, including the read under exclusive activation. At `5a112df` the preview and health scan evaluate consecutive equivalent health scopes together for aggregate results. They retain individual visible rows, scenario counts and issue identities. Approval, choice groups, intentional blocks and health overrides disable grouping. At `1ce4ef0` the generation query returns two small preferences as a PostgreSQL array and Elixir constructs the same declaration map. An unmarked generation still has no declarations. There is no persistent cache or schema change.
+
+Each cell shows median / maximum milliseconds from seven samples after warm-up. Nearest-rank p95 equals maximum. Query counts remained 50 for apply, 24 for scan and 17 for capture. The first combined run used the same sources before commit.
+
+| Pending inventory, 5,000 scopes | Apply | Exclusive | Health scan | Capture 500 |
+| --- | --- | --- | --- | --- |
+| Before | 467.5 / 481.5 | 185.3 / 187.8 | 255.4 / 267.8 | 95.8 / 100.6 |
+| Grouping alone | 386.2 / 435.2 | 185.3 / 211.6 | 170.7 / 203.8 | 92.7 / 103.6 |
+| Combined 1 | 367.6 / 376.7 | 178.8 / 180.6 | 156.4 / 173.4 | 93.5 / 95.1 |
+| Combined 2 | 369.4 / 388.0 | 179.6 / 183.9 | 160.2 / 166.8 | 81.5 / 86.8 |
+| Combined 3 | 354.5 / 379.5 | 170.5 / 187.6 | 156.0 / 166.3 | 84.2 / 89.9 |
+
+All three combined quiet trials met these four gates. Most of the improvement was outside the database. Median accumulated query time during apply went from 274.9 ms to 265.2, 271.2 and 255.8 ms. An isolated PostgreSQL comparison across 9,995 definitions took 73.9 ms building the JSON object and 59.3 ms returning the pair. A separate experiment using `jsonb_to_record` took 161.2 ms and was discarded.
+
+The reference workload has a single publisher. A separate in-memory preview check with four runners, four mappings, one page route, 5,000 health scopes and seven iterations after warm-up took a median 2.7 ms with consecutive publishers and 46.5 ms alternating runners. This measures only evaluation. Interleaving reduces the benefit because the implementation preserves traversal order, including the last urgency for a repeated issue identity.
+
+#### PostgreSQL commit timing
+
+On the disposable server with fsync and synchronous commit enabled, two concurrent local Unix socket clients ran 1,200 transactions each at a target 100/s per client. One repeatedly selected 1 and the other incremented a single row in an ordinary logged table. Each used `pgbench -n -t 1200 -R 100 --random-seed=42 -c 1 -l` with its own single-statement file. Repeat with a manual checkpoint three seconds into the second pair **only on the disposable server**. Use log latency minus schedule lag. All 2,400 increments persisted through the final read.
+
+| Probe | p50 | p95 | p99 | Maximum (ms) |
+| --- | --- | --- | --- | --- |
+| Quiet read | 0.220 | 0.378 | 0.538 | 0.918 |
+| Quiet write | 0.561 | 0.796 | 1.053 | 35.217 |
+| Read with checkpoint | 0.162 | 0.294 | 0.374 | 2.155 |
+| Write with checkpoint | 0.562 | 0.769 | 13.476 | 68.076 |
+
+The forced checkpoint ran from 16:24:55.849 to 16:24:57.236 UTC on 2026-12-31. PostgreSQL reported 1.388 s total and 0.933 s sync time across 68,829 files, with the longest sync at 70 ms. All 13 writes over 5 ms in that run completed during the checkpoint. The quiet run also had one write over 5 ms. This isolates a tail latency issue on this host. It cannot attribute earlier application failures to a specific storage layer. Retain durability settings and correlate host device latency with checkpoint and WAL flush timings in the next infrastructure test.
+
+#### Inventory with companion traffic
+
+One follow-up per mode repeated the pending inventory against a separate database on the same server. Start the inventory after the first completed wave in a single batch of 14 valid, five stalled or five saturated waves. The valid batch began before committing the combined sources. At inventory completion the batches had finished 13, four and three waves respectively, including the first. All 24 dispatcher waves passed. The shorter batches differ from the earlier companion comparison. The table shows median / maximum milliseconds over seven measured inventory iterations.
+
+| Traffic | Apply | Exclusive | Health scan | Capture 500 | Apply query time |
+| --- | --- | --- | --- | --- | --- |
+| Valid | 608.0 / 676.6 | 296.6 / 346.9 | 256.3 / 307.1 | 116.9 / 151.7 | 473.4 / 535.4 |
+| Stalled | 444.4 / 538.6 | 214.6 / 271.0 | 179.3 / 255.7 | 95.4 / 119.3 | 294.3 / 381.2 |
+| Saturated | 474.7 / 524.3 | 222.2 / 289.6 | 179.3 / 231.3 | 112.4 / 159.9 | 338.1 / 394.7 |
+
+All modes missed apply, exclusive and capture budgets. Only the saturated scan met the scan budget. Query time includes database execution and communication with the client. The write probe does not explain the read workload by itself. Investigate server execution plans, buffer usage and CPU contention during concurrent inventory reads. This follow-up did not rerun the other rollout gates. Live version 2 remains disabled.
+
+### Matched pre-Phase-4 comparison on agents
+
+The branch point `aa96872` immediately precedes the first output-context change. Compare it with `6f20bee` using each revision's own runtime and migrations. Both revisions have identical dependency locks and the same pending urgency and matched continued Routine profiles. Copy the candidate's `notification_ingestion.exs` into the baseline snapshot for identical timing and percentile reporting. Compile each test build independently before timing. Use six Erlang schedulers, the same pinned PostgreSQL 18.6 Compose image as above, and a fresh server and volume per run. Run the pending inventory with seed 0, then `mix run --no-start profiles/notification_routed.exs --windows matched continued on`. Keep delegation absent. The order below reverses the middle pair to reduce ordering effects.
+
+Inventory columns are maxima of seven measurements after warm-up. Page is the maximum of ten direct Immediate receiver arrivals. Ingest is background admission p95. Values are milliseconds except the last two columns, in seconds.
+
+| Run | Revision | Apply | Exclusive | Scan | Capture 500 | Page | Ingest | Latest join | Drain |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | aa96872 | 495.2 | 194.8 | 253.1 | 91.8 | 193.8 | 26.7 | 21.59 | 34.90 |
+| 2 | 6f20bee | 371.2 | 180.8 | 169.9 | 90.3 | 206.6 | 27.9 | 22.00 | 34.92 |
+| 3 | 6f20bee | 370.3 | 180.7 | 172.7 | 93.2 | 177.6 | 28.6 | 22.31 | 35.46 |
+| 4 | aa96872 | 500.0 | 200.135 | 268.7 | 94.3 | 165.0 | 27.6 | 21.97 | 35.16 |
+| 5 | aa96872 | 463.2 | 184.5 | 252.8 | 91.0 | 188.7 | 27.1 | 22.21 | 34.14 |
+| 6 | 6f20bee | 386.3 | 187.3 | 167.7 | 84.7 | 223.9 | 25.7 | 22.02 | 35.09 |
+
+Every baseline run missed the present apply and scan limits. Run 4 also exceeded the exclusive budget. All three candidate runs met the direct limits. Taking the median of the three run medians, apply fell from 456.4 to 359.8 ms and scan from 242.3 to 153.3 ms. Accumulated apply query time fell from 273.3 to 259.0 ms. Median page times were 85.6 and 84.8 ms respectively. The candidate had a higher worst page time. Each run delivered 100 correct bursts of ten with no direct Routine releases, database timeouts or failed background reports.
+
+#### Matched MacBook Air runs
+
+The Apple M2 MacBook Air ran the same six trials on macOS 15.8.1 arm64, Docker 29.9.2, Compose 5.6.1 and devenv 2.4.0. The Mac used the same PostgreSQL 18.6 image index digest with pulls disabled and built offline. The transferred patch reconstructed the same sources and collector. Both hosts used six Erlang schedulers. The columns and units match the agents table.
+
+| Run | Revision | Apply | Exclusive | Scan | Capture 500 | Page | Ingest | Latest join | Drain |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | aa96872 | 289.9 | 118.8 | 149.3 | 61.7 | 116.9 | 30.0 | 18.44 | 33.22 |
+| 2 | 6f20bee | 229.0 | 112.9 | 104.7 | 69.5 | 120.5 | 31.2 | 19.00 | 33.71 |
+| 3 | 6f20bee | 249.5 | 115.9 | 96.8 | 63.4 | 131.1 | 26.2 | 18.96 | 33.68 |
+| 4 | aa96872 | 295.4 | 113.6 | 159.7 | 64.4 | 132.3 | 32.9 | 20.22 | 33.48 |
+| 5 | aa96872 | 303.2 | 122.5 | 163.1 | 55.8 | 115.2 | 26.9 | 18.25 | 34.12 |
+| 6 | 6f20bee | 271.5 | 143.5 | 108.8 | 102.3 | 118.3 | 27.9 | 20.49 | 33.04 |
+
+Run 6 exceeded the 100 ms capture limit at 102.273 ms despite an empty Routine issues list. All six Mac runs delivered 100 correct bursts of ten each with no direct releases, database timeouts or failed background reports.
+
+The median of the three run medians for apply fell from 280.6 to 220.1 ms on the Mac (22%) and from 456.4 to 359.8 ms on agents (21%). Scan fell from 149.4 to 93.6 ms on the Mac (37%) and from 242.3 to 153.3 ms on agents (37%). On both revisions agents took about 1.63 times as long for these operations. Median accumulated apply query time was 162.8 then 156.1 ms on the Mac versus 273.3 then 259.0 ms on agents. The candidate had a similar median page time to the baseline on each host. Median Routine drain increased by about 0.2 s on each host.
+
+These results support a persistent host difference and a net code improvement on this inventory. The comparison cannot separate CPU, storage, virtualization and database transport costs. Three runs per revision provide limited information about rare stalls. The Mac comparison excludes concurrent choice traffic. Phase 4 dispatcher saturation, expiry and restart have no equivalent in the baseline. The rollout decision remains on hold.
+
+### Reusing decompressed configuration definitions
+
+The warmed pending inventory returned 4,999 streams. On agents the live prepared statement used 46,242 shared buffer hits, zero reads, zero temporary blocks and zero WAL records. One PostgreSQL core was busy. Replacing both urgency expressions with SQL NULL reduced median client time from 124.7 to 19.0 ms across 30 samples, but PostgreSQL also removed both configuration joins. That control cannot isolate JSON processing alone.
+
+The candidate uses an empty JSON path and an OFFSET 0 subquery so PostgreSQL can reuse each decompressed definition for the admission marker, check preference and output lookup. Both generation joins remain. The controller still receives only the declaration pair. A disposable SQL comparison returned identical results for 44 combinations of definitions and keys, including SQL and JSON nulls, scalar definitions, malformed legacy outputs and a non-first match.
+
+On the same six-CPU agents VM and pinned PostgreSQL 18.6 server, we alternated 904ceff and 371e2fe using the urgency profile above with seed 0 and six BEAM schedulers. Each cell is median / maximum milliseconds over seven measured iterations after warm-up. The plain pair ran baseline first and the declared pair ran candidate first.
+
+| Workload | Apply | Exclusive | Health scan | Capture 500 |
+| --- | ---: | ---: | ---: | ---: |
+| Pending baseline 1 | 365.1 / 436.5 | 175.6 / 210.3 | 159.4 / 186.8 | 86.0 / 96.0 |
+| Pending candidate 1 | 295.8 / 371.3 | 143.0 / 196.9 | 134.4 / 146.7 | 91.4 / 99.5 |
+| Pending baseline 2 | 362.3 / 397.9 | 176.6 / 219.8 | 158.5 / 171.7 | 84.9 / 95.5 |
+| Pending candidate 2 | 313.4 / 331.1 | 150.0 / 162.2 | 130.4 / 139.2 | 91.5 / 95.5 |
+| Pending baseline 3 | 371.8 / 381.0 | 172.0 / 189.4 | 152.3 / 157.8 | 94.8 / 114.9 |
+| Pending candidate 3 | 329.2 / 333.6 | 151.9 / 181.6 | 131.3 / 146.3 | 94.2 / 96.4 |
+| Plain baseline | 192.1 / 224.0 | 92.4 / 96.3 | 80.2 / 102.7 | 84.0 / 108.7 |
+| Plain candidate | 197.9 / 248.7 | 97.7 / 110.7 | 82.9 / 162.3 | 84.1 / 88.7 |
+| Declared candidate | 247.3 / 256.3 | 121.9 / 127.1 | 100.7 / 111.1 | 89.6 / 99.5 |
+| Declared baseline | 275.4 / 301.6 | 133.3 / 146.6 | 112.9 / 130.6 | 96.5 / 109.0 |
+Across the three pending pairs, the median of run medians fell from 365.1 to 313.4 ms for apply (14%) and 158.5 to 131.3 ms for health scans (17%). All three candidate runs met the direct inventory limits. Capture had little margin. Its median of run medians increased from 86.0 to 91.5 ms, with a candidate maximum of 99.524 ms against 100 ms. The plain pair had slightly slower apply and scan medians and the declared pair improved. One pair per mode cannot establish a stable change for either.
+
+The companion check repeated the pending candidate with the same separate-database setup as the earlier inventory follow-up. Start the inventory after the first completed installed dispatcher wave, with 14 accepted, five stalled or five saturated waves in the batch. The table uses the same median / maximum convention.
+
+| Traffic | Apply | Exclusive | Health scan | Capture 500 |
+| --- | ---: | ---: | ---: | ---: |
+| Accepted | 369.0 / 434.4 | 166.9 / 207.0 | 146.3 / 175.2 | 109.3 / 128.2 |
+| Stalled | 362.4 / 456.4 | 187.2 / 215.5 | 157.6 / 188.3 | 88.3 / 94.0 |
+| Saturated | 410.3 / 490.9 | 201.8 / 287.5 | 155.8 / 180.6 | 89.9 / 133.1 |
+All 24 waves passed. At inventory completion 10, three and three waves respectively had completed, including the first. All three exclusive maxima exceeded 200 ms. Stalled and saturated apply exceeded 450 ms. Accepted and saturated capture exceeded 100 ms. All scans stayed below 250 ms.
+
+### Narrower shared evidence reads
+
+For shared conditions, 3003020 selects the incident, stream and assignment fields used for membership and support instead of transferring full records for each contributor. The effective observation, configuration generation and context schema joins are unchanged. Individual events retain their existing query. The same pending workload ran three times without companion traffic and once per companion mode.
+
+| Traffic | Apply | Exclusive | Health scan | Capture 500 |
+| --- | ---: | ---: | ---: | ---: |
+| Quiet 1 | 291.5 / 336.0 | 141.5 / 164.5 | 121.8 / 139.4 | 46.5 / 47.7 |
+| Quiet 2 | 309.1 / 325.2 | 146.1 / 159.0 | 140.3 / 146.7 | 48.1 / 52.9 |
+| Quiet 3 | 301.9 / 366.9 | 146.3 / 212.7 | 130.6 / 177.6 | 47.3 / 49.6 |
+| Accepted | 348.3 / 414.8 | 170.9 / 209.2 | 140.8 / 177.2 | 57.6 / 100.8 |
+| Stalled | 359.8 / 424.4 | 157.8 / 211.9 | 137.5 / 179.0 | 59.4 / 64.0 |
+| Saturated | 391.6 / 429.0 | 184.6 / 215.6 | 163.1 / 206.6 | 47.7 / 49.5 |
+Quiet 500-contributor capture fell from 91.5 to 47.3 ms by median of run medians. Capture used 17 queries at one, 50 and 500 contributors throughout. All 24 dispatcher waves passed, with 10, three and three completed by the end of each inventory. These companion runs use separate databases and pools and cannot establish behavior under contention in one controller.
+
+**Keep version 2 disabled.** Apply and scan met their limits in all six runs. Exclusive time exceeded 200 ms in quiet run 3 and all companion modes. Accepted traffic also produced a 100.795 ms capture against the 100 ms maximum. Keep these misses in the record. The exclusive interval includes commit, so its duration alone cannot distinguish slow inventory reads from commit stalls. Measure both separately before changing the lock boundary. The other rollout gates were not rerun here.
+
+### Exclusive activation timing
+
+At `51179f7` the [urgency profile](../controller/profiles/notification_urgency_test.exs) adds a `gate` object to each apply sample and emits `null` for other operations. The interval still starts at the exclusive advisory lock response and ends at the commit response. Acquisition wait and the earlier review are excluded. The profile requires one lock, one inventory read and a completed commit. It classifies the captured statements after measuring the operation.
+
+The first three fields are Ecto client query times. They include transport, scheduling and work such as Postgrex row decoding. They cannot isolate server execution or WAL flush time.
+
+- `inventory_ms` measures the health inventory query joining result streams to correlation memberships.
+- `other_queries_ms` sums all remaining non-commit queries inside the interval.
+- `commit_ms` measures the commit round trip.
+- `decode_ms` sums the separate result decoding times reported by Ecto.
+- `remaining_ms` covers elapsed time outside those measurements, including Ecto loading, inventory processing, review digest work, scheduling and telemetry overhead.
+
+The same six-scheduler pending workload ran three times in isolation and once per companion mode on agents. Each row gives the median and maximum exclusive interval over seven warmed applies in milliseconds. All five components come from the single slowest apply by exclusive duration in that row. Rounding can affect the sum.
+
+| Traffic | Median | Maximum | Inventory | Other queries | Commit | Decode | Remaining |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Quiet 1 | 141.05 | 162.30 | 107.35 | 5.57 | 1.06 | 0.49 | 47.84 |
+| Quiet 2 | 145.04 | 149.39 | 99.06 | 4.97 | 0.85 | 0.29 | 44.23 |
+| Quiet 3 | 144.47 | 159.76 | 106.12 | 4.82 | 0.89 | 0.40 | 47.52 |
+| Accepted | 183.63 | 193.78 | 116.94 | 6.73 | 0.56 | 0.48 | 69.06 |
+| Stalled | 174.51 | 177.48 | 111.58 | 5.52 | 0.73 | 0.48 | 59.16 |
+| Saturated | 158.16 | 241.40 | 116.50 | 12.13 | 1.00 | 0.59 | 111.17 |
+
+All 24 installed dispatcher waves passed. At inventory completion 10 accepted, three stalled and three saturated waves had completed, including the first in each batch. Five inventory trials passed all limits. The only miss in 42 measured applies was the sixth saturated sample. Its commit took 1.004 ms. The longest commit across all six trials took 1.280 ms.
+
+Compared with the median-duration sample from that same saturated run, the miss added 83.238 ms. The remainder increased by 53.583 ms (64% of the difference), the inventory query by 22.463 ms (27%) and commit by 0.275 ms. This identifies where time accumulated in that sample. It cannot distinguish computation, garbage collection and scheduling delays within the remainder, or explain earlier uninstrumented misses. Profile inventory assembly and review digest work alongside BEAM scheduling under load before changing transaction boundaries. The rollout hold remains in place.
+
+### Scope assembly and review digest under load
+
+A temporary copy of the pending urgency profile at `aa17c05` traced only the applying BEAM process on agents. The six-scheduler test used the same PostgreSQL image, fixture, seed, seven warmed samples per run and companion batches as the exclusive timing series. These are diagnostic runs. Tracing adds work and returning trace events to the measured process after each apply can change subsequent garbage collection.
+
+For each apply, use an OTP trace session with local call tracing by arity, monotonic timestamps, running events and garbage collection events. Within the exclusive interval, take the health inventory query response from Ecto telemetry. Use the subsequent entries to `NotificationReviewInventory.losses/2`, `NotificationProjectPreview.digest/4` and `valid?/2` in order, before commit. This excludes the earlier review outside the lock.
+
+- Assembly spans the inventory response to the start of loss processing. It includes Ecto loading and health scope construction. It excludes Postgrex query time, loss scopes and sorting.
+- Digest spans digest entry to token verification entry. It includes preparing the review state, deterministic serialization and hashing.
+- GC sums minor and major collection intervals within those two spans. Off-scheduler time sums paired BEAM process out/in intervals there. Both are already included in wall time and can overlap. Yields and waits count as off-scheduler time. OS preemption while the BEAM considers the process scheduled is invisible to this metric.
+
+Each row describes one sample, the longest exclusive interval in that run, in milliseconds. Other remainder is the part of `remaining_ms` outside the two traced spans.
+
+| Traffic | Exclusive | Inventory query | Assembly | Digest | Other remainder | GC | Off-scheduler |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Quiet 1 | 163.58 | 102.80 | 22.32 | 25.15 | 6.45 | 11.96 | 1.05 |
+| Quiet 2 | 161.16 | 104.96 | 16.08 | 26.41 | 7.39 | 7.83 | 1.21 |
+| Quiet 3 | 174.19 | 116.48 | 19.61 | 20.87 | 10.82 | 6.95 | 1.08 |
+| Accepted | 191.45 | 121.78 | 20.15 | 29.71 | 13.63 | 7.92 | 1.35 |
+| Stalled | 201.69 | 138.11 | 21.93 | 26.96 | 7.84 | 10.32 | 1.48 |
+| Saturated | 201.88 | 133.25 | 27.39 | 24.72 | 8.21 | 14.69 | 0.93 |
+
+All 24 dispatcher waves passed. At inventory completion 10 accepted, three stalled and three saturated waves had completed, including the first. The dispatcher ran in a separate BEAM instance with its own pool and database on the same host and PostgreSQL server. These results cannot establish behavior in one controller.
+
+Across 21 quiet and 21 companion applies respectively, median assembly took 18.96 and 21.89 ms, digest took 23.36 and 25.83 ms, and the health inventory query took 96.43 and 112.08 ms. Median GC across the two spans rose from 7.92 to 10.47 ms. Median off-scheduler time was 1.39 and 1.57 ms. No individual off-scheduler gap in either span exceeded 0.68 ms.
+
+Two stalled samples exceeded 200 ms. The second-longest (200.803 ms) had a 38.395 ms digest and a 125.718 ms inventory query. The fourth saturated sample exceeded both apply (518.496 ms against 450 ms) and exclusive (201.882 ms against 200 ms) limits. All other inventory gates passed. The previous 111.173 ms remainder did not recur. The largest here was 68.919 ms. These measurements do not identify the cause of the earlier spike.
+
+In the slowest saturated sample the exclusive interval was 35.126 ms longer than in the median-duration sample from that run. The inventory query alone took 34.747 ms longer (133.252 versus 98.505 ms). The digest took 5.475 ms less. With inventory reads the largest component in every miss, prioritize reducing the work needed to revalidate the inventory while retaining both generation checks and the signed review boundary. Keep live version 2 disabled.
+
+### Fixed health inventory limit
+
+The health read now gives PostgreSQL the existing 5,001-row limit as a SQL literal derived from the 5,000-scope cap. The extra row still detects overflow. Both live flags remain parameters. The generation joins, admission rules, ordering before signing and exclusive revalidation are unchanged. After timing, the updated profile removes the runner scope, verifies acceptance of 5,000 health outputs, then checks that 5,001 trigger rejection on both review paths and overflow in routing health.
+
+A disposable diagnostic reused the pending fixture and the captured health SELECT on PostgreSQL 18.6. In one transaction with `SET LOCAL plan_cache_mode = force_generic_plan`, prepare the three variants below and use `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) EXECUTE` for the exclusive read with both flags false. The figures are median server execution times after one warm-up and seven measured executions per variant. The join is the immediate child of Limit.
+
+| Variant | Join | Shared hits | Median ms |
+| --- | --- | ---: | ---: |
+| Bound limit and flags | Nested loop | 46,242 | 71.225 |
+| Literal limit and bound flags | Hash join | 4,255 | 54.236 |
+| Literal limit and false flags | Nested loop | 4,254 | 106.397 |
+
+Only the diagnostic forced a plan. The following full workload runs used the default plan cache mode, the same six-scheduler agents environment and seed 0. Baseline `ed5cceb` and the candidate (`41058f8` runtime) alternated for three pending pairs. Each cell gives the median / maximum milliseconds for seven warmed samples. Inventory is the Ecto health query inside the exclusive interval.
+
+| Run | Apply | Exclusive | Inventory | Scan | Capture 500 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline 1 | 288.7 / 335.3 | 137.7 / 160.1 | 87.2 / 108.3 | 131.1 / 144.4 | 45.2 / 46.1 |
+| Candidate 1 | 267.1 / 312.5 | 123.5 / 158.0 | 71.3 / 83.8 | 105.2 / 151.5 | 44.8 / 47.9 |
+| Baseline 2 | 300.3 / 328.3 | 143.1 / 158.0 | 90.9 / 107.3 | 127.9 / 139.5 | 44.7 / 46.0 |
+| Candidate 2 | 258.3 / 264.2 | 123.9 / 136.3 | 70.3 / 85.0 | 102.1 / 119.8 | 43.9 / 44.7 |
+| Baseline 3 | 292.0 / 311.4 | 140.4 / 159.8 | 89.7 / 107.9 | 124.2 / 136.9 | 45.5 / 47.1 |
+| Candidate 3 | 256.3 / 272.3 | 122.1 / 135.0 | 70.6 / 78.4 | 105.0 / 110.2 | 46.1 / 49.1 |
+| Accepted | 341.7 / 411.3 | 163.7 / 208.5 | 107.9 / 117.7 | 142.7 / 152.1 | 48.7 / 59.5 |
+| Stalled | 305.1 / 357.4 | 166.6 / 181.0 | 74.9 / 106.0 | 141.6 / 151.9 | 57.2 / 106.0 |
+| Saturated | 306.2 / 376.7 | 149.8 / 215.0 | 76.6 / 147.9 | 125.6 / 149.6 | 50.3 / 58.3 |
+
+Across the three quiet pairs, the median of run medians fell from 89.7 to 70.6 ms for the locked inventory read, 140.4 to 123.5 ms for the exclusive interval, 292.0 to 258.3 ms for apply and 127.9 to 105.0 ms for scan. All six quiet runs passed. The post-measurement overflow checks were added after these pairs and passed separately and during all three companion runs.
+
+A separate check on a fresh fixture with automatic plan selection executed each prepared statement ten times with both flags false. PostgreSQL reported five custom and five generic plans for each. Both started with nested loops. Executions six through ten used a hash join with the literal limit (median 57.010 ms) and a nested loop with the bound limit (70.321 ms). Statistics, incident counts and connection reuse can change this result.
+
+All 24 dispatcher waves passed at `41058f8`. The inventory completed after 10 accepted, three stalled and three saturated waves respectively, using the same separate databases and pools as before. Each companion run missed a limit. The accepted exclusive interval reached 208.471 ms with 110.089 ms in the inventory query and 89.913 ms outside Ecto query and decode timers. The saturated interval reached 215.014 ms with 147.926 ms in the inventory query and 56.319 ms outside those timers. Stalled capture reached 105.950 ms against 100 ms. Keep live version 2 disabled. These runs do not requalify the other rollout gates.
+
+### One-controller expiry and revalidation diagnostic
+
+The installed test build runs one BEAM with six schedulers, one 12-connection controller pool and one disposable database. A separate read-only Postgrex observer outside the pool checks PostgreSQL lock waits and committed timeouts. The intentional assignment blocker occupies one controller connection. All HTTP traffic uses loopback. Public version 2 remains disabled.
+
+Use the isolated Compose setup from [installed dispatcher qualification](#installed-dispatcher-qualification) with a fresh project and unused port. From the controller directory in devenv with the same test and database environment, run each trial even if an earlier trial reports a timing miss. Keep logs outside the checkout.
+
+```sh
+export MONDEK_DISPATCH_INSTALLED=1 MONDEK_DISPATCH_MIXED=1
+for i in 81 82 83; do
+  MONDEK_TEST_DATABASE=mondek_dispatch_profile$i \
+    mix test profiles/notification_dispatch_test.exs --only mixed --seed 0 \
+    >"$logs/mixed-$i" 2>&1 || echo "Inspect mixed-$i"
+done
+```
+
+The test fills 5,000 scopes before installing the reviewed loopback policy. Of 4,999 outputs, 4,946 have pending generations and 50 independent choice owners fire CRIT. It aligns the choice deadlines, verifies eight distinct started requests, 32 queued choices and ten capacity refusals, then runs real Oban staging and delivery workers. The profile revalidates the installed version 2 review under exclusive activation without publishing another revision. It uses the 200 ms exclusive budget as a diagnostic threshold. This differs from the seven-sample version 1 apply benchmark.
+
+A queued assignment is locked before expiry. After the deadline the observer checks for a blocked assignment query in the same database without the shared activation lock while that selection remains unresolved. It requests release 40 ms after detecting the wait. The test requires the deadline and wait to fall inside revalidation, an independent fallback observed before verification finishes, and a routed delivery job overlapping verification. A worker can wait for activation during its job. Overlap does not imply an HTTP request arrived inside the exclusive interval.
+
+The profile matches the receiver path and occurrence ID for both deliveries per selection against 100 distinct accepted attempts. Only the ops delivery belongs to the provider choice. It checks all jobs completed and rejects additional requests. Started and queued timeouts use the conservative deadline anchor above. Refusal time is measured from the alignment request to observation, including dispatcher startup and observation after the first eight requests. This is an upper bound on reservation-to-commit latency.
+
+Three fresh databases at `d51e265` each ran a single 50-owner wave on agents, PostgreSQL 18.6 with six BEAM schedulers. Each trial emitted its measurements and then failed the unchanged time limits. All three verified contention, independent progress and 100 accepted deliveries, including exactly one ops and one support occurrence per owner. The first table shows nearest-rank p50 / p95 / maximum in milliseconds for eight started, 32 queued and ten refused choices. Held is the one deliberately contended queued choice, also included in the queued figures.
+
+| Trial | Started | Queued | Refused | Held | Last receiver arrival after deadline |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 81 | 78.7 / 110.8 / 110.8 | 252.6 / 297.2 / 297.2 | 218.8 / 218.8 / 218.8 | 180.6 | 2,735.3 |
+| 82 | 47.4 / 52.9 / 52.9 | 162.7 / 234.1 / 241.4 | 209.2 / 209.2 / 209.2 | 109.8 | 3,097.3 |
+| 83 | 44.9 / 60.7 / 60.7 | 217.5 / 306.1 / 306.1 | 246.8 / 246.8 / 246.8 | 120.1 | 2,759.6 |
+
+Exclusive spans the advisory lock response through the transaction return. Verification excludes the binding check and commit. Health and schema are Ecto query times within verification. Pool checkout covers all instrumented controller queries from alignment through delivery settlement. Times are milliseconds.
+
+| Trial | Exclusive | Verification | Health | Schemas | Checkout p95 / max | Overlapping delivery jobs | Arrivals during verification |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 81 | 221.6 | 219.8 | 81.4 | 39.2 | 1.13 / 90.9 | 2 | 1 |
+| 82 | 247.4 | 245.8 | 105.7 | 53.3 | 1.87 / 55.8 | 2 | 0 |
+| 83 | 251.0 | 247.1 | 102.9 | 49.4 | 1.50 / 79.1 | 2 | 1 |
+
+All exclusive intervals exceeded 200 ms. Queued expiry exceeded the 250 ms p95 budget in trials 81 and 83. The held owner was below that limit each time. This does not isolate whether the queue tail came from database checkout, scheduling or other work. The separate schema read took 39–53 ms, making it a candidate for reducing verification time. Measure it alongside the health read before changing the generation or review rules.
+
+Development pilots included incomplete contention checks, an empty owner lookup and missed overlap. A pilot using the separate observer measured 333.0 ms queued p95. Subsequent instrumented pilots also exceeded the exclusive budget. The tables retain all three clean-revision trials separately. This diagnostic does not cover a full policy write, sustained production traffic, Routine windows, the independent staging-backlog test or the larger qualification sample counts. Keep live version 2 disabled.
+
+One standalone installed saturation control on a fourth database passed with started and queued p95 of 42.2 and 106.7 ms. The standalone pending inventory passed its timing and overflow checks. These controls have different workloads and do not establish which component caused the combined misses.
+
+### Combined schema and urgency review read
+
+At `c657226`, a choice review retrieves context schemas with the existing bounded health inventory read. Both preferences and schemas use the same decompressed configuration for each joined generation. Each declaration still needs its own admission marker. An output admitted after the assignment's last authorization has no current schema. When the authorized and desired generations agree, both schemas come from the desired row. Loss scopes retain a nil schema field. The version 1 read, individual and shared evidence paths still request urgency alone.
+
+The mixed diagnostic now expects one inventory statement and reports `inventory_ms` in place of separate `health_ms` and `schemas_ms` fields. The fixture stresses pending configurations without declared context. It measures the cost of checking for schemas. It omits the output scan, transfer, decoding and digest cost of admitted schemas. Regression tests also exercise nonempty schemas, output key selection, independent admission, generation changes and preview versus exclusive scope equality.
+
+Trials 91–93 repeated the preceding one-controller procedure. The table shows milliseconds for a single wave per fresh database. Started, queued and refused columns give p95 / maximum.
+
+| Trial | Exclusive | Verification | Inventory | Started | Queued | Refused | Held owner | Checkout p95 | Drain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 91 | 186.8 | 185.3 | 102.3 | 54.0 / 54.0 | 202.8 / 209.3 | 218.4 / 218.4 | 105.4 | 1.56 | 2,605.4 |
+| 92 | 177.2 | 175.5 | 84.0 | 53.3 / 53.3 | 234.0 / 234.0 | 216.2 / 216.2 | 188.0 | 1.12 | 2,597.1 |
+| 93 | 202.9 | 200.9 | 120.6 | 75.7 / 75.7 | 289.0 / 289.0 | 220.6 / 220.6 | 209.3 | 1.14 | 2,783.2 |
+
+Each trial had two overlapping delivery jobs and zero arrivals during verification. All 300 accepted deliveries reconciled without duplicates. Trials 91 and 92 passed. Trial 93 exceeded the 200 ms exclusive and 250 ms queued p95 limits. Across the two independent sets of three trials, median exclusive time fell from 247.4 to 186.8 ms and median inventory query time fell from 152.2 ms (health plus schemas) to 102.3 ms. These small samples leave the queue tail unresolved. Live version 2 remains disabled.
+
+Two earlier pilots also missed both limits. Returning an anonymous record took 171.6 ms for inventory, 264.1 ms exclusive and 267.6 ms queued p95. The retained JSONB array representation took 108.3, 208.1 and 263.0 ms respectively in its pilot.
+
+### Queued expiry and admitted context
+
+At `dcbff52`, run the same installed mixed profile on fresh databases in order 120, 121, 123, 122, 124, 125, 126, 128, 129, 131. Add `MONDEK_DISPATCH_CONTEXT=$((i % 2))` to the environment of each Mix invocation in the preceding loop. Odd trials include two fields (space and inodes) with three values and two transition pairs each. The desired generation changes the maximum age of space from 300 to 120 seconds. Both declarations pass the context inventory validator. Before timing, both arms read the compiled project's delegation boundary and verify all 4,946 pending schema pairs and the absence of other populated schemas. Earlier pilots using a boolean placeholder bypassed admission and are excluded. One early trace also required every winner to be a deadline worker, losing a control measurement.
+
+The trace joins each queued selection to the transaction that updated it. For deadline workers, pickup runs from the conservative deadline to the scan response that returned the ID. It includes prior batches, polling, connection checkout and the scan query. Begin runs from pickup to the BEGIN response, including the worker's checkout. Transaction runs from there through the COMMIT response. Observer is the remaining time until the independent read, which can be slightly negative if visibility precedes the commit callback. Other writers contribute to overall expiry latency but have no attributed pickup. Missing or duplicate transaction records invalidate the trace.
+
+All times are milliseconds. Query and decode are Ecto's inventory statement timings. The remainder of verification includes scope construction and digest work. The queue breakdown uses one real selection at the nearest-rank p95 per trial, with one representative in case of ties. Pool total sums checkout time once per distinct scan returning queued deadline winners across the whole wave. It overlaps pickup and can include later scans. The raw `scan_checkout_ms` distribution weights scans by their number of queued winners.
+
+Each schema is 224 bytes in compact JSON. PostgreSQL reported 628 and 636 bytes per stored configuration definition in control 120 and 813 and 824 bytes in populated trial 121, by generation. This exercises a small declaration without sampling the full range of schema sizes.
+
+Trials 120, 122, 125 and 129 did not establish the required overlap. In 120 the wait interval failed its timing check, 122 and 129 lacked a confirmed blocked owner, and 125 missed the deadline inside verification. Additional fresh trials used the same assertions. Only waves satisfying the overlap and reconciliation checks appear below. This selection can favor longer verifications.
+
+| Trial | Context | Exclusive | Query | Decode | Other verification | Started p95 | Queued p95 | Refused p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 121 | Yes | 349.1 | 246.2 | 0.4 | 100.2 | 56.7 | 198.8 | 223.4 |
+| 123 | Yes | 342.9 | 200.8 | 0.5 | 112.8 | 110.6 | 399.5 | 224.9 |
+| 124 | No | 346.8 | 268.2 | 0.4 | 76.0 | 47.8 | 236.6 | 225.1 |
+| 126 | No | 175.6 | 93.3 | 0.4 | 80.3 | 94.5 | 245.2 | 305.4 |
+| 128 | No | 233.1 | 136.2 | 0.4 | 94.1 | 90.3 | 302.9 | 319.3 |
+| 131 | Yes | 285.9 | 184.7 | 0.5 | 98.4 | 87.0 | 333.1 | 214.6 |
+
+| Trial | Pickup | Begin | Transaction | Observer | Scans | Pool total | Other winners |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 121 | 180.3 | 11.0 | 6.3 | 1.3 | 8 | 99.7 | 0 |
+| 123 | 381.9 | 1.1 | 14.5 | 2.0 | 12 | 242.9 | 1 |
+| 124 | 210.4 | 21.2 | 4.9 | 0.1 | 8 | 139.2 | 0 |
+| 126 | 228.3 | 1.1 | 15.0 | 0.9 | 12 | 130.4 | 1 |
+| 128 | 288.7 | 0.5 | 11.2 | 2.6 | 11 | 184.1 | 1 |
+| 131 | 316.0 | 1.3 | 15.1 | 0.7 | 10 | 218.8 | 0 |
+
+All six measured waves reconciled 100 distinct accepted deliveries each. None passed all timing limits. Exclusive time exceeded 200 ms in five trials, including all three populated trials. Median exclusive times were 233.1 ms without schemas and 342.9 ms with schemas. Inventory query medians were 136.2 and 200.8 ms respectively. The ranges overlap and the sample is small. This comparison cannot isolate the cost of the schema change. Refusals exceeded 250 ms in controls 126 and 128, before exclusive verification started.
+
+Queued p95 exceeded 250 ms in 123, 128 and 131. For each representative selection, 95–96% of the observed delay had elapsed by pickup. The eight-slot deadline lane shares the 12-connection pool with verification, staging and delivery. The scans that returned queued winners spent a cumulative 184–243 ms waiting for checkout in those waves. A small overall checkout p95 can hide these waits. Polling, earlier transactions and slot availability also affect pickup. A controlled comparison varying pool contention while retaining the same overlap checks would help separate these costs. Keep live version 2 disabled.

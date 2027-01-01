@@ -1,5 +1,6 @@
 # Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 # SPDX-License-Identifier: Apache-2.0
+Code.require_file("notification_inventory_fixture.exs", __DIR__)
 # Run only against the disposable test database in docs/NOTIFICATION-CAPACITY.md.
 true = Mondek.Repo.config()[:database] in ~w(mondek_urgency_profile mondek_urgency_baseline)
 nil = System.get_env("MONDEK_NOTIFICATION_CONFIG_FILE")
@@ -10,7 +11,6 @@ defmodule NotificationUrgencyProfile do
   alias Mondek.{
     ConditionFact,
     ConditionIncident,
-    Configuration,
     NotificationEvent,
     NotificationPolicy,
     NotificationProjectPreview,
@@ -27,7 +27,7 @@ defmodule NotificationUrgencyProfile do
     Mondek.NotificationComparisonFixture.install!()
     manifest = NotificationPolicy.snapshot!(1).manifest
     mode = System.get_env("PROFILE_URGENCY", "plain")
-    seed(mode)
+    NotificationInventoryFixture.seed(mode, 4996)
     scopes = NotificationReviewInventory.boundary().scopes
     assert length(scopes) == 5000
 
@@ -97,6 +97,30 @@ defmodule NotificationUrgencyProfile do
           "SELECT jsonb_array_length(evidence#>'{facts,0,supporters}') FROM notification_decision_work JOIN notification_condition_heads USING(event_id)"
         ).rows
     end
+
+    # Remove the runner scope after timing so only the extra health row can
+    # trigger overflow. A query truncated at 5,000 would miss it.
+    Repo.update_all(Assignment, set: [runner_id: nil])
+    stream = hd(streams)
+
+    for key <- ["last", "overflow"] do
+      Repo.insert!(%ResultStream{
+        assignment_id: stream.assignment_id,
+        result_key: key,
+        label: key,
+        target: stream.target
+      })
+
+      if key == "last", do: assert(length(NotificationReviewInventory.boundary().scopes) == 5000)
+    end
+
+    assert {:ok, %{scopes: :overflow}} = NotificationReviewInventory.routing_health()
+
+    for live <- [false, true] do
+      assert_raise ArgumentError, "Preview supports at most 5000 scopes", fn ->
+        NotificationReviewInventory.boundary(live)
+      end
+    end
   end
 
   defp member(s, group, first) do
@@ -147,103 +171,37 @@ defmodule NotificationUrgencyProfile do
         })
   end
 
-  defp seed(mode) do
-    true = mode in ~w(plain declared pending)
-    template = Repo.one!(from a in Assignment, where: a.expected_keys == ["capacity"])
-
-    fields =
-      for n <- 1..16,
-          into: %{},
-          do:
-            {"limit_#{n}",
-             %{
-               "type" => "integer",
-               "label" => "Threshold #{n}",
-               "minimum" => 0,
-               "maximum" => 10000
-             }}
-
-    params = Map.new(fields, fn {name, _} -> {name, 80} end)
-
-    for indexes <- Enum.chunk_every(1..4996, 250) do
-      rows =
-        for n <- indexes do
-          id = Ecto.UUID.generate()
-
-          a = %{
-            template
-            | id: id,
-              source_key: id,
-              label: "Service #{n}",
-              parameter_schema: %{"fields" => fields},
-              params: params,
-              source_defaults: params
-          }
-
-          if mode == "plain" do
-            a
-          else
-            Map.merge(a, %{
-              urgency_admitted: true,
-              check_urgency: %{"warn" => "routine"},
-              outputs: [Map.put(hd(a.outputs), "urgency", %{"crit" => "immediate"})],
-              desired_generation: if(mode == "pending", do: 2, else: 1)
-            })
-          end
-        end
-
-      Repo.insert_all(Assignment, Enum.map(rows, &Map.take(&1, Assignment.__schema__(:fields))))
-
-      Repo.insert_all(
-        Configuration,
-        for a <- rows, g <- 1..a.desired_generation do
-          defn = Mondek.Inventory.definition(a)
-
-          defn =
-            if g == a.desired_generation,
-              do: defn,
-              else: Map.put(defn, "urgency", %{"warn" => "immediate"})
-
-          %{assignment_id: a.id, generation: g, params: params, definition: defn, saved_at: at()}
-        end
-      )
-
-      Repo.insert_all(
-        ResultStream,
-        for(
-          a <- rows,
-          do: %{
-            assignment_id: a.id,
-            admission_generation: 1,
-            result_key: "capacity",
-            label: a.label,
-            target: hd(a.outputs)["target"]
-          }
-        )
-      )
-    end
-
-    for table <- ~w(assignments configurations result_streams),
-        do: Repo.query!("ANALYZE " <> table)
-  end
-
   def query(_, measurements, %{query: sql}, owner) when owner == self() do
     Process.put(:queries, Process.get(:queries, 0) + 1)
     Process.put(:db, Process.get(:db, 0) + measurements.query_time)
-    if sql =~ "pg_advisory_xact_lock(774022)", do: Process.put(:gate, System.monotonic_time())
 
-    if sql == "commit" && Process.get(:gate),
-      do: Process.put(:locked, System.monotonic_time() - Process.delete(:gate))
+    cond do
+      sql =~ "pg_advisory_xact_lock(774022)" ->
+        Process.put(:gate, System.monotonic_time())
+        Process.put(:locks, Process.get(:locks, 0) + 1)
+
+      start = Process.get(:gate) ->
+        if sql == "commit" do
+          Process.put(:locked, System.monotonic_time() - start)
+          Process.delete(:gate)
+        end
+
+        sample = {sql, measurements.query_time, Map.get(measurements, :decode_time, 0)}
+        Process.put(:samples, [sample | Process.get(:samples, [])])
+
+      true ->
+        :ok
+    end
   end
 
   def query(_, _, _, _), do: :ok
 
   defp measure(name, i, fun) do
-    for key <- [:queries, :db, :locked, :gate], do: Process.delete(key)
+    for key <- [:queries, :db, :locked, :gate, :locks, :samples], do: Process.delete(key)
     start = System.monotonic_time()
     fun.()
     elapsed = System.monotonic_time() - start
-    if name == "apply", do: assert(is_integer(Process.get(:locked)))
+    timing = if name == "apply", do: gate_timing()
 
     if i > 0,
       do:
@@ -254,9 +212,36 @@ defmodule NotificationUrgencyProfile do
               ms: ms(elapsed),
               database_ms: ms(Process.get(:db)),
               queries: Process.get(:queries),
-              locked_ms: ms(Process.get(:locked, 0))
+              locked_ms: ms(Process.get(:locked, 0)),
+              gate: timing
             })
         )
+  end
+
+  # Classify statements after the timed operation. Query times include transport.
+  defp gate_timing do
+    assert Process.get(:locks) == 1
+    assert is_nil(Process.get(:gate))
+    [{"commit", commit, decode} | queries] = Process.get(:samples)
+
+    # Match the inventory in the plain 0.0.20 baseline as well as today's projection.
+    {[{_, inventory, _}], other} =
+      Enum.split_with(queries, fn {sql, _, _} ->
+        sql =~ ~s(FROM "result_streams") and sql =~ ~s(JOIN "correlation_memberships")
+      end)
+
+    other_time = Enum.sum_by(other, &elem(&1, 1))
+    decode_time = decode + Enum.sum_by(queries, &elem(&1, 2))
+    remaining = Process.get(:locked) - inventory - other_time - commit - decode_time
+    assert remaining >= 0
+
+    %{
+      inventory_ms: ms(inventory),
+      other_queries_ms: ms(other_time),
+      commit_ms: ms(commit),
+      decode_ms: ms(decode_time),
+      remaining_ms: ms(remaining)
+    }
   end
 
   defp ms(t), do: System.convert_time_unit(t, :native, :microsecond) / 1000
