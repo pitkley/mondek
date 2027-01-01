@@ -81,7 +81,7 @@ defmodule MondekWeb.API.V1.NotificationsController do
     do: MondekWeb.API.Contract.operation(:notification_project_preview)
 
   def notification_project_preview(conn, params),
-    do: respond(conn, Mondek.NotificationProjectPreview.review(params))
+    do: respond(conn, Mondek.NotificationProjectPreview.review(params, operator_actor(conn)))
 
   # A denial cannot protect installation-wide delivery before the first apply.
   defp manage(conn, action, p) do

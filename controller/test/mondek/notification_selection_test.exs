@@ -41,9 +41,8 @@ defmodule Mondek.NotificationSelectionTest do
       )
 
     assert {:ok, :stale} = Mondek.NotificationOmission.expire(id)
-    assert {:ok, [_]} = stage(event, 1)
-    [_, [revision, 1, nil]] = decisions()
-    assert {:ok, :ok} = choose(revision, "silent")
+    assert {:ok, [_]} = stage(event, 0)
+    assert [[^selection, 0, "later"]] = decisions()
     assert [[^due]] = rows("SELECT due_at FROM notification_omissions")
     assert ^id = due()
     assert {:ok, :expired} = Mondek.NotificationOmission.expire(id)
@@ -51,7 +50,7 @@ defmodule Mondek.NotificationSelectionTest do
     assert {:ok, [page, _]} = stage(event, 2)
     assert page.projection["choice_id"] == selection
     assert {:ok, [^page, _]} = NotificationQualification.stage(event)
-    assert length(decisions()) == 2
+    assert length(decisions()) == 1
   end
 
   test "a stable failing flap end is the only current expiry boundary" do
@@ -95,7 +94,7 @@ defmodule Mondek.NotificationSelectionTest do
       |> Map.put("id", "edited")
       |> put_in(["alternatives", Access.at(1), "omissions", Access.at(0), "seconds"], 120)
 
-    assert {:ok, [_]} = NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+    assert {:ok, [_]} = Mondek.ChoiceSource.stage_choices(event, [group], 0, 1)
     assert [[^id, 0, "later"]] = decisions()
     assert [[^before]] = rows("SELECT due_at FROM notification_omissions")
   end
@@ -244,7 +243,7 @@ defmodule Mondek.NotificationSelectionTest do
   end
 
   defp stage(event, material) do
-    NotificationStagingWorker.stage_choices(event, [Mondek.ChoiceFixture.group()], material, 1)
+    Mondek.ChoiceSource.stage_choices(event, [Mondek.ChoiceFixture.group()], material, 1)
   end
 
   defp choose(id, vote), do: Repo.transaction(fn -> NotificationSelection.choose!(id, vote) end)
@@ -269,27 +268,16 @@ defmodule Mondek.NotificationSelectionTest do
     assert Repo.aggregate(Occurrence, :count) == 2
   end
 
-  test "distinct material changes fence replies and exhaust the reassessment budget once", %{
-    event: e
-  } do
-    assert {:ok, [direct]} = stage(e, 0)
-    [[id, 0, nil]] = decisions()
-    assert {:ok, :ok} = choose(id, "later")
-    [[ceiling]] = rows("SELECT ceiling FROM notification_choice_scopes")
-    assert ceiling
-    for cursor <- [1, 1, 0, 2, 2, 3], do: assert({:ok, [^direct]} = stage(e, cursor))
-
-    assert [[_, 0, "later"], [old, 1, "superseded"], [_, 2, "superseded"], [_, 3, nil]] =
-             decisions()
-
-    assert {:ok, :stale} = choose(old, "silent")
-    assert {:ok, [page, ^direct]} = stage(e, 4)
-    assert {:ok, [^page, ^direct]} = stage(e, 5)
-    assert [_, _, _, _, [_, 4, "fallback"]] = decisions()
-    assert [[^ceiling]] = rows("SELECT ceiling FROM notification_choice_scopes")
+  test "material change releases a revocable omission only once", %{event: e} do
+    id = defer_page(e)
+    assert {:ok, [page, direct]} = stage(e, 1)
+    for cursor <- [1, 2, 3, 4], do: assert({:ok, [^page, ^direct]} = stage(e, cursor))
+    assert {:ok, :stale} = choose(id, "silent")
+    assert [[^id, 0, "later"]] = decisions()
+    assert [["expired"]] = rows("SELECT state FROM notification_omissions")
   end
 
-  test "a due pending selection falls back before reassessment", %{event: e} do
+  test "a due pending selection falls back before a material change", %{event: e} do
     stage(e, 0)
     rows("UPDATE notification_selections SET deadline=clock_timestamp()")
     assert {:ok, [_, _]} = stage(e, 1)
@@ -382,177 +370,24 @@ defmodule Mondek.NotificationSelectionTest do
              """)
   end
 
-  test "a replacement cancels an earlier timer while keeping the page omitted", c do
-    defer = %{
-      id: "delay",
-      sends: [],
-      omissions: [
-        %{"recipient" => "ops", "destination" => "a", "disposition" => "defer", "seconds" => 60}
-      ]
-    }
-
-    replace = %{
-      id: "mail",
-      sends: [%{recipient: "backup", destination: "mail"}],
+  test "replacement is final even after a release trigger", c do
+    option = %{
+      id: "email",
+      sends: [
+        %{recipient: "backup", destination: "mail"},
+        %{recipient: "support", destination: "b"}
+      ],
       omissions: [%{"recipient" => "ops", "destination" => "a", "disposition" => "replaced"}]
     }
 
-    first = reserve(c, "c", "CRIT", nil, 0, [defer, replace])
-    assert {:ok, :ok} = choose(first, "delay")
-    next = reserve(c, "c", "CRIT", nil, 1, [defer, replace])
-    assert {:ok, :ok} = choose(next, "mail")
+    id = reserve(c, "c", "CRIT", nil, 0, [option])
+    assert {:ok, :ok} = choose(id, "email")
+    assert id == reserve(c, "c", "CRIT", nil, 1, [option])
 
-    assert [[^next, nil, "waiting"]] =
-             rows("SELECT selection_id,due_at,state FROM notification_omissions")
-
-    assert [["mail"]] = rows("SELECT destination FROM notification_choice_sends")
-  end
-
-  test "two finite destinations mature independently", c do
-    option = %{
-      id: "delay",
-      sends: [],
-      omissions: [
-        %{"recipient" => "ops", "destination" => "a", "disposition" => "defer", "seconds" => 60},
-        %{
-          "recipient" => "support",
-          "destination" => "b",
-          "disposition" => "defer",
-          "seconds" => 120
-        }
-      ]
-    }
-
-    id = reserve(Map.put(c, :kind, :individual), "c", "CRIT", nil, 0, [option])
-    assert {:ok, :ok} = choose(id, "delay")
-    [[a], [b]] = rows("SELECT due_at FROM notification_omissions ORDER BY destination")
-    assert DateTime.diff(b, a) == 60
-
-    [[timer]] =
-      rows("UPDATE notification_omissions SET due_at=now() WHERE destination='a' RETURNING id")
-
-    assert {:ok, :expired} = Mondek.NotificationOmission.expire(timer)
-    assert [[^b]] = rows("SELECT ceiling FROM notification_choice_scopes")
-    assert [["a"]] = rows("SELECT destination FROM notification_choice_sends")
-
-    [[last]] =
-      rows("UPDATE notification_omissions SET due_at=now() WHERE destination='b' RETURNING id")
-
-    assert {:ok, :expired} = Mondek.NotificationOmission.expire(last)
-
-    assert [["a"], ["b"]] =
+    assert [["b"], ["mail"]] =
              rows("SELECT destination FROM notification_choice_sends ORDER BY destination")
-  end
 
-  test "sending a deferred action removes its ceiling from a silent sibling", c do
-    silent = %{"recipient" => "support", "destination" => "b", "disposition" => "until_change"}
-
-    defer = %{
-      "recipient" => "ops",
-      "destination" => "a",
-      "disposition" => "defer",
-      "seconds" => 60
-    }
-
-    options = [
-      %{id: "delay", sends: [], omissions: [defer, silent]},
-      %{id: "page", sends: [%{recipient: "ops", destination: "a"}], omissions: [silent]},
-      %{id: "wait", sends: [], omissions: [silent]}
-    ]
-
-    first = reserve(c, "c", "CRIT", nil, 0, options)
-    assert {:ok, :ok} = choose(first, "delay")
-    next = reserve(c, "c", "CRIT", nil, 1, options)
-    assert {:ok, :ok} = choose(next, "page")
-    assert [[nil]] = rows("SELECT ceiling FROM notification_choice_scopes")
-    last = reserve(c, "c", "CRIT", nil, 2, options)
-    assert {:ok, :ok} = choose(last, "wait")
-    assert [["a"]] = rows("SELECT destination FROM notification_choice_sends")
-
-    assert [["a", "settled"], ["b", "waiting"]] =
-             rows("SELECT destination,state FROM notification_omissions ORDER BY destination")
-  end
-
-  test "an elapsed destination does not force its silent sibling to fallback", c do
-    option = %{
-      id: "delay",
-      sends: [],
-      omissions: [
-        %{"recipient" => "ops", "destination" => "a", "disposition" => "defer", "seconds" => 60},
-        %{"recipient" => "support", "destination" => "b", "disposition" => "until_change"}
-      ]
-    }
-
-    another = %{
-      id: "wait",
-      sends: [],
-      omissions:
-        Enum.map(
-          option.omissions,
-          &(&1 |> Map.delete("seconds") |> Map.put("disposition", "until_change"))
-        )
-    }
-
-    options = [option, another]
-    id = reserve(c, "c", "CRIT", nil, 0, options)
-    assert {:ok, :ok} = choose(id, "delay")
-    rows("UPDATE notification_omissions SET due_at=now() WHERE destination='a'")
-    current = reserve(c, "c", "CRIT", nil, 1, options)
-
-    assert [[^current, true]] =
-             rows(
-               "SELECT id,deadline>clock_timestamp() FROM notification_selections WHERE outcome IS NULL"
-             )
-
-    assert [[^id, "a"]] = rows("SELECT selection_id,destination FROM notification_choice_sends")
-    assert {:ok, :ok} = choose(current, "wait")
-
-    assert [["a", "expired"], ["b", "waiting"]] =
-             rows("SELECT destination,state FROM notification_omissions ORDER BY destination")
-  end
-
-  test "a reassessment timing out at expiry cannot replace the original authority", %{
-    event: event
-  } do
-    id = defer_page(event)
-    stage(event, 1)
-    [_, [later, 1, nil]] = decisions()
-    rows("UPDATE notification_choice_scopes SET ceiling=now()")
-    rows("UPDATE notification_omissions SET due_at=now()")
-    rows("UPDATE notification_selections SET deadline=now() WHERE outcome IS NULL")
-    assert {:ok, :ok} = Mondek.NotificationDispatch.release(later, "timeout", :due)
-    assert [[^id]] = rows("SELECT selection_id FROM notification_choice_sends")
-    assert {:ok, [page, _]} = NotificationQualification.stage(event)
-    assert page.projection["choice_id"] == id
-  end
-
-  test "a replacement send survives reassessment without reopening its page", c do
-    option = %{
-      id: "email",
-      sends: [%{recipient: "backup", destination: "mail"}],
-      omissions: [
-        %{"recipient" => "ops", "destination" => "a", "disposition" => "replaced"},
-        %{
-          "recipient" => "support",
-          "destination" => "b",
-          "disposition" => "defer",
-          "seconds" => 60
-        }
-      ]
-    }
-
-    initial = reserve(c, "c", "CRIT", nil, 0, [option])
-    assert {:ok, :ok} = choose(initial, "email")
-    next = reserve(c, "c", "CRIT", nil, 1, [option])
-    assert next != initial
-    assert {:ok, :stale} = choose(next, nil)
-
-    assert [[^next, "b"], [^initial, "mail"]] =
-             rows(
-               "SELECT selection_id,destination FROM notification_choice_sends ORDER BY destination"
-             )
-
-    assert next == reserve(c, "c", "CRIT", nil, 2, [option])
+    assert [[^id, 0, "email"]] = decisions()
   end
 
   test "shared impact severity and individual impact variants come from eligible supporters", c do
@@ -627,21 +462,21 @@ defmodule Mondek.NotificationSelectionTest do
     end
   end
 
-  test "pending re-evaluations cannot renew the wait and a first defer uses its own eligibility",
-       %{event: e} do
-    for m <- 0..2, do: stage(e, m)
-    assert [[1]] = rows("SELECT count(DISTINCT deadline) FROM notification_selections")
-    [_, _, [id, 2, nil]] = decisions()
-    assert {:ok, :ok} = choose(id, "silent")
-    rows("UPDATE notification_choice_scopes SET first_eligible=first_eligible-interval '1 hour'")
-    stage(e, 3)
-    [_, _, _, [last, 3, nil]] = decisions()
-    assert {:ok, :ok} = choose(last, "later")
+  test "a stale pending vote falls back without a second request", %{event: event} do
+    stage(event, 0)
+    [[id, 0, nil]] = decisions()
+    stage(event, 1)
+    assert {:ok, :stale} = choose(id, "silent")
+    assert [[^id, 0, "fallback"]] = decisions()
+  end
 
-    assert [[true]] =
-             rows(
-               "SELECT ceiling=eligible+interval '60 seconds' FROM notification_choice_scopes s JOIN notification_selections d ON d.scope_id=s.id AND d.revision=s.revision"
-             )
+  test "a returning superseded scope without covering authority falls back", c do
+    id = reserve(c, "before", "WARN", nil, 0, [])
+    reserve(Map.put(c, :partition, "different"), "before", "WARN", nil, 0, [])
+    assert ^id = reserve(c, "returned", "WARN", nil, 0, [])
+
+    assert [[0, "fallback"]] =
+             rows("SELECT revision,outcome FROM notification_selections WHERE id=#{id}")
   end
 
   defp sample(health, t) do

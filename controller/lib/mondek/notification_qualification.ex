@@ -94,26 +94,6 @@ defmodule Mondek.NotificationQualification do
     do:
       Mondek.MonitoringQualification.stage_page(event_id, job_id, &transaction/4, &stage_locked/1)
 
-  # The worker already read the immutable kind from decision work.
-  @doc false
-  def stage_choices(event, choices) do
-    transaction(event, nil, fn c ->
-      unless c.kind in ~w(individual condition) and c.project == c.active,
-        do: Repo.rollback(:ineligible)
-
-      case choices do
-        {:published, source, expected} ->
-          case Mondek.NotificationDispatch.choices_locked(source, expected) do
-            nil -> stage_locked(c)
-            current -> stage_locked(Map.put(c, :choices, current))
-          end
-
-        fixture ->
-          stage_locked(Map.put(c, :choices, fixture))
-      end
-    end)
-  end
-
   @doc false
   def with_choice(event, fun), do: transaction(event, nil, fun)
 
@@ -698,9 +678,17 @@ defmodule Mondek.NotificationQualification do
     |> Jason.decode!()
   end
 
-  defp stage_locked(c) do
+  @doc false
+  def stage_locked(c) do
     boundary = c.evidence["boundary"] || %{}
     if c.live, do: NotificationMisses.close(c)
+
+    if c.kind in ~w(individual condition) and not c.terminal and not is_nil(owner_id(c)),
+      do:
+        Mondek.NotificationChoiceRevision.release_due!(
+          c.kind,
+          owner_id(c)
+        )
 
     if c.kind != "monitoring" do
       Repo.cached_query!("DELETE FROM notification_projection_issues WHERE event_id=$1", [

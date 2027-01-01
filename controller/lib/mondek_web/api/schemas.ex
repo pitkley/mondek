@@ -14,6 +14,7 @@ defmodule MondekWeb.API.Schemas do
 
   def delegated_work do
     record(%{
+      provider: enum(~w(unconfigured paused loaded unavailable)),
       pending: integer(),
       started: integer(),
       scheduled: integer(),

@@ -19,9 +19,34 @@ defmodule Mondek.NotificationProjectPreview do
 
   def review(request), do: preview(request, nil)
 
-  @doc false
-  def review_install(manifest, actor) do
-    with {:ok, report, _} <- prepare_install(manifest, actor), do: {:ok, report}
+  @approval_salt "review-notification-publication-v1"
+
+  def review(%{"manifest" => %{"version" => 2, "choice_groups" => groups}} = request, actor)
+      when is_list(groups) do
+    if Enum.all?(groups, &match?(%{"provider" => _}, &1)) do
+      Mondek.NotificationPolicy.validate_actor!(actor)
+
+      with {:ok, report, plan} <- preview(Map.delete(request, "review_token"), actor) do
+        case request["review_token"] do
+          nil ->
+            {:ok, report}
+
+          token ->
+            if verify_approval(token, plan.proof) == :ok,
+              do: {:ok, %{report | review_token: token}},
+              else: {:error, {:conflict, "The review changed or expired. Preview again."}}
+        end
+      end
+    else
+      review(request)
+    end
+  end
+
+  def review(request, _actor), do: review(request)
+
+  def verify_approval(token, proof) do
+    if Phoenix.Token.verify(MondekWeb.Endpoint, @approval_salt, token, max_age: 900) ==
+         {:ok, proof}, do: :ok, else: :stale
   end
 
   @doc false
@@ -320,9 +345,20 @@ defmodule Mondek.NotificationProjectPreview do
           )
 
         approval =
-          Phoenix.Token.sign(MondekWeb.Endpoint, "review-notification-publication-v1", proof)
+          Phoenix.Token.sign(MondekWeb.Endpoint, @approval_salt, proof)
 
-        {:ok, %{report | review_token: approval},
+        status =
+          if MapSet.size(approvals) > 0,
+            do: "Reviewed choices · apply to activate",
+            else: "No authorized choices · cannot apply"
+
+        {:ok,
+         %{
+           report
+           | review_token: approval,
+             status: status,
+             valid: valid and MapSet.size(approvals) > 0
+         },
          %{
            boundary: install_digest(manifest, inventory, file, mounted, settings),
            proof: proof,

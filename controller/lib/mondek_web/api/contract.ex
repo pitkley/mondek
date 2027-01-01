@@ -462,7 +462,7 @@ defmodule MondekWeb.API.Contract do
       :notification_project_apply ->
         S.record(
           %{
-            manifest: MondekWeb.API.NotificationProjectSchemas.manifest(),
+            manifest: MondekWeb.API.NotificationProjectSchemas.project_manifest(:apply),
             revision: S.integer(),
             review_token: S.string()
           },

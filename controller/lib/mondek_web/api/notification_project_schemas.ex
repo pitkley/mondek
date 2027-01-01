@@ -53,9 +53,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
     )
   end
 
-  # Version 2 is deliberately limited to preview. The apply contract uses
-  # manifest/0 directly and therefore cannot admit a choice group.
-  defp preview_manifest do
+  def project_manifest(mode) do
     baseline = manifest()
 
     selectable =
@@ -79,7 +77,10 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
           selectable: %{S.array(selectable) | maxItems: 15},
           alternatives: alternatives(send)
         },
-        ~w(id routes alternatives)a
+        if(mode == :apply,
+          do: ~w(id routes alternatives provider)a,
+          else: ~w(id routes alternatives)a
+        )
       )
 
     properties =
@@ -88,8 +89,8 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
         choice_groups: %{S.array(group) | minItems: 1, maxItems: 16}
       })
 
-    offline = S.record(properties, [:choice_groups | baseline.required])
-    %OpenApiSpex.Schema{oneOf: [baseline, offline]}
+    delegated = S.record(properties, [:choice_groups | baseline.required])
+    %OpenApiSpex.Schema{oneOf: [baseline, delegated]}
   end
 
   defp alternatives(send) do
@@ -127,6 +128,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
         code: S.string(),
         required: S.boolean(),
         approved: S.boolean(),
+        release_on: S.array(S.array(S.string())),
         mapped: S.boolean(),
         complete: S.boolean(),
         unknown: S.enum(~w(fallback omit))
@@ -135,7 +137,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
     omit =
       S.record(%{
         action: S.string(),
-        until: %OpenApiSpex.Schema{oneOf: [S.integer(), S.enum(["material_change"])]}
+        until: %OpenApiSpex.Schema{oneOf: [S.integer(), S.enum(["material_change", "replaced"])]}
       })
 
     outcome = S.record(%{send: S.array(S.string()), omit: S.array(omit)})
@@ -189,7 +191,7 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
   def request do
     S.record(
       %{
-        manifest: preview_manifest(),
+        manifest: project_manifest(:preview),
         page: S.integer(),
         work_page: S.integer(),
         review_token: S.string()

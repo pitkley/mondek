@@ -1,7 +1,7 @@
 # Copyright 2026 Pit Kleyersburg <pitkley@googlemail.com>
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationProviderPreview do
-  @moduledoc "Private provider policy for read-only version 2 previews. No transport."
+  @moduledoc "Private provider policy for reviewed installation and dispatch."
   @test_build Mix.env() == :test
   alias Mondek.{
     ContextEvidence,
@@ -63,7 +63,9 @@ defmodule Mondek.NotificationProviderPreview do
     context =
       for {code, field} <- raw["context"], into: %{} do
         %{"required" => required, "mappings" => mappings} = field
-        true = map_size(field) == 2
+        true = Map.keys(field) -- ~w(required mappings release_on) == []
+        releases = Map.get(field, "release_on", [])
+        true = is_list(releases) and length(releases) <= 16
 
         fields =
           for {schema, %{"key" => key, "values" => values} = mapping} <- mappings, into: %{} do
@@ -77,7 +79,15 @@ defmodule Mondek.NotificationProviderPreview do
           end
 
         true = map_size(fields) == map_size(mappings)
-        {code, %{required: required, mappings: fields}}
+        values = Enum.flat_map(Map.values(fields), &Map.values(&1.values))
+
+        true =
+          Enum.all?(releases, fn
+            [a, b] -> a != b and a in values and b in values
+            _ -> false
+          end)
+
+        {code, %{required: required, mappings: fields, release_on: releases}}
       end
 
     true = is_map(raw["context"])
@@ -93,7 +103,6 @@ defmodule Mondek.NotificationProviderPreview do
     validate!(raw["inputs"], known)
 
     %{
-      loopback: scheme == "http" and host == "127.0.0.1",
       url: raw["url"],
       bearer_token: raw["bearer_token"],
       profile: %{provider_id: name, roles: roles, reasons: raw["reasons"], context: context},
@@ -136,11 +145,20 @@ defmodule Mondek.NotificationProviderPreview do
 
           if mapping do
             NotificationProviderFacts.preview(schema, mapping.key, code, mapping.values)
+
+            true =
+              Enum.all?(field.release_on, fn [a, b] ->
+                for {from, ^a} <- mapping.values, {to, ^b} <- mapping.values do
+                  [from, to] in schema[mapping.key]["transitions"]
+                end
+                |> then(&(&1 != [] and Enum.all?(&1)))
+              end)
           end
 
           %{
             code: code,
             required: field.required,
+            release_on: field.release_on,
             approved: code in inputs,
             mapped: not is_nil(mapping),
             complete:
@@ -155,7 +173,7 @@ defmodule Mondek.NotificationProviderPreview do
         transport_timeout_ms: config.transport_timeout_ms,
         max_decision_ms: 2000,
         status:
-          if(Enum.any?(context, &(&1.required and not (&1.approved and &1.mapped))),
+          if(Enum.any?(context, &(&1.required and not (&1.approved and &1.complete))),
             do: "fallback_required_input",
             else: "conditional"
           ),

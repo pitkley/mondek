@@ -9,28 +9,17 @@ defmodule Mondek.NotificationOmission do
   alias Mondek.{NotificationDecisionControls, NotificationStagingWorker, Repo}
   require Repo
 
-  # Fixture limits follow a baseline recipient and endpoint across edits.
-  # The same action in a reassessment cannot consume a second reservation.
+  # Limits follow a baseline recipient and endpoint across edits.
   @active_limit 64
   @minute_limit 16
 
   def limits, do: %{active: @active_limit, per_minute: @minute_limit}
 
-  def capacity?(_, []), do: true
+  def capacity?([]), do: true
 
-  def capacity?(scope, omissions) do
+  def capacity?(omissions) do
     true = Repo.in_transaction?()
-
-    existing =
-      Repo.cached_query!(
-        "SELECT recipient,destination FROM notification_omissions WHERE scope_id=$1",
-        [scope]
-      ).rows
-
-    keys =
-      for o <- omissions,
-          [o["recipient"], o["destination"]] not in existing,
-          do: {o["recipient"], o["destination"]}
+    keys = for o <- omissions, do: {o["recipient"], o["destination"]}
 
     # Acquire all locks in one order. Count in a subsequent statement so
     # READ COMMITTED observes the transaction that just released the lock.
@@ -61,22 +50,6 @@ defmodule Mondek.NotificationOmission do
 
         allowed
       end)
-  end
-
-  # Withdrawal or manual intervention leaves unrelated omissions intact.
-  # Retain earlier omissions without replaying or extending their timers.
-  def preserve(scope, fallback) do
-    waiting =
-      Repo.cached_query!(
-        """
-        SELECT recipient,destination FROM notification_omissions
-        WHERE scope_id=$1 AND state IN ('waiting','expired')
-        """,
-        [scope]
-      ).rows
-
-    sends = Enum.reject(fallback["sends"], &([&1["recipient"], &1["destination"]] in waiting))
-    %{fallback | "sends" => sends}
   end
 
   # Delete whole scopes only after native closure and delivery cleanup.
@@ -129,45 +102,24 @@ defmodule Mondek.NotificationOmission do
   end
 
   # Called while finalizing the selection under the native and scope locks.
-  # Keep the original fallback even when a reassessment changes the menu.
-  def record!(scope, id, menu, outcome, first, ceiling) do
-    for action <- menu["fallback"] do
-      recipient = action["recipient"]
-      destination = action["destination"]
-      omission = Enum.find(outcome["omissions"], &(&1["destination"] == destination))
+  def record!(scope, id, menu, outcome, first) do
+    for omission <- outcome["omissions"] do
+      destination = omission["destination"]
+      action = Enum.find(menu["fallback"], &(&1["destination"] == destination))
+      due = if seconds = omission["seconds"], do: DateTime.add(first, seconds)
 
-      if omission && omission["disposition"] in ~w(defer until_change replaced) do
-        due =
-          if seconds = omission["seconds"] do
-            at = DateTime.add(first, seconds)
-            if ceiling, do: Enum.min([at, ceiling], DateTime), else: at
-          end
-
-        Repo.cached_query!(
-          """
-            INSERT INTO notification_omissions AS prior
-              (scope_id,selection_id,recipient,destination,action,due_at,state)
-            VALUES ($1,$2,$3,$4,$5,$6,'waiting')
-            ON CONFLICT(scope_id,recipient,destination,purpose) DO UPDATE
-              SET due_at=CASE WHEN $7 THEN NULL ELSE least(prior.due_at,excluded.due_at) END,
-                  selection_id=CASE WHEN $7 THEN excluded.selection_id ELSE prior.selection_id END
-              WHERE prior.state='waiting'
-          """,
-          [scope, id, recipient, destination, action, due, omission["disposition"] == "replaced"]
-        )
-      else
-        Repo.cached_query!(
-          """
-            UPDATE notification_omissions SET state='settled'
-            WHERE scope_id=$1 AND recipient=$2 AND destination=$3 AND state='waiting'
-          """,
-          [scope, recipient, destination]
-        )
-      end
+      Repo.cached_query!(
+        """
+        INSERT INTO notification_omissions
+          (scope_id,selection_id,recipient,destination,action,due_at,state)
+        VALUES ($1,$2,$3,$4,$5,$6,'waiting')
+        """,
+        [scope, id, action["recipient"], destination, action, due]
+      )
     end
   end
 
-  # A captured failure can reach ordinary staging before any fixture menu.
+  # A captured failure can reach ordinary staging before a decision is available.
   # Carry only matching actions within the original lifetime. A grant or
   # group edit is not itself an approved material transition.
   def protected?(claims, proposed, [_, _, _, critical, impacts, _]) do
@@ -283,7 +235,6 @@ defmodule Mondek.NotificationOmission do
     )
   end
 
-  # A settled destination cannot constrain a sibling's next evaluation.
   def refresh_ceiling!(scope) do
     Repo.cached_query!(
       """
@@ -293,13 +244,6 @@ defmodule Mondek.NotificationOmission do
       """,
       [scope]
     )
-  end
-
-  def ceiling(scope) do
-    [[at]] =
-      Repo.cached_query!("SELECT ceiling FROM notification_choice_scopes WHERE id=$1", [scope]).rows
-
-    at
   end
 
   def cancel!(kind, episode) do
@@ -334,7 +278,7 @@ defmodule Mondek.NotificationOmission do
 
     case Repo.cached_query!(
            """
-           SELECT s.id,o.selection_id,o.recipient,o.destination,d.outcome,d.deadline
+           SELECT s.id,o.selection_id,o.recipient,o.destination
            FROM notification_omissions o JOIN notification_choice_scopes s ON s.id=o.scope_id
            JOIN notification_selections d ON d.scope_id=s.id AND d.revision=s.revision
            WHERE o.id=$1 AND d.id=$2 AND o.state='waiting'
@@ -346,14 +290,8 @@ defmodule Mondek.NotificationOmission do
            """,
            [omission, generation, Ecto.UUID.dump!(event)]
          ).rows do
-      [[scope, original, recipient, destination, outcome, deadline]] ->
-        # A sibling may have matured, or withdrawal may have made
-        # only the reassessment due. Check this action after both.
+      [[scope, original, recipient, destination]] ->
         promote!(scope)
-
-        if is_nil(outcome) and
-             not DateTime.before?(Mondek.NotificationScheduler.now(), deadline),
-           do: Mondek.NotificationSelection.expire!(generation)
 
         if Repo.cached_query!(
              "SELECT FROM notification_omissions WHERE id=$1 AND state='waiting'",
@@ -361,9 +299,6 @@ defmodule Mondek.NotificationOmission do
            ).num_rows == 0 do
           :due
         else
-          if is_nil(outcome),
-            do: Mondek.NotificationSelection.choose!(generation, nil, "rescued")
-
           result =
             Repo.cached_query!(
               """
@@ -450,6 +385,24 @@ defmodule Mondek.NotificationOmission do
     else
       :stale
     end
+  end
+
+  # Replacements also have a waiting row for repeat suppression. Only a
+  # revocable omission may become due on a change of evidence.
+  def release!(scope) do
+    Repo.cached_query!(
+      """
+      UPDATE notification_omissions o SET due_at=statement_timestamp()
+      FROM notification_selections d WHERE d.id=o.selection_id AND o.scope_id=$1
+        AND o.state='waiting' AND EXISTS (
+          SELECT FROM jsonb_array_elements(d.dispositions->'omissions') a
+          WHERE a->>'destination'=o.destination AND a->>'recipient'=o.recipient
+            AND a->>'disposition' IN ('until_change','defer'))
+      """,
+      [scope]
+    )
+
+    promote!(scope)
   end
 
   def wake!(scope) do

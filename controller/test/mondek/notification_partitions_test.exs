@@ -182,7 +182,7 @@ defmodule Mondek.NotificationPartitionsTest do
     assert Enum.sort(Enum.map(result.sends, & &1.destination)) == ~w(audit mail)
   end
 
-  test "one complete vote replaces both competing baselines or neither", %{m: m, c: c} do
+  test "one complete vote replaces a page while retaining the other baseline", %{m: m, c: c} do
     [group] = m["choice_groups"]
     [ops] = m["routes"]
 
@@ -194,8 +194,8 @@ defmodule Mondek.NotificationPartitionsTest do
     }
 
     [grant] = group["selectable"]
-    omission = %{"recipient" => "backup", "destination" => "on-call", "disposition" => "replaced"}
-    email = hd(group["alternatives"]) |> Map.update!("omissions", &[omission | &1])
+    fixed = %{"recipient" => "backup", "destination" => "on-call", "urgency" => "immediate"}
+    email = hd(group["alternatives"]) |> Map.update!("sends", &[fixed | &1])
 
     joint = %{
       group
@@ -214,8 +214,10 @@ defmodule Mondek.NotificationPartitionsTest do
     [p] = plans = plan(m, [set([c])])
     assert [choice] = p.decisions
 
-    assert [%{sends: [%{destination: "mail"}], selections: [%{omissions: [_, _]}]}] =
+    assert [%{sends: sends, selections: [%{omissions: [_]}]}] =
              NotificationPartitions.resolve(plans, %{choice.key => "email"})
+
+    assert Enum.sort(Enum.map(sends, & &1.destination)) == ~w(mail on-call)
 
     assert [%{sends: [_, _]}] = NotificationPartitions.resolve(plans, %{choice.key => "invalid"})
     denied = put_in(c, ["supporters", Access.at(0), "denied"], ["backup"])

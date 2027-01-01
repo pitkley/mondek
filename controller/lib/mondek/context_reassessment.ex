@@ -4,7 +4,7 @@ defmodule Mondek.ContextReassessment do
   @moduledoc """
   Local change cursor for a failure episode. The event owns the frozen facts,
   supporter generations and grants. Expiry never inserts a synthetic observation
-  or requeues native delivery. Only active publications can wake choice staging.
+  or requeues native delivery. Existing omissions can wake staging after provider withdrawal.
   """
   alias Mondek.Repo
   require Repo
@@ -55,7 +55,7 @@ defmodule Mondek.ContextReassessment do
             WHERE f->>'id'=r.scope
             AND f->'supporters' @> jsonb_build_array(jsonb_build_object('incident_id', $3::text)))
         )
-        SELECT $1::uuid FROM notification_provider_publications WHERE withdrawn_at IS NULL
+        SELECT $1::uuid WHERE EXISTS (SELECT FROM notification_choice_scopes WHERE kind='condition' AND episode=$1 AND retired_at IS NULL)
         """,
         [
           Ecto.UUID.dump!(incident.condition_incident_id),
@@ -133,36 +133,38 @@ defmodule Mondek.ContextReassessment do
         -- The comparison cursor retains the first event. A later selection
         -- may have pinned different contributors to this same open fact.
         SELECT episode_id FROM owners WHERE EXISTS
-          (SELECT FROM notification_provider_publications WHERE withdrawn_at IS NULL)
+          (SELECT FROM notification_choice_scopes WHERE kind=owners.kind AND episode=owners.episode_id AND retired_at IS NULL)
         """,
         [changes, DateTime.to_naive(now)]
       )
 
-    wake(changed.rows)
+    wake(changed.rows, Enum.group_by(transitions, &{&1.stream_id, &1.key}))
   end
 
-  defp wake([]), do: :ok
+  defp wake(episodes, transitions \\ %{})
+  defp wake([], _), do: :ok
 
-  defp wake(episodes) do
+  defp wake(episodes, transitions) do
     # The per-scope cursor decides which approved keys changed. An additional
     # owner wake is harmless and never constitutes another measurement.
     events =
-      for [event, scope] <-
+      for [event, scope, watch] <-
             Repo.cached_query!(
               """
-              SELECT DISTINCT coalesce(h.event_id,d.event_id)::text,s.id
+              SELECT coalesce(h.event_id,d.event_id)::text,s.id,s.consumed
               FROM notification_choice_scopes s
               JOIN notification_selections d ON d.scope_id=s.id AND d.revision=s.revision
-              JOIN notification_provider_publications p ON p.withdrawn_at IS NULL
               LEFT JOIN notification_condition_heads h ON s.kind='condition' AND h.owner_id=s.episode
-              WHERE s.episode=ANY($1::uuid[]) AND s.retired_at IS NULL AND (d.outcome IS NULL OR EXISTS
+              WHERE s.kind IN ('individual','condition') AND s.episode=ANY($1::uuid[]) AND s.retired_at IS NULL AND (d.outcome IS NULL OR EXISTS
                 (SELECT FROM notification_omissions o WHERE o.scope_id=s.id AND o.state='waiting'))
-              ORDER BY 1
+              ORDER BY s.id FOR UPDATE OF s
               """,
               [Enum.uniq(List.flatten(episodes))]
             ).rows,
-          uniq: true,
-          do: Mondek.NotificationChoiceRevision.event(scope, event)
+          uniq: true do
+        Mondek.NotificationChoiceRevision.mark!(scope, watch, transitions)
+        Mondek.NotificationChoiceRevision.event(scope, event)
+      end
 
     Enum.each(events, &Mondek.NotificationStagingWorker.enqueue!/1)
 

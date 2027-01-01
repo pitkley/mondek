@@ -164,7 +164,7 @@ devenv shell -- env MONDEK_RESTART=accepted MONDEK_RELAY_US=750 python3 tests/pe
 
 ### Populated notification upgrades
 
-See the [0.0.21 packaged rehearsals](../tests/e2e/README.md#output-context-upgrade) for an open Routine window, a pending Immediate retry, lost receipts and coordinated journal restore. The [installed dispatcher qualification](NOTIFICATION-CAPACITY.md#installed-dispatcher-qualification) covers test-build publication, process crashes and withdrawal after restore.
+See the [0.0.21 packaged rehearsals](../tests/e2e/README.md#output-context-upgrade) for an open Routine window, a pending Immediate retry, lost receipts and coordinated journal restore. The [packaged HTTPS rehearsal](../tests/e2e/README.md#packaged-notification-delegation) exercises public installation, restart, disclosure, withdrawal and manual rescue against local receivers. The [installed dispatcher qualification](NOTIFICATION-CAPACITY.md#installed-dispatcher-qualification) covers test-build publication, process crashes and withdrawal after restore.
 
 Use an isolated PostgreSQL service on port 55433. From the repository root run these commands separately. Set the variables inside the devenv shell so the requested checkpoint reaches the relay.
 

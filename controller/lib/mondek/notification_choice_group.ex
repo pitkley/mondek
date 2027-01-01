@@ -156,6 +156,14 @@ defmodule Mondek.NotificationChoiceGroup do
         {sent, Enum.sort(omissions)}
       end
 
+    # A provider may choose between many alternatives, but it can control
+    # only one ordinary destination across the entire menu.
+    omittable =
+      for option <- alternatives, row <- option["omissions"], uniq: true, do: row["destination"]
+
+    if length(omittable) > 1,
+      do: fail!("Only one baseline destination may be omitted per choice group")
+
     selected =
       for option <- alternatives,
           send <- option["sends"],
@@ -171,7 +179,12 @@ defmodule Mondek.NotificationChoiceGroup do
 
   defp sends!(sends, baseline, project) do
     for {id, rows} <- Enum.group_by(sends, & &1["recipient"]) do
-      urgent = for row <- rows, row["urgency"] == "immediate", do: row["destination"]
+      urgent =
+        for row <- rows,
+            row["urgency"] == "immediate",
+            not Map.has_key?(baseline, row["destination"]),
+            do: row["destination"]
+
       if urgent != [], do: interrupting!(project, id, urgent)
     end
 

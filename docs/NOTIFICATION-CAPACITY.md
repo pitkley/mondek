@@ -2,6 +2,8 @@
 
 ## Decision
 
+**Keep delegated delivery off main pending qualification.** The [single-decision trials](#single-decision-qualification) passed dispatcher and recovery checks. Two companion workloads still exceeded latency limits on the agents host.
+
 Use independent Oban queues. Keep four slots for a sole active destination or two each for multiple active destinations, two per inactive file destination or two shared for legacy historical work, one for paused or unavailable deliveries and one dedicated to case reconciliation. The last two queues perform no receiver I/O. Separating them lets expired case acknowledgements end while blocked deliveries wait for rechecks. Both native and case batch sends use the receiver's capacity. Oban owns execution, retry and rescue. The scheduler signals the queues of the actual jobs it releases.
 
 File mode starts a bounded producer for each listed inactive entry, even with no waiting jobs, because a later closure may be owed. Slots are assigned by sorted inactive IDs at each startup. Handover reassigns jobs by frozen identity before the new controller admits delivery. The controller uses two slots per active destination when several are active. Retain four for a sole active destination and allow two per draining endpoint with outstanding work. In file mode, at most four delivery transactions can check out connections at once. The limit is smaller for pools below eight connections. This leaves room for ingestion while workers serialize on a case lock. A saturated destination can still delay itself. Limits apply per controller.
@@ -1290,7 +1292,7 @@ The test fills 5,000 scopes before installing the reviewed loopback policy. Of 4
 
 A queued assignment is locked before expiry. After the deadline the observer checks for a blocked assignment query in the same database without the shared activation lock while that selection remains unresolved. It requests release 40 ms after detecting the wait. The test requires the deadline and wait to fall inside revalidation, an independent fallback observed before verification finishes, and a routed delivery job overlapping verification. A worker can wait for activation during its job. Overlap does not imply an HTTP request arrived inside the exclusive interval.
 
-The profile matches the receiver path and occurrence ID for both deliveries per selection against 100 distinct accepted attempts. Only the ops delivery belongs to the provider choice. It checks all jobs completed and rejects additional requests. Started and queued timeouts use the conservative deadline anchor above. Refusal time is measured from the alignment request to observation, including dispatcher startup and observation after the first eight requests. This is an upper bound on reservation-to-commit latency.
+The profile matches the receiver path and occurrence ID for both deliveries per selection against 100 distinct accepted attempts. Only the ops delivery belongs to the provider choice. It checks all jobs completed and rejects additional requests. Started and queued timeouts use the conservative deadline anchor above. Refusal time starts before the alignment request and ends when an independent PostgreSQL observer sees the committed fallback. This upper bound includes dispatcher startup and polling. The profile also reports the time to observe all eight provider requests as `providers_ready_ms`. Before `79739c8`, observation began only after those requests arrived. Earlier refusal figures therefore include a variable delay and cannot establish how long commit alone took.
 
 Three fresh databases at `d51e265` each ran a single 50-owner wave on agents, PostgreSQL 18.6 with six BEAM schedulers. Each trial emitted its measurements and then failed the unchanged time limits. All three verified contention, independent progress and 100 accepted deliveries, including exactly one ops and one support occurrence per owner. The first table shows nearest-rank p50 / p95 / maximum in milliseconds for eight started, 32 queued and ten refused choices. Held is the one deliberately contended queued choice, also included in the queued figures.
 
@@ -1543,3 +1545,38 @@ Six valid same-controller waves met all limits and reconciled 600 distinct accep
 A separate direct diagnostic counted modules loaded during the first report of each wave and each page. Only the first of three waves loaded new modules during admission. The first page also loads the loopback receiver's HTTP stack in the same VM. These observations cannot attribute the misses to module loading alone. Keep the cold samples and avoid warming the fake receiver.
 
 **Phase 4f decision — hold live rollout.** Upgrade, restore, replay review and dispatcher recovery have evidence. Concurrent publication, unrelated admission, first-page arrival and capacity refusal still exceed the agreed limits on this host. Keep public version 2 disabled. Before reconsidering activation, separate scheduler delay from query and application time under concurrent load, instrument reservation-to-commit independently of provider startup, and repeat the unchanged gates on the intended deployment hardware. No approval or timing result here authorizes live disclosure or delivery.
+
+## Single-decision qualification
+
+Controller `a5e306d`, profiles through `361b43e`, agents host, six BEAM schedulers per VM, PostgreSQL 18.6, normal durability and a 12-connection controller pool. These results qualify this host only. The controller now supports reviewed public installation. Use the [installed dispatcher](#installed-dispatcher-qualification) and [same-controller](#one-controller-expiry-and-revalidation-diagnostic) commands above. Run the direct workloads in [dispatch_load.py](../tests/performance/dispatch_load.py) separately before the three companion modes. Each standalone dispatcher trial used a fresh PostgreSQL volume. Companion controllers shared the host and server with ordinary work, with separate databases and pools. All times below are milliseconds.
+
+### Ordinary work alongside delegation
+
+| Companion | Slowest apply | Slowest exclusive interval | Admission p95 during mass expiry, three waves | Slowest Immediate arrival |
+| --- | ---: | ---: | --- | ---: |
+| None | 288.1 | 144.2 | 35.7 / 29.0 / 16.4 | 208.1 |
+| Responsive | 342.8 | 174.4 | 43.5 / 37.0 / 15.6 | 247.0 |
+| Stalled | 351.3 | 183.0 | **54.8** / 39.0 / 27.7 | 225.9 |
+| Saturated | 329.5 | 174.6 | 38.9 / 32.3 / 18.3 | **256.6** |
+
+All four inventory workloads and all ordinary expiry checks passed. The first stalled mass-expiry report overlapped the first scanner page. At 13 reports the nearest-rank p95 was the maximum, above the 50 ms limit. Checkout p95 was 0.74 ms and no report failed. The first saturated Immediate probe exceeded 250 ms by 6.6 ms. All 40 probes arrived. Each Routine workload delivered 100 groups of ten with no missed joins or direct releases. The companion command failed on the two highlighted limits. Neither threshold was relaxed.
+
+The companion dispatcher itself passed all batch and aggregate limits. Responsive traffic recorded 630 page decisions and 90 deliberate silences. Stalled and saturated modes each reconciled 240 started and 960 queued expiries. For 300 excess actions under saturation, refusal p95 was 166.5, maximum 267.5 and worst batch p95 194.4. The time to observe all eight provider requests across those 30 waves was 246.7 p95 and 322.0 maximum. The observer now records committed refusals concurrently with provider startup. Do not compare older refusal timings directly with this series.
+
+### Restart and overlap
+
+Each of three installed trials passed 119 tests and the independent summary checks. All four separate withdrawal and restore cases passed. The table shows p95 by trial, except for the maximum receiver column.
+
+| Trial | Refused | Restart started | Restart queued | Slowest spaced receiver |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 125.2 | 142.6 | 222.6 | 172.4 |
+| 2 | 127.5 | 135.8 | 210.9 | 164.0 |
+| 3 | 129.2 | 128.3 | 209.2 | 131.6 |
+
+Mixed trials 82, 83, 85, 86, 87 and 88 passed and reconciled 600 distinct accepted attempts. Odd trials included context. Worst per-trial p95 was 59.3 for started timeouts, 118.1 for queued timeouts and 206.7 for refusals. The longest exclusive interval was 186.4. Observing all eight provider requests took 206.7–218.7. Trial 84 began verification 0.36 ms after expiry and failed the overlap assertion. Trial 88 repeated that scenario on a fresh server. An earlier diagnostic using the old observer during upgrade work reported a 258.6 ms refusal and is excluded from this isolated series.
+
+### Packaged checks
+
+The [packaged upgrade and HTTPS trials](../tests/e2e/README.md#output-context-upgrade) used controller image `5af4e9e37705` built from `a5e306d` and published 0.0.21 image `2808a5d9a511`. The pending retry and two open Routine members survived offline restore. Four firing obligations settled in three accepted requests after upgrade. The separate runner journal and database restore returned the same duplicate receipt after a simulated lost response.
+
+The local HTTPS fixture observed one request with the approved projection. The controller suppressed the urgent page, preserved withdrawal through restart without the private file and delivered one reviewed rescue to the original receiver. It rejected a replayed rescue and produced no duplicate after another restart. The four installed restore checks also passed, including the offline rewind of a withdrawal. The HTTPS trial used a disposable trust root. No external provider or production deployment participated.

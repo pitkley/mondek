@@ -740,7 +740,7 @@ defmodule Mondek.OutputSustainTest do
     }
 
     assert {:ok, [boundary]} =
-             Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+             Mondek.ChoiceSource.stage_choices(event, [group], 0, 1)
 
     assert boundary.destination == "webhook:c"
     assert boundary.projection["revision"] == 1

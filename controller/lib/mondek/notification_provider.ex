@@ -67,7 +67,14 @@ defmodule Mondek.NotificationProvider do
             owner = o["recipient"]
             dest = o["destination"]
             urgency = Map.fetch!(baseline, {owner, dest})
-            until = if o["disposition"] == "defer", do: o["seconds"], else: :material_change
+
+            until =
+              case o["disposition"] do
+                "defer" -> o["seconds"]
+                "replaced" -> :replaced
+                "until_change" -> :material_change
+              end
+
             %{action: Map.fetch!(roles, {owner, dest, urgency}), until: until}
           end
 
@@ -133,6 +140,7 @@ defmodule Mondek.NotificationProvider do
             until =
               case o.until do
                 :material_change -> "material_change"
+                :replaced -> "replaced"
                 seconds -> until_at.(seconds) |> DateTime.to_iso8601()
               end
 

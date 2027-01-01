@@ -154,7 +154,16 @@ defmodule Mondek.ContextExpiryTest do
   test "one stream retains every new boundary but ignores stale generations and replayed IDs" do
     shared(1)
     stream = Repo.one!(from s in ResultStream, where: not is_nil(s.condition))
-    change = %{stream_id: stream.id, generation: 1, id: 2, value: "verified", effective_at: at()}
+
+    change = %{
+      stream_id: stream.id,
+      key: "copy",
+      generation: 1,
+      id: 2,
+      value: "verified",
+      effective_at: at()
+    }
+
     assert :ok = Mondek.ContextReassessment.record!([change], at())
     unknown = %{change | id: 3, value: nil, effective_at: DateTime.add(at(), 123, :microsecond)}
 

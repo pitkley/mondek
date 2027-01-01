@@ -90,13 +90,6 @@ defmodule Mondek.NotificationStagingWorker do
     )
   end
 
-  # Only in-process fixtures can supply reviewed menus during development.
-  # Oban arguments and installed manifests cannot activate this path.
-  @doc false
-  def stage_choices(event, groups, material, controls, wait_ms \\ 2000) when wait_ms in 1..2000 do
-    NotificationQualification.stage_choices(event, {groups, material, controls, wait_ms, nil})
-  end
-
   @doc false
   def reserve_choices!(c, episode, candidates, {groups, material, controls, wait_ms, publication}) do
     project = Mondek.NotificationChoiceGroup.compile!(c.project, groups)
@@ -119,12 +112,7 @@ defmodule Mondek.NotificationStagingWorker do
           if is_map(material) do
             revision = Mondek.NotificationChoiceRevision.capture(c, menu, material)
 
-            approved = fn reduced ->
-              projected = %{menu | fallback: reduced.fallback, alternatives: reduced.alternatives}
-              Mondek.NotificationPublication.approved?(material, projected, c, menu)
-            end
-
-            {Map.merge(set, %{snapshot: revision, approved: approved}), 0}
+            {Map.put(set, :snapshot, revision), 0}
           else
             {set, material}
           end
@@ -149,7 +137,7 @@ defmodule Mondek.NotificationStagingWorker do
   end
 
   # Keep private grants in the ledger only. The policy revision identifies the
-  # immutable endpoint fingerprints, even after the fixture process exits.
+  # immutable endpoint fingerprints, even after restart.
   @doc false
   def pin(menu, groups) do
     group = Enum.find(groups, &(&1["id"] == menu.id))

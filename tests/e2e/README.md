@@ -12,7 +12,7 @@ Reconnect samples the runner's bounded spool throughout controller restart while
 
 Use a local candidate controller and wheel. The manual test installs the published 0.0.21 wheel and needs the pinned 0.0.21 controller image. It uses two disposable Compose projects on loopback. It checks ordinary traffic in both directions, migration, refused feature paths across discovery and submission, a lost receipt, journal downgrade refusal and duplicate identity after restart. A stopped database and journal pair is restored separately. The restored runner must advance only the restored database and recover the same duplicate receipt.
 
-The second test holds an Immediate retry and two Routine members in an open window on the old controller. It restores a stopped backup offline and compares pending work, destination and obligation identities and failed attempts. It then upgrades the original database and checks the retried body and occurrence header, receiver counts across a second startup and preview-only version 2. Both rehearsals require a local Docker engine. They leave the provider disabled.
+The second test holds an Immediate retry and two Routine members in an open window on the old controller. It restores a stopped backup offline and compares pending work, destination and obligation identities and failed attempts. It then upgrades the original database and checks the retried body and occurrence header, receiver counts across a second startup and rejection of an unnamed version 2 proposal at apply. Both rehearsals require a local Docker engine. Neither installs a provider.
 
 ```sh
 wheels=$(mktemp -d)
@@ -21,6 +21,16 @@ devenv shell -- uv build runner --wheel --out-dir "$wheels"
 devenv shell -- python tests/e2e/context_upgrade.py mondek:context-test "$wheels"/*.whl
 devenv shell -- python tests/e2e/choice_upgrade.py mondek:context-test
 ```
+
+## Packaged notification delegation
+
+After `mondek setup`, use the same local candidate image with the project runner. The [HTTPS rehearsal](choice_https.py) uses a disposable Compose project. It generates a temporary CA with OpenSSL, mounts only its public certificate as the controller trust bundle and serves the [test advisor](fixtures/choice_provider.py) on loopback. It never uses an external notification service.
+
+```sh
+devenv shell -- python tests/e2e/choice_https.py mondek:context-test
+```
+
+Public preview and apply authorize a silent alternative for the urgent output. After restart the advisor checks the disclosed fields, roles and request identity. The test removes the private configuration, withdraws the publication and restarts again. The urgent output must have no page before rescue. A fresh send-now review must deliver once to the original receiver and reusing its token must fail. Independent Routine and audit sends remain separate.
 
 ## Source urgency rehearsals
 
