@@ -4,6 +4,18 @@ defmodule Mondek.Application do
   use Application
 
   def start(_type, _args) do
+    # Load report reduction code before opening the listener. The first
+    # runner should not pay for module loading while holding write locks.
+    Code.ensure_all_loaded!([
+      Mondek.Conditions,
+      Mondek.Correlations,
+      Mondek.DeferredOutput,
+      Mondek.FlapDelivery,
+      Mondek.OutputContext,
+      Mondek.OutputFlapping,
+      Mondek.OutputSustain
+    ])
+
     # Reject admission until every child, including the HTTP listener, has
     # started. A failed replacement must leave the previous generation live.
     Application.put_env(:mondek, :notification_generation, {-1, nil})

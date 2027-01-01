@@ -125,7 +125,7 @@ defmodule Mondek.NotificationDecisionControls do
     incident = individual_incident(s, e)
 
     individual_controls(s, a, incident, e, at, fn ->
-      {Maintenance.active_for(incident, a, at), case_controls(incident, at)}
+      {Maintenance.active_for(incident, a, at, s), case_controls(incident, at)}
     end)
   end
 

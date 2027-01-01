@@ -6,7 +6,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from itertools import count
 import json
-from math import ceil
+from math import ceil, isfinite
 import os
 from pathlib import Path
 import subprocess
@@ -127,6 +127,64 @@ def evaluate(name, path):
     return misses
 
 
+def companion_timings(folder, mode):
+    """Include complete batches, even waves outside the direct workload clocks."""
+    series = {}
+    worst_batch = {}
+    paths = list(folder.glob("load-*"))
+    if not paths:
+        raise ValueError(f"{folder}: missing companion logs")
+
+    def record(name, values, count):
+        if len(values) != count or not all(isfinite(x) and x >= 0 for x in values):
+            raise ValueError(f"{path}: invalid {name} samples")
+        batch.setdefault(name, []).extend(values)
+
+    for path in paths:
+        batch = {}
+        waves = []
+        for line in path.read_text().splitlines():
+            tag, _, body = line.lstrip(".").partition(" ")
+            if tag not in ("REPLY", "DISPATCH"):
+                continue
+            row = json.loads(body)
+            waves.append(row["wave"])
+            if mode == "enabled":
+                if tag != "REPLY" or row["reply"] != "accepted":
+                    raise ValueError(f"{path}: expected accepted choices")
+                record("page", row["lag_ms"], 7)
+                record("silence", row["silence_ms"], 1)
+            else:
+                excess = 10 if mode == "saturated" else 0
+                if tag != "DISPATCH" or row["excess"] != excess:
+                    raise ValueError(f"{path}: expected {excess} excess choices")
+                record("started", row["lag_ms"]["started"], 8)
+                record("queued", row["lag_ms"]["queued"], 32)
+                if excess:
+                    record("refused", row["refusal_ms"], excess)
+        if sorted(waves) != list(range(1, 11)):
+            raise ValueError(f"{path}: missing or repeated companion waves")
+
+        for name, values in batch.items():
+            series.setdefault(name, []).extend(values)
+            p95 = sorted(values)[ceil(0.95 * len(values)) - 1]
+            worst_batch[name] = max(worst_batch.get(name, 0), p95)
+
+    result = {}
+    for name, values in series.items():
+        values.sort()
+        p50, p95, peak = (values[ceil(p * len(values)) - 1] for p in (0.50, 0.95, 1))
+        result[name] = dict(
+            count=len(values),
+            p50=p50,
+            p95=p95,
+            max=peak,
+            worst_batch_p95=worst_batch[name],
+            passed=worst_batch[name] <= 250 and p95 <= 250 and peak <= 500,
+        )
+    return result
+
+
 def compare(root, mode):
     folder = root / mode
     folder.mkdir()
@@ -230,6 +288,15 @@ def compare(root, mode):
         finally:
             stop.set()
         future.result()
+    try:
+        timings = companion_timings(folder, mode)
+    except (ValueError, KeyError, TypeError) as error:
+        failures.append(f"{mode} companion logs: {error}")
+    else:
+        print(json.dumps(dict(mode=mode, companion=timings)), flush=True)
+        for name, result in timings.items():
+            if not result["passed"]:
+                failures.append(f"{mode} companion {name}")
     return failures
 
 

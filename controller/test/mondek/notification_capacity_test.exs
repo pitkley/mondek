@@ -171,8 +171,7 @@ defmodule Mondek.NotificationCapacityTest do
         _,
         _,
         %{
-          query:
-            "SELECT policy_revision,staging_version,kind FROM notification_decision_work" <> _
+          query: "SELECT w.policy_revision,w.staging_version,w.kind," <> _
         },
         {owner, worker}
       )

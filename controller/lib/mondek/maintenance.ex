@@ -30,10 +30,12 @@ defmodule Mondek.Maintenance do
   # Caller owns the transaction. Take this before other mutation domains;
   # shared dispatch and exclusive edits follow docs/TRANSACTIONS-AND-LOCKS.md.
   def lock!(mode \\ :exclusive) do
-    function =
-      if mode == :shared, do: "pg_advisory_xact_lock_shared", else: "pg_advisory_xact_lock"
+    require Mondek.Repo
 
-    Repo.query!("SELECT #{function}(774009)")
+    if mode == :shared,
+      do: Repo.cached_query!("SELECT pg_advisory_xact_lock_shared(774009)"),
+      else: Repo.cached_query!("SELECT pg_advisory_xact_lock(774009)")
+
     :ok
   end
 
@@ -482,17 +484,19 @@ defmodule Mondek.Maintenance do
     end
   end
 
-  def active_for(incident, assignment, at) do
+  # A supplied stream must include its target and come from the same locked
+  # owner as the incident. Otherwise reload it for both window queries.
+  def active_for(incident, assignment, at, stream \\ :load) do
     Repo.all(
-      from w in incident_windows(incident, assignment),
+      from w in incident_windows(incident, assignment, stream),
         where: is_nil(w.cancelled_at) and w.starts_at <= ^at and w.ends_at > ^at,
         order_by: [asc: w.ends_at, asc: w.id]
     )
   end
 
-  def last_release(incident, assignment, since, at) do
+  def last_release(incident, assignment, since, at, stream \\ :load) do
     Repo.one(
-      from w in incident_windows(incident, assignment),
+      from w in incident_windows(incident, assignment, stream),
         where:
           w.ends_at > ^since and w.starts_at < ^at and
             (is_nil(w.cancelled_at) or w.cancelled_at > w.starts_at) and
@@ -501,8 +505,15 @@ defmodule Mondek.Maintenance do
     )
   end
 
-  defp incident_windows(incident, assignment) do
+  defp incident_windows(incident, assignment, option) when option in [:load, nil] do
     stream = incident.stream_id && Repo.get(ResultStream, incident.stream_id)
+    selector_windows(incident, assignment, stream)
+  end
+
+  defp incident_windows(%{stream_id: id} = incident, assignment, %ResultStream{id: id} = stream),
+    do: selector_windows(incident, assignment, stream)
+
+  defp selector_windows(incident, assignment, stream) do
     check = dynamic([w], w.scope == "check" and w.assignment_id == ^assignment.id)
 
     match =

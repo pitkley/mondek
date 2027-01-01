@@ -64,6 +64,24 @@ defmodule Mondek.MonitoringLossTest do
   defp tick(seconds), do: assert({:ok, _} = MonitoringLoss.reconcile(time(seconds)))
   defp episode, do: Repo.one!(from i in MonitoringIncident, where: i.status == "open")
 
+  test "a fresh report admits a sibling assignment gap at the grace boundary" do
+    connect()
+    restore_others(1)
+    sample("OK", 1, 1)
+    readiness = "10000000-0000-4000-8000-000000000002"
+    sample_other(readiness, "readiness", "UNKNOWN", 2, 2)
+    sample("OK", 2, 7)
+    assert episode().member_count == 1
+    assert Repo.one!(MonitoringGap).details["assignment_id"] == readiness
+  end
+
+  test "a fresh measurement cannot hide overdue contact at equality" do
+    Application.put_env(:mondek, :monitoring_contact_seconds, 3)
+    single()
+    sample("OK", 2, 3)
+    assert Repo.one!(MonitoringGap).details["knowledge"] == "control_contact_overdue"
+  end
+
   test "Unknown is debounced without manufacturing target failure or refreshing retained evidence" do
     single()
     sample("UNKNOWN", 2, 2)

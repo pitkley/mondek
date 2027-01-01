@@ -60,6 +60,28 @@ defmodule Mondek.NotificationPublicationTest do
     event
   end
 
+  test "exclusive verification accepts live evidence but rejects rewritten generation rows", c do
+    {:ok, %{valid: true}, plan} =
+      NotificationProjectPreview.prepare_install(c.manifest, "operator")
+
+    verify = fn ->
+      mounted = NotificationProjectPreview.mounted_file()
+
+      Mondek.NotificationActivation.exclusive(fn ->
+        NotificationProjectPreview.verify_install!(plan.project, c.manifest, mounted, plan)
+      end)
+    end
+
+    assert disposition(ingest(measurement("CRIT"))) == "current"
+    assert {:ok, _} = verify.()
+    assert Repo.query!("UPDATE configurations SET definition = definition").num_rows > 0
+    assert {:error, :stale_review} = verify.()
+    # Row versions are not part of the approval shown to an operator.
+    {:ok, _, updated} = NotificationProjectPreview.prepare_install(c.manifest, "operator")
+    assert updated.proof == plan.proof
+    refute updated.boundary == plan.boundary
+  end
+
   test "offline, wrong-actor and stale private approvals cannot activate a project", c do
     {:ok, offline} = NotificationProjectPreview.review(%{"manifest" => c.manifest})
 

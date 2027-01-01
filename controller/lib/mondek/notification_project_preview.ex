@@ -39,7 +39,8 @@ defmodule Mondek.NotificationProjectPreview do
     file = Application.get_env(:mondek, :notification_destinations)
     mounted = mounted_file()
 
-    with {:ok, inventory} <- NotificationReviewInventory.read(work_page, page, project) do
+    with {:ok, inventory} <-
+           NotificationReviewInventory.read(work_page, page, project, not is_nil(actor)) do
       inventory = with_capacity(inventory, project, manifest)
       build(project, manifest, inventory, file, mounted, page, request["review_token"], actor)
     end
@@ -96,7 +97,13 @@ defmodule Mondek.NotificationProjectPreview do
   defp identity(_), do: %{revision: nil, active: [], endpoints: %{}}
 
   @doc false
-  def digest(manifest, inventory, file, mounted) do
+  def digest(manifest, inventory, file, mounted),
+    do: digest(manifest, inventory, file, mounted, runtime())
+
+  defp runtime,
+    do: {NotificationDelivery.enabled?(), NotificationBatchPolicy.sufficient_budget?()}
+
+  defp digest(manifest, inventory, file, mounted, {enabled, budget}) do
     # Incident state, runtime impacts and work are live annotations. Only
     # published scopes, selectors and generation-bound declarations determine the review boundary.
     scopes =
@@ -107,7 +114,7 @@ defmodule Mondek.NotificationProjectPreview do
 
     state =
       {inventory.revision, manifest, scopes, inventory.generation, identity(file),
-       identity(mounted), mounted == :invalid, NotificationDelivery.enabled?()}
+       identity(mounted), mounted == :invalid, enabled}
 
     # An offline review spans pages. Bind the permissions used to build
     # every menu, including pages that have not yet been displayed.
@@ -138,7 +145,7 @@ defmodule Mondek.NotificationProjectPreview do
               do: {id, NotificationBatchPolicy.renderer(config, id)}
 
         # Tokens issued when batching was comparison-only cannot authorize live collection.
-        {:live_batching_v1, NotificationBatchPolicy.sufficient_budget?(), state, renderers,
+        {:live_batching_v1, budget, state, renderers,
          Enum.map(inventory.scopes, &Map.get(&1, :interval_seconds))}
       else
         state
@@ -160,21 +167,29 @@ defmodule Mondek.NotificationProjectPreview do
     inventory.revision
   end
 
+  # A signed approval always covers the fully decoded policy. Only the
+  # immediate recheck of this freshly prepared plan may use row versions.
+  defp install_digest(manifest, inventory, file, mounted, settings) do
+    scopes = Enum.map(inventory.scopes, &Map.drop(&1, [:schemas, :source_urgency]))
+    common = digest(manifest, %{inventory | scopes: scopes}, file, mounted, settings)
+    :crypto.hash(:sha256, :erlang.term_to_binary({:install_v1, common, inventory.versions}))
+  end
+
   def verify_install!(project, manifest, mounted, plan) do
     inventory =
-      NotificationReviewInventory.delegation_boundary(project) |> with_capacity(project, manifest)
+      NotificationReviewInventory.install_boundary(project) |> with_capacity(project, manifest)
 
     file = Application.get_env(:mondek, :notification_destinations)
 
-    unless digest(manifest, inventory, file, mounted) == plan.boundary,
+    unless install_digest(manifest, inventory, file, mounted, runtime()) == plan.boundary,
       do: Mondek.Repo.rollback(:stale_review)
   end
 
   defp build(project, manifest, inventory, file, mounted, page, token, actor) do
     current = identity(file)
     candidate = identity(mounted)
-    enabled = NotificationDelivery.enabled?()
-    digest = digest(manifest, inventory, file, mounted)
+    {enabled, _} = settings = runtime()
+    digest = digest(manifest, inventory, file, mounted, settings)
 
     if valid?(token, digest) do
       available = MapSet.new(Map.keys(current.endpoints))
@@ -308,7 +323,12 @@ defmodule Mondek.NotificationProjectPreview do
           Phoenix.Token.sign(MondekWeb.Endpoint, "review-notification-publication-v1", proof)
 
         {:ok, %{report | review_token: approval},
-         %{boundary: digest, proof: proof, approvals: approvals, project: project}}
+         %{
+           boundary: install_digest(manifest, inventory, file, mounted, settings),
+           proof: proof,
+           approvals: approvals,
+           project: project
+         }}
       else
         {:ok, report}
       end
