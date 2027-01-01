@@ -6,7 +6,7 @@ defmodule MondekWeb.NotificationDecisionsTest do
   import Phoenix.LiveViewTest
   import Plug.Conn
   import OpenApiSpex.TestAssertions
-  alias Mondek.{ChoiceFixture, NotificationSelection, NotificationStagingWorker}
+  alias Mondek.{ChoiceFixture, NotificationSelection}
   @endpoint MondekWeb.Endpoint
   @moduletag :tmp_dir
 
@@ -20,7 +20,7 @@ defmodule MondekWeb.NotificationDecisionsTest do
     c = ChoiceFixture.setup_choice(dir, "http://127.0.0.1:#{port}")
 
     assert {:ok, [_]} =
-             NotificationStagingWorker.stage_choices(c.event, [ChoiceFixture.group()], 0, 1)
+             Mondek.ChoiceSource.stage_choices(c.event, [ChoiceFixture.group()], 0, 1)
 
     [[generation]] = Repo.query!("SELECT id FROM notification_selections").rows
 
@@ -90,12 +90,15 @@ defmodule MondekWeb.NotificationDecisionsTest do
     assert [] = Repo.query!("SELECT FROM notification_rescues").rows
   end
 
-  test "a new decision invalidates a reviewed action", c do
+  test "automatic fallback invalidates a reviewed rescue without a second decision", c do
     body = %{"omission" => c.omission}
     review = api("review-send-now", body)
 
-    assert {:ok, [_]} =
-             NotificationStagingWorker.stage_choices(c.event, [ChoiceFixture.group()], 1, 1)
+    assert {:ok, sends} =
+             Mondek.ChoiceSource.stage_choices(c.event, [ChoiceFixture.group()], 1, 1)
+
+    assert Enum.count(sends, &(&1.destination == "webhook:a")) == 1
+    assert [[1]] = Repo.query!("SELECT count(*) FROM notification_selections").rows
 
     api("send-now", Map.put(body, "review_token", review["review_token"]), 409)
     assert [] = Repo.query!("SELECT FROM notification_rescues").rows

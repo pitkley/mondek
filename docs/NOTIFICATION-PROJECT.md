@@ -87,26 +87,30 @@ The project preview API adds `context_validity` to output rows with recorded evi
 
 Local evaluation uses only supporters and recipient grants captured with the event. Current restrictions can narrow that set. Shared evidence requires matching codes from every remaining pinned contribution on its original generation and uses the earliest deadline. A measured recovery removes that contribution. A new contribution cannot replace it. Missing required evidence, disagreement or an unexplained withdrawal selects fallback. Acknowledgement and maintenance remain delivery controls. No provider receives context and these evaluations do not change dispatch.
 
-## Preview offline choices with version 2
+## Delegate choices with version 2
 
-**Version 2 accepts preview requests only.** It does not activate a policy, contact a decisions provider, send a message or schedule a reminder. Use the same preview endpoint with [the backup example](../examples/notification-urgency/choices.json). Replace the installation, source, check and receiver IDs with your own. A valid review token still cannot authorize version 2 apply.
+Preview [the backup example](../examples/notification-urgency/choices.json) with your own installation, source, check and receiver IDs. Preview never contacts a provider. Leave providers unnamed for an offline comparison. To install, name the same private provider on every group and review the authorized choices. [Applying the review](NOTIFICATION-CUTOVER.md) authorizes real requests and delivery. A version 1 project continues to route directly.
 
 In the example, an Immediate restore failure normally pages operations. The backup team has access only through this choice group for the restore check. It receives no default message. Preview compares four complete outcomes.
 
 | Outcome | Delivery | What happens to the operations page |
 | --- | --- | --- |
 | Fallback | Page operations | Send immediately |
-| Email | Email the backup team at Routine urgency | Replaced for unchanged evidence, with no automatic page if email fails |
+| Email | Email the backup team at Routine urgency | Replaced for the covered failure, with no automatic page if email fails |
 | Wait | None now | Page operations once after 1,800 seconds if still failing, eligible and authorized, without another decision |
-| Silent | None | No automatic reminder until a material change |
+| Silent | None | No reminder unless a reviewed release condition occurs |
 
 Each group names ordinary health route IDs in `routes`. Those routes must win together for the same scenario, with an explicit Routine or Immediate urgency and one route per recipient. An Immediate route must include an interrupting destination. A route belongs to at most one group. Outside direct actions remain independent. Unspecified urgency uses ordinary deterministic routing.
 
 Add other participants through `selectable`, using the same scoped health mapping format as ordinary grants. Each grant belongs to one group and must be used. A recipient's selectable and ordinary grants must be disjoint. Two groups can offer the same team on the same check when each route pair has different explicit urgencies or has the same baseline recipient and different explicit severities. Different recipients can match different severities on one shared impact. A denied recipient, unavailable endpoint or incompatible disclosure scope can prevent a choice. The ordinary authorized actions remain visible independently. If restrictions remove every baseline recipient, the row is blocked with reason `restricted` and any uncovered Immediate scenario counts as missed. Inspect `choice_groups` on each output row for the fallback, alternatives, reason and `decision_required`. A single outcome needs no decision. Capacity planning includes every endpoint that could receive Immediate delivery across groups.
 
-Declare up to 16 groups and up to 15 alternatives per group. Include both `sends` and `omissions` on every alternative, even when empty. List the complete set of sends with recipient, owned destination and urgency. Each omitted fallback destination needs exactly one disposition. Use `replaced` with a substitute send, `until_change` for silence, or `defer` with a whole number of seconds from 1 to 86,400. To lower urgency, choose a different destination and account for the original page. An unchanged Routine send keeps its ordinary grouping eligibility. New sends bypass collection. The preview's receiver text distinguishes requested from selected urgency.
+Declare up to 16 groups and up to 15 alternatives per group. Include both `sends` and `omissions` on every alternative, even when empty. List the complete set of sends with recipient, owned destination and urgency. Across all alternatives, the group can omit at most one distinct fallback destination. For example, a fixed inbox must appear in every alternative if the pager can be omitted. Other teams can receive replacement sends. Each omission needs exactly one disposition. Use `replaced` with a substitute send, `until_change` for silence, or `defer` with a whole number of seconds from 1 to 86,400. To lower urgency, choose a different destination and account for the original page. An unchanged Routine send keeps its ordinary grouping eligibility. New sends bypass collection. The preview's receiver text distinguishes requested from selected urgency.
 
-### Review a named provider offline
+Mondek asks once per qualifying scope. Equivalent reports and additional supporters keep the decision and original deadline. A new escalation, impact or episode can qualify separately. A failed replacement never reinstates the original page. A late or invalid answer, abstention, unavailable provider or exhausted capacity leaves the authorized fallback in effect.
+
+A deferred or silent page becomes due locally when required evidence is lost, a reviewed transition occurs or only later joiners still fail. Recovery of one original supporter while another still qualifies, improving evidence, narrowing and configuration edits alone do not release it. Current restrictions, holds and destination identity still govern delivery. Stable recovery cancels unnecessary work.
+
+### Review a named provider
 
 Add `"provider": "advisor"` to the example’s `restore` group to see what the provider could learn. All named groups in one proposal must use the same provider. Unnamed groups still support menu comparison. Set `MONDEK_NOTIFICATION_DECISIONS_CONFIG` to an owner-only JSON file (mode `0600`) outside the repository. Use separate credentials. This example uses a placeholder.
 
@@ -127,9 +131,11 @@ Add `"provider": "advisor"` to the example’s `restore` group to see what the p
 }
 ```
 
-Check each decision’s `provider` summary. Both audiences allow the menu and health here, so requested urgency stays private. Compare the role-based outcomes with the local fallback and alternatives. A numeric omission end is seconds from first eligibility. `material_change` means no automatic reminder. The transport timeout is within the two-second decision window, which includes queueing. Neither time bounds delivery to a receiver. Review is hypothetical and grants no permission to transmit a menu.
+Check each decision’s `provider` summary. Both audiences allow the menu and health here, so requested urgency stays private. Compare the role-based outcomes with the local fallback and alternatives. A numeric omission end is seconds from first eligibility. `material_change` means silence until a qualifying release. `replaced` permanently substitutes another send for this page. The transport timeout is within the two-second decision window, which includes queueing. Neither time bounds delivery to a receiver. Review is hypothetical and grants no permission to transmit a menu.
 
 For optional coarse evidence, add the coarse code to the relevant input lists and define it in `context`. Each field has a boolean `required` and a `mappings` object keyed by admitted schema fingerprint. A mapping specifies a source `key` and a `values` object translating local codes to allowed coarse values. Review shows whether the mapping covers all values without revealing source labels. A required field without approval or a matching mapping forces fallback. Conditional decisions still require current, unambiguous evidence at execution. Unknown optional fields are omitted.
+
+For a context field, optional `release_on` lists directed pairs of mapped codes such as `[["verified", "unavailable"]]`. Review the pairs in preview. The default is empty. Required fields need complete mappings. Losing a required value releases even if it is refreshed before staging. Expiry of an optional value alone preserves silence. A subsequent change from its last known code can still match a reviewed pair. After a configuration change Mondek resumes this comparison only for the identical reviewed schema. It ignores optional values from an unreviewed schema.
 
 The top-level `delegation` section shows reference dispatcher limits, transaction capacity, omission quotas, current diagnostics and removal behavior. The preview token binds the private file contents, admitted and desired schemas, restrictions, capacity and inventory across pages. Changing the file requires a fresh preview, even for credential rotation. No file is read for an unnamed proposal.
 

@@ -220,7 +220,7 @@ defmodule MondekWeb.NotificationProjectTest do
                &match?(
                  %{
                    "provider" => %{
-                     "status" => "conditional",
+                     "status" => "fallback_required_input",
                      "context" => [%{"mapped" => true, "complete" => false}]
                    }
                  },

@@ -210,6 +210,8 @@ A late acceptance after fallback atomically records acceptance and reopens the s
 
 ## Output evidence lifecycle
 
+Measurement and expiry transactions lock matching active choice scopes in ID order and retain reviewed release crossings before a refresh can hide them. Under the native owner lock, staging checks the current condition facts and original supporters. It promotes an outstanding omission once, even after provider withdrawal. A replacement has no automatic release. Timer expiry and manual rescue serialize on the same ledger.
+
 Admission consumes due evidence before replacing it in the measurement transaction. A pending generation leaves the authorized generation's deadlines intact. Authorization of a replacement and stream retirement consume prior deadlines and invalidate the old rows under assignment and condition locks. The current row is also the indexed timer. Transition history keeps up to 64 changes per key and 512 per output. Active reassessment cursors retain their original notification events separately, including the first unknown boundary even if a refresh follows in the same transaction.
 
 On startup and every second the expiry worker discovers up to 512 due streams without locking. It takes the activation lock, a nonblocking scan lock, shared maintenance and correlation locks, sorted available assignments and then available condition stripes. It rechecks current deadlines using database time under these locks. A full page advances the scan cursor even when every owner was busy. Skipped work remains indexed for the next sweep. Each scan updates affected local cursors once per fact or individual severity. No delivery jobs or synthetic measurements are created. Readers enforce expiry independently of scan progress.

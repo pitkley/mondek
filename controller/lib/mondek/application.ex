@@ -54,7 +54,12 @@ defmodule Mondek.Application do
           else: []
         )
 
-    Supervisor.start_link(children ++ [Mondek.NotificationActivation],
+    dispatch =
+      if Application.get_env(:mondek, :sweep_enabled, true),
+        do: [{Mondek.NotificationDispatcher, source: :installed}],
+        else: []
+
+    Supervisor.start_link(children ++ dispatch ++ [Mondek.NotificationActivation],
       strategy: :one_for_one,
       name: Mondek.Supervisor
     )

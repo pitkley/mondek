@@ -16,7 +16,7 @@ defmodule NotificationDispatchProfile do
     version = NotificationDispatch.revision(c.source)
 
     ChoiceFixture.additional(count, fn event ->
-      assert {:ok, [_]} = NotificationDispatch.stage(event, c.source, version)
+      assert {:ok, [_]} = Mondek.ChoiceSource.stage(event, c.source, version)
     end)
   end
 
@@ -95,10 +95,18 @@ defmodule NotificationDispatchProfile do
       |> Map.put("choice_groups", [Map.put(ChoiceFixture.group(), "provider", "advisor")])
 
     assert {:ok, %{valid: true, review_token: token}} =
-             Mondek.NotificationProjectPreview.review_install(manifest, "operator")
+             Mondek.NotificationProjectPreview.review(%{"manifest" => manifest}, "operator")
 
-    assert {:ok, 2} = Mondek.NotificationPolicy.rehearse_install(manifest, token, "operator")
-    NotificationDispatch.recover(:installed)
+    assert {:ok, 2} =
+             Mondek.NotificationPolicy.install(
+               manifest,
+               token,
+               Mondek.NotificationPolicy.active_revision!(),
+               "operator",
+               live: true
+             )
+
+    Mondek.NotificationPublication.restore()
 
     ids
   end
@@ -168,7 +176,7 @@ defmodule NotificationDispatchProfile do
           )
 
         on_exit(fn -> :telemetry.detach(stats) end)
-        {deadline, providers, refusals} = saturate()
+        {deadline, providers, refusals, ready_ms} = saturate(observer)
 
         start_mixed_queues()
 
@@ -250,6 +258,7 @@ defmodule NotificationDispatchProfile do
           acquisition_ms: (acquired - requested) / 1000,
           started: summary(groups.started),
           queued: summary(groups.queued),
+          providers_ready_ms: ready_ms,
           refusal: summary(Map.values(refusals)),
           gate_ms: (committed - acquired) / 1000,
           verify_ms: (finish - begin) / 1000,
@@ -306,7 +315,7 @@ defmodule NotificationDispatchProfile do
         {manifest, plan, mounted}
       end
 
-      defp saturate() do
+      defp saturate(observer) do
         anchor = now_us()
 
         [[remaining]] =
@@ -319,6 +328,7 @@ defmodule NotificationDispatchProfile do
 
         deadline = anchor + round(remaining * 1_000_000)
         start_supervised!({NotificationDispatcher, source: :installed})
+        watcher = Task.async(fn -> observe_refusals(anchor, 10, %{}, observer) end)
 
         providers =
           for _ <- 1..8 do
@@ -326,6 +336,7 @@ defmodule NotificationDispatchProfile do
             {pid, body["request_id"]}
           end
 
+        ready_ms = (now_us() - anchor) / 1000
         requests = Enum.map(providers, &elem(&1, 1))
         assert length(Enum.uniq(requests)) == 8
 
@@ -337,14 +348,14 @@ defmodule NotificationDispatchProfile do
                  |> Enum.sort()
 
         providers = Enum.map(providers, &elem(&1, 0))
-        refusals = observe_refusals(anchor, 10, %{})
+        refusals = Task.await(watcher)
 
         assert [[8, 32, 10]] =
                  Repo.query!(
                    "SELECT count(started_at),count(*) FILTER(WHERE outcome IS NULL AND started_at IS NULL),count(*) FILTER(WHERE result='saturated') FROM notification_selections"
                  ).rows
 
-        {deadline, providers, refusals}
+        {deadline, providers, refusals, ready_ms}
       end
 
       defp start_mixed_queues() do
@@ -1188,6 +1199,15 @@ defmodule NotificationDispatchProfile do
       stats = :ets.new(:timings, [:public, :duplicate_bag])
       :ok = :telemetry.attach(stats, [:mondek, :repo, :query], &__MODULE__.measure/4, stats)
       on_exit(fn -> :telemetry.detach(stats) end)
+
+      observer =
+        if excess > 0 do
+          start_supervised!(
+            {Postgrex,
+             Keyword.take(Repo.config(), [:hostname, :port, :username, :password, :database])}
+          )
+        end
+
       # Align all synthetic eligibility times before starting the supervisor.
       anchor = System.monotonic_time(:microsecond)
 
@@ -1202,13 +1222,17 @@ defmodule NotificationDispatchProfile do
       deadline = anchor + round(remaining * 1_000_000)
       start_supervised!({NotificationDispatcher, source: source})
 
+      watcher =
+        if observer, do: Task.async(fn -> observe_refusals(anchor, excess, %{}, observer) end)
+
       providers =
         for _ <- 1..8 do
           assert_receive {:request, pid, _, _}, 1500
           pid
         end
 
-      refusals = observe_refusals(anchor, excess, %{})
+      ready_ms = (System.monotonic_time(:microsecond) - anchor) / 1000
+      refusals = if watcher, do: Task.await(watcher), else: %{}
 
       assert [[8, 32, ^excess]] =
                Repo.query!("""
@@ -1255,6 +1279,7 @@ defmodule NotificationDispatchProfile do
             wave: n,
             excess: excess,
             queries: metrics,
+            providers_ready_ms: ready_ms,
             refusal_ms: Map.values(refusals),
             lag_ms: values
           })
@@ -1281,15 +1306,23 @@ defmodule NotificationDispatchProfile do
       do: store.(:scan, times.query_time)
   end
 
-  defp observe_refusals(_, count, seen) when map_size(seen) == count, do: seen
+  # Observe committed refusals concurrently. Waiting for all provider requests
+  # first charged every refusal for the slowest unrelated HTTP startup.
+  defp observe_refusals(_, count, seen, _) when map_size(seen) == count, do: seen
 
-  defp observe_refusals(anchor, count, seen) do
-    rows = Repo.query!("SELECT id FROM notification_selections WHERE result='saturated'").rows
+  defp observe_refusals(anchor, count, seen, observer) do
+    rows =
+      Postgrex.query!(
+        observer,
+        "SELECT id FROM notification_selections WHERE result='saturated'",
+        []
+      ).rows
+
     lag = (System.monotonic_time(:microsecond) - anchor) / 1000
     assert lag < 2000
     seen = Enum.reduce(rows, seen, fn [id], acc -> Map.put_new(acc, id, lag) end)
     Process.sleep(2)
-    observe_refusals(anchor, count, seen)
+    observe_refusals(anchor, count, seen, observer)
   end
 
   defp observe(deadline, seen, observer \\ nil) do

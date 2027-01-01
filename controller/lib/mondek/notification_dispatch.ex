@@ -2,13 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationDispatch do
   @moduledoc """
-  Once-only internal dispatch. The private configuration reader is supplied by
-  the isolated controller fixture. Only the bounded JSON projection leaves the
-  controller. Neither requests nor provider responses are Oban arguments.
+  Once-only dispatch of the bounded JSON projection. Neither requests nor provider responses are Oban arguments.
   """
   alias Mondek.{
-    ContextEvaluation,
-    ContextEvidence,
     NotificationPartitions,
     NotificationProvider,
     NotificationQualification,
@@ -18,44 +14,6 @@ defmodule Mondek.NotificationDispatch do
   }
 
   require Repo
-  @test_build Mix.env() == :test
-
-  # Protected, unnamed in-memory configuration. Only the fixture owner can
-  # publish a revision. The lock-time lookup never reads a file or calls a server.
-  def new_source, do: :ets.new(__MODULE__, [:set, :protected])
-  # The fixture has one controller-wide source. Persist withdrawal on
-  # outstanding decisions so a restart or competing deadline worker cannot
-  # mistake it for a provider timeout during reassessment.
-  def publish(source, config) do
-    version = Ecto.UUID.generate()
-    current = if config, do: Ecto.UUID.dump!(version)
-    reconcile(fn -> current end, fn -> :ets.insert(source, {:current, {version, config}}) end)
-  end
-
-  @doc false
-  def recover(:installed), do: Mondek.NotificationPublication.restore()
-  def recover(source), do: reconcile(fn -> revision(source) end, fn -> true end)
-
-  defp reconcile(current, publish) do
-    {:ok, true} =
-      Repo.transaction(fn ->
-        # Serialize publication with reservations. Stamp obsolete work before
-        # exposing the replacement or starting any recovery lane.
-        Repo.cached_query!("SELECT pg_advisory_xact_lock(774032)", [])
-
-        Repo.cached_query!(
-          """
-          UPDATE notification_selections SET result='removed',deadline=least(deadline,clock_timestamp())
-          WHERE outcome IS NULL AND ($1::uuid IS NULL OR provider_revision<>$1)
-          """,
-          [current.()]
-        )
-
-        publish.()
-      end)
-
-    true
-  end
 
   def run(id, source) do
     with {:ok, config} <- configuration(source),
@@ -72,9 +30,6 @@ defmodule Mondek.NotificationDispatch do
            end) do
       request(id, source, config, snapshot, body, binding, expires)
     else
-      {:ok, :reassess} ->
-        {:error, :reassess}
-
       failure ->
         locked(id, fn _, d ->
           if is_nil(d.started_at) do
@@ -98,26 +53,6 @@ defmodule Mondek.NotificationDispatch do
     end
   end
 
-  # A delayed staging job carries only the expected publication identity.
-  # Resolve the groups under the same advisory lock as withdrawal.
-  @doc false
-  def stage(event, source, expected) when is_binary(expected) do
-    NotificationQualification.stage_choices(event, {:published, source, expected})
-  end
-
-  @doc false
-  def choices_locked(source, expected) do
-    true = Repo.in_transaction?()
-    Repo.cached_query!("SELECT pg_advisory_xact_lock_shared(774032)", [])
-
-    with {:ok, config} <- configuration(source),
-         ^expected <- Ecto.UUID.dump!(config.version) do
-      {config.groups, config.material, config.controls, 2000, expected}
-    else
-      _ -> nil
-    end
-  end
-
   def revision(:installed) do
     case Mondek.NotificationPublication.active() do
       {id, _, _} -> id
@@ -136,39 +71,7 @@ defmodule Mondek.NotificationDispatch do
 
   defp configuration(:installed), do: Mondek.NotificationPublication.configuration()
 
-  defp configuration(source) do
-    [{:current, {version, raw}}] = :ets.lookup(source, :current)
-    config = Map.put(raw, :version, version)
-
-    %{
-      permissions: %{provider: %MapSet{}, audiences: audiences},
-      material: material,
-      controls: controls,
-      groups: groups
-    } = config
-
-    true = is_map(audiences) and is_integer(material) and is_integer(controls) and is_list(groups)
-
-    %{url: url, bearer_token: token, timeout_ms: timeout, profile: profile, provider_id: provider} =
-      config
-
-    true = is_binary(provider) and provider == profile.provider_id
-    true = is_integer(timeout) and timeout in 1..2000
-    true = is_binary(token) and Regex.match?(~r/\A[!-~]{1,2048}\z/, token)
-    true = is_binary(url) and byte_size(url) <= 2048 and Regex.match?(~r/\A[!-~]+\z/, url)
-    uri = URI.new!(url)
-    true = is_binary(uri.host) and uri.host != "" and uri.port in 1..65535
-    true = is_nil(uri.userinfo) and is_nil(uri.fragment)
-
-    true =
-      uri.scheme == "https" or (@test_build and uri.scheme == "http" and uri.host == "127.0.0.1")
-
-    {:ok, config}
-  rescue
-    _ -> :unavailable
-  catch
-    _, _ -> :unavailable
-  end
+  defp configuration({module, _} = source), do: module.configuration(source)
 
   defp prepare(s, config) do
     NotificationProvider.prepare(
@@ -231,7 +134,6 @@ defmodule Mondek.NotificationDispatch do
 
     current = menu
     menu = Mondek.NotificationStagingWorker.pin(menu, config.groups)
-    menu = NotificationSelection.remaining!(d.scope_id, menu)
     # The current event must still qualify every original contribution.
     # A join can confirm the same level but never expand the disclosure set.
     original = Map.new(d.menu["support"], &{&1["fact"], &1["pins"]})
@@ -291,7 +193,7 @@ defmodule Mondek.NotificationDispatch do
 
     {permissions, evidence} =
       if config[:revision] do
-        permissions = Mondek.NotificationPublication.authorize!(config, menu, c, current)
+        permissions = Mondek.NotificationPublication.authorize!(config, menu, c)
 
         local =
           Mondek.NotificationChoiceRevision.capture(
@@ -300,8 +202,7 @@ defmodule Mondek.NotificationDispatch do
             config
           )
 
-        if Mondek.NotificationPublication.hash(local.consumed) != d.material_stamp,
-          do: throw(:reassess)
+        true = Mondek.NotificationPublication.hash(local.consumed) == d.material_stamp
 
         true = local.control == d.control_stamp
 
@@ -315,7 +216,7 @@ defmodule Mondek.NotificationDispatch do
 
         {permissions, local.evidence}
       else
-        {config.permissions, fixture_evidence(c, config, support, menu)}
+        {config.permissions, config.evidence.(c, config, support, menu)}
       end
 
     %{
@@ -336,27 +237,6 @@ defmodule Mondek.NotificationDispatch do
       Protocol.UndefinedError
     ] ->
       nil
-  end
-
-  defp fixture_evidence(c, config, support, menu) do
-    pins = Enum.flat_map(support, & &1.pins)
-    contributions = ContextEvaluation.contributions(pins)
-
-    rows =
-      if config.profile.context == %{} do
-        %{}
-      else
-        audiences = NotificationProvider.review(menu, config.profile).audiences
-
-        for p <- pins,
-            r <- audiences,
-            do: true = r in get_in(c.evidence, ["context_grants", p["id"]])
-
-        streams = Enum.map(contributions, fn {_, v} -> v.stream_id end)
-        ContextEvidence.current(streams, c.at) |> Map.new(&{{&1.stream_id, &1.key}, &1})
-      end
-
-    %{contributions: contributions, rows: rows}
   end
 
   defp start!(id, binding, version) do
@@ -448,8 +328,7 @@ defmodule Mondek.NotificationDispatch do
 
   # A stalled initial call can time out alongside every other active call.
   # Avoid tying up the pool behind exclusive activation for work that can
-  # only restore the baseline. Early failures and reassessments still need
-  # the full live checks, including preservation of prior omissions.
+  # only restore the baseline. Early failures still need live checks.
   def release(id, "unavailable", request) when is_binary(request) do
     case Repo.cached_query!(
            """
@@ -544,31 +423,23 @@ defmodule Mondek.NotificationDispatch do
                 control_stamp
               ]
             ] ->
-              try do
-                fun.(c, %{
-                  event: original_event,
-                  provider_revision: publication,
-                  material_stamp: material_stamp,
-                  control_stamp: control_stamp,
-                  scope_id: scope,
-                  episode: episode,
-                  ceiling: ceiling,
-                  menu: menu,
-                  deadline: deadline,
-                  eligible: eligible,
-                  material: material,
-                  controls: controls,
-                  policy_revision: policy,
-                  started_at: started,
-                  request_id: key
-                })
-              catch
-                :reassess ->
-                  # Do not settle the old fallback before staging has a chance
-                  # to supersede it. The original deadline remains enforceable.
-                  Mondek.NotificationStagingWorker.enqueue!(c.id)
-                  :reassess
-              end
+              fun.(c, %{
+                event: original_event,
+                provider_revision: publication,
+                material_stamp: material_stamp,
+                control_stamp: control_stamp,
+                scope_id: scope,
+                episode: episode,
+                ceiling: ceiling,
+                menu: menu,
+                deadline: deadline,
+                eligible: eligible,
+                material: material,
+                controls: controls,
+                policy_revision: policy,
+                started_at: started,
+                request_id: key
+              })
 
             [] ->
               :stale

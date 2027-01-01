@@ -74,7 +74,7 @@ defmodule Mondek.NotificationChoiceDeliveryTest do
         ]
     }
 
-    assert {:ok, []} = NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+    assert {:ok, []} = Mondek.ChoiceSource.stage_choices(event, [group], 0, 1)
     [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
     %{event: event, group: group, id: id, relay: relay}
   end
@@ -95,7 +95,7 @@ defmodule Mondek.NotificationChoiceDeliveryTest do
           provider.config.permissions.provider
         )
 
-      Mondek.NotificationDispatch.publish(provider.source, config)
+      Mondek.ChoiceSource.publish(provider.source, config)
       task = Task.async(fn -> Mondek.NotificationDispatch.run(id, provider.source) end)
       assert_receive {:request, pid, _, _}, 1000
       send(pid, {:reply, 1})
@@ -279,13 +279,13 @@ defmodule Mondek.NotificationChoiceDeliveryTest do
       latest = change("WARN")
 
       if unquote(order) == :stage_first do
-        assert {:ok, [^row]} = NotificationStagingWorker.stage_choices(latest, [c.group], 0, 1)
+        assert {:ok, [^row]} = Mondek.ChoiceSource.stage_choices(latest, [c.group], 0, 1)
       end
 
       assert {:ok, {updated, attempt, _}} = NotificationQualification.admit_routed(row.id)
       assert updated.projection["event"] == latest
       assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
-      assert {:ok, [same]} = NotificationStagingWorker.stage_choices(latest, [c.group], 0, 1)
+      assert {:ok, [same]} = Mondek.ChoiceSource.stage_choices(latest, [c.group], 0, 1)
       assert same.id == updated.id
       assert Repo.aggregate(Mondek.CorrelationCredit, :count) == 1
       assert Repo.aggregate(Attempt, :count) == 1
@@ -299,7 +299,7 @@ defmodule Mondek.NotificationChoiceDeliveryTest do
     assert {:ok, :ok} = NotificationQualification.finish(first.id, :failed)
     latest = change("CRIT")
     assert {:ok, :busy} = NotificationQualification.admit(row.id)
-    assert {:ok, []} = NotificationStagingWorker.stage_choices(latest, [c.group], 1, 1)
+    assert {:ok, []} = Mondek.ChoiceSource.stage_choices(latest, [c.group], 1, 1)
     assert {:ok, :busy} = NotificationQualification.admit(row.id)
     [[id]] = Repo.query!("SELECT id FROM notification_selections WHERE outcome IS NULL").rows
     assert {:ok, :ok} = Repo.transaction(fn -> NotificationSelection.choose!(id, nil) end)

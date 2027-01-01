@@ -326,7 +326,7 @@ defmodule Mondek.NotificationReplayExamples do
         "reason_codes" => ~w(urgent uncertain redundancy_available maintenance_expected),
         "outcomes" => [
           %{"send" => ["page_owner"], "omit" => []},
-          %{"send" => ["email_backup"], "omit" => omit.("material_change")},
+          %{"send" => ["email_backup"], "omit" => omit.("replaced")},
           %{"send" => [], "omit" => omit.("2026-12-14T10:30:00Z")},
           %{"send" => [], "omit" => omit.("material_change")}
         ]

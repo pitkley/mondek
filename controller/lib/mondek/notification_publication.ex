@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationPublication do
   @moduledoc """
-  Durable authority for the reviewed controller rehearsal. A publication
+  Durable authority for the reviewed notification project. A publication
   always gets a new immutable policy revision, even on credential rotation.
   Private file contents stay in the local dispatcher owner's protected table.
   """
@@ -16,7 +16,6 @@ defmodule Mondek.NotificationPublication do
   }
 
   require Repo
-  @test_build Mix.env() == :test
 
   def hash(term), do: :crypto.hash(:sha256, :erlang.term_to_binary(term, [:deterministic]))
 
@@ -43,90 +42,38 @@ defmodule Mondek.NotificationPublication do
             group_ids: [group.id]
           })
 
-        Enum.reduce(variants(menu), acc, fn variant, stamps ->
-          if review = review_variant(variant, menu, project.provider_review.profile) do
-            if MapSet.size(stamps) >= 100_000,
-              do: raise(ArgumentError, "Too many provider approvals")
+        review = NotificationProvider.review(menu, project.provider_review.profile)
+        if MapSet.size(acc) >= 100_000, do: raise(ArgumentError, "Too many provider approvals")
 
-            MapSet.put(
-              stamps,
-              stamp(scope.id, generation, fingerprint, review.permission, provider.inputs)
-            )
-          else
-            stamps
-          end
-        end)
+        MapSet.put(
+          acc,
+          stamp(scope.id, generation, fingerprint, review.permission, provider.inputs)
+        )
     end
-  end
-
-  defp review_variant(menu, menu, profile), do: NotificationProvider.review(menu, profile)
-
-  # Settling a sibling may make two previously distinct choices identical.
-  # Leave that projection unapproved and retain the prior omission terms.
-  defp review_variant(reduced, _, profile) do
-    NotificationProvider.review(reduced, profile)
-  rescue
-    ArgumentError -> nil
-  end
-
-  # Timers and operator rescue can settle any subset of omitted destinations
-  # between votes. Bound the closure, including menus reached in several steps.
-  defp variants(menu), do: variants([menu], [menu])
-  defp variants([], seen), do: seen
-
-  defp variants([current | rest], seen) do
-    steps =
-      for option <- current.alternatives, reduce: [] do
-        acc ->
-          settled =
-            Enum.map(option.sends, & &1.destination) ++
-              for(o <- option.omissions, o["disposition"] == "replaced", do: o["destination"])
-
-          singles =
-            for o <- option.omissions, o["disposition"] != "replaced", do: [o["destination"]]
-
-          [settled | singles] ++ acc
-      end
-
-    {queue, seen} =
-      Enum.reduce(Enum.uniq(steps), {rest, seen}, fn step, {queue, seen} = acc ->
-        reduced = Mondek.NotificationSelection.reduce_menu(current, step)
-
-        cond do
-          reduced.fallback == [] or reduced.alternatives == [] or reduced in seen -> acc
-          length(seen) >= 64 -> raise ArgumentError, "Too many reduced notification menus"
-          true -> {[reduced | queue], [reduced | seen]}
-        end
-      end)
-
-    variants(queue, seen)
   end
 
   defp stamp(id, generation, schema, permission, inputs),
     do: hash({id, generation, schema, permission, Enum.sort(inputs)})
 
-  def approved?(config, menu, c), do: approved?(config, menu, c, menu)
-
-  def approved?(config, menu, c, full) do
-    authorize!(config, menu, c, full)
+  def approved?(config, menu, c) do
+    authorize!(config, menu, c)
     true
   rescue
     _ in [ArgumentError, KeyError, MatchError, FunctionClauseError, BadMapError] -> false
   end
 
-  def authorize!(config, menu, c, full) do
-    audiences = NotificationProvider.review(full, config.profile).audiences
+  def authorize!(config, menu, c) do
     review = NotificationProvider.review(menu, config.profile)
 
     inputs =
-      Enum.reduce(audiences, config.inputs, fn r, acc ->
+      Enum.reduce(review.audiences, config.inputs, fn r, acc ->
         Enum.filter(acc, &(&1 in Map.fetch!(config.audiences, r)))
       end)
 
     stamps =
       for {_, _, pins} <- menu.support, p <- pins, uniq: true do
         grants = get_in(c.evidence, ["provider_grants", menu.id, p["id"]]) || []
-        true = Enum.all?(audiences, &(&1 in grants))
+        true = Enum.all?(review.audiences, &(&1 in grants))
 
         stamp(
           p["id"],
@@ -223,6 +170,7 @@ defmodule Mondek.NotificationPublication do
       ).rows
 
     %{
+      provider: provider_status(),
       pending: pending,
       started: started,
       scheduled: scheduled,
@@ -243,7 +191,7 @@ defmodule Mondek.NotificationPublication do
   end
 
   def publish!(revision, actor, config, stamps) do
-    true = @test_build and Repo.in_transaction?()
+    true = Repo.in_transaction?()
     id = Ecto.UUID.bingenerate()
 
     Repo.cached_query!(
@@ -286,8 +234,6 @@ defmodule Mondek.NotificationPublication do
   def choices(_), do: nil
 
   def restore do
-    unless @test_build, do: raise(ArgumentError, "Provider rehearsal is disabled")
-
     if :ets.whereis(__MODULE__) == :undefined,
       do: :ets.new(__MODULE__, [:set, :named_table, :protected])
 
@@ -297,7 +243,7 @@ defmodule Mondek.NotificationPublication do
          %{manifest: manifest} <- NotificationPolicy.snapshot!(revision),
          project = NotificationProject.compile_preview!(manifest),
          config = NotificationProviderPreview.transport!(project),
-         true <- config.loopback and identity(config) == stamp do
+         true <- identity(config) == stamp do
       loaded =
         Map.merge(config, %{
           version: Ecto.UUID.load!(id),
@@ -314,8 +260,19 @@ defmodule Mondek.NotificationPublication do
     ArgumentError -> :unavailable
   end
 
+  defp provider_status do
+    cond do
+      is_nil(active()) -> "unconfigured"
+      not Mondek.NotificationDelivery.enabled?() -> "paused"
+      match?({:ok, _}, configuration()) -> "loaded"
+      true -> "unavailable"
+    end
+  end
+
   def configuration do
-    with {id, _, _} <- active(), [{^id, config}] <- :ets.lookup(__MODULE__, id) do
+    with true <- Mondek.NotificationDelivery.enabled?(),
+         {id, _, _} <- active(),
+         [{^id, config}] <- :ets.lookup(__MODULE__, id) do
       {:ok, config}
     else
       _ -> :unavailable

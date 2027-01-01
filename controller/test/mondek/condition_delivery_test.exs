@@ -1458,7 +1458,7 @@ defmodule Mondek.ConditionDeliveryTest do
 
     stage = fn ->
       [[event]] = Repo.query!("SELECT event_id::text FROM notification_condition_heads").rows
-      Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+      Mondek.ChoiceSource.stage_choices(event, [group], 0, 1)
     end
 
     a = %{"key" => "writes", "label" => "Writes blocked"}
@@ -1564,7 +1564,7 @@ defmodule Mondek.ConditionDeliveryTest do
       }
 
       first = shared_sample(peer, "CRIT", 1)
-      assert {:ok, []} = Mondek.NotificationStagingWorker.stage_choices(first, [group], 0, 1)
+      assert {:ok, []} = Mondek.ChoiceSource.stage_choices(first, [group], 0, 1)
       [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
 
       assert {:ok, :ok} =
@@ -1633,7 +1633,7 @@ defmodule Mondek.ConditionDeliveryTest do
 
       stage = fn ->
         [[event]] = Repo.query!("SELECT event_id::text FROM notification_condition_heads").rows
-        assert {:ok, rows} = Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+        assert {:ok, rows} = Mondek.ChoiceSource.stage_choices(event, [group], 0, 1)
         refute Enum.any?(rows, &(&1.destination == "webhook:b"))
       end
 
@@ -1690,7 +1690,7 @@ defmodule Mondek.ConditionDeliveryTest do
       impact = [%{"key" => "writes", "label" => "Writes blocked"}]
       send_sample(peer, "WARN", 1, at(), impact)
       [[event]] = Repo.query!("SELECT event_id::text FROM notification_condition_heads").rows
-      assert {:ok, []} = Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+      assert {:ok, []} = Mondek.ChoiceSource.stage_choices(event, [group], 0, 1)
       [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
 
       assert {:ok, :ok} =
@@ -1723,7 +1723,7 @@ defmodule Mondek.ConditionDeliveryTest do
       assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :failed)
 
       assert {:ok, replay} =
-               Mondek.NotificationStagingWorker.stage_choices(
+               Mondek.ChoiceSource.stage_choices(
                  next.projection["event"],
                  [group],
                  1,
@@ -1775,7 +1775,7 @@ defmodule Mondek.ConditionDeliveryTest do
     event = shared_sample(peer, "WARN", 1)
 
     group = backup_group(Enum.at(project["mappings"], 2)["match"])
-    assert {:ok, []} = Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+    assert {:ok, []} = Mondek.ChoiceSource.stage_choices(event, [group], 0, 1)
     [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
 
     assert {:ok, :ok} =
@@ -1795,7 +1795,7 @@ defmodule Mondek.ConditionDeliveryTest do
     assert Jason.decode!(bytes)["count"] == 2
     assert {:ok, :ok} = NotificationQualification.finish(attempt.id, :accepted)
     partial = shared_sample(first, "OK", 2)
-    assert {:ok, [same]} = Mondek.NotificationStagingWorker.stage_choices(partial, [group], 0, 1)
+    assert {:ok, [same]} = Mondek.ChoiceSource.stage_choices(partial, [group], 0, 1)
     assert same.id == row.id
     terminal = shared_sample(peer, "OK", 2)
     assert {:ok, [closure]} = NotificationQualification.stage(terminal)
@@ -1827,7 +1827,7 @@ defmodule Mondek.ConditionDeliveryTest do
         put_in(hd(project["mappings"]), ["match", "check_key"], peer.source_key)["match"]
       )
 
-    assert {:ok, []} = Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+    assert {:ok, []} = Mondek.ChoiceSource.stage_choices(event, [group], 0, 1)
     [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
 
     assert {:ok, :ok} =
@@ -1900,7 +1900,7 @@ defmodule Mondek.ConditionDeliveryTest do
         ]
       }
 
-      assert {:ok, _} = Mondek.NotificationStagingWorker.stage_choices(original, [group], 0, 1)
+      assert {:ok, _} = Mondek.ChoiceSource.stage_choices(original, [group], 0, 1)
       [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
 
       row =
@@ -1970,7 +1970,7 @@ defmodule Mondek.ConditionDeliveryTest do
         "alternatives" => [%{"id" => "silent", "sends" => [], "omissions" => [omit]}]
       }
 
-      assert {:ok, [_]} = Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+      assert {:ok, [_]} = Mondek.ChoiceSource.stage_choices(event, [group], 0, 1)
       [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
 
       assert {:ok, :ok} =
@@ -2029,7 +2029,7 @@ defmodule Mondek.ConditionDeliveryTest do
       "alternatives" => [%{"id" => "silent", "sends" => [], "omissions" => [omit]}]
     }
 
-    stage = fn event -> Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1) end
+    stage = fn event -> Mondek.ChoiceSource.stage_choices(event, [group], 0, 1) end
     send_sample(peer, "WARN", 1, at())
     event = shared_sample(first, "WARN", 1)
     assert {:ok, _} = stage.(event)
@@ -2090,7 +2090,7 @@ defmodule Mondek.ConditionDeliveryTest do
         "alternatives" => [%{"id" => "silent", "sends" => [], "omissions" => [omit]}]
       }
 
-      stage = fn event -> Mondek.NotificationStagingWorker.stage_choices(event, [group], 0, 1) end
+      stage = fn event -> Mondek.ChoiceSource.stage_choices(event, [group], 0, 1) end
       event = shared_sample(first, if(timing == :covered_warn, do: "CRIT", else: "WARN"), 1)
       assert {:ok, _} = stage.(event)
 

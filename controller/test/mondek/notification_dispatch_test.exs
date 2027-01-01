@@ -80,14 +80,14 @@ defmodule Mondek.NotificationDispatchTest do
   test "permission change fences a reply", c do
     task = run(c)
     assert_receive {:request, pid, _, _}, 1000
-    NotificationDispatch.publish(c.source, %{c.config | controls: 2})
+    Mondek.ChoiceSource.publish(c.source, %{c.config | controls: 2})
     send(pid, {:reply, 1})
     Task.await(task)
     assert [["fallback", _]] = outcome()
   end
 
   test "missing permission prevents disclosure", c do
-    NotificationDispatch.publish(c.source, Map.delete(c.config, :permissions))
+    Mondek.ChoiceSource.publish(c.source, Map.delete(c.config, :permissions))
     Task.await(run(c))
     assert [["fallback", _]] = outcome()
     refute_receive {:request, _, _, _}
@@ -150,10 +150,10 @@ defmodule Mondek.NotificationDispatchTest do
 
   test "a staging job after withdrawal keeps ordinary delivery", c do
     expected = NotificationDispatch.revision(c.source)
-    NotificationDispatch.publish(c.source, nil)
+    Mondek.ChoiceSource.publish(c.source, nil)
 
     assert [{:ok, rows}] =
-             ChoiceFixture.additional(1, &NotificationDispatch.stage(&1, c.source, expected))
+             ChoiceFixture.additional(1, &Mondek.ChoiceSource.stage(&1, c.source, expected))
 
     assert Enum.any?(rows, &(&1.destination == "webhook:a"))
     assert [[1]] = rows("SELECT count(*) FROM notification_selections")
@@ -163,14 +163,14 @@ defmodule Mondek.NotificationDispatchTest do
     expected = NotificationDispatch.revision(c.source)
 
     assert [{:ok, [_]}] =
-             ChoiceFixture.additional(1, &NotificationDispatch.stage(&1, c.source, expected))
+             ChoiceFixture.additional(1, &Mondek.ChoiceSource.stage(&1, c.source, expected))
 
     [[id, ^expected]] =
       rows(
         "SELECT id,provider_revision FROM notification_selections WHERE provider_revision IS NOT NULL"
       )
 
-    NotificationDispatch.publish(c.source, c.config)
+    Mondek.ChoiceSource.publish(c.source, c.config)
     NotificationDispatch.run(id, c.source)
 
     assert [["fallback", nil]] =
@@ -188,7 +188,7 @@ defmodule Mondek.NotificationDispatchTest do
   test "removal releases an in-flight call without waiting for a reply", c do
     start_supervised!({NotificationDispatcher, source: c.source})
     assert_receive {:request, pid, _, _}, 1000
-    NotificationDispatch.publish(c.source, nil)
+    Mondek.ChoiceSource.publish(c.source, nil)
     assert [["fallback", "removed"]] = await_outcome()
     send(pid, {:reply, 1})
   end
@@ -205,7 +205,7 @@ defmodule Mondek.NotificationDispatchTest do
   test "replacing the private provider invalidates outstanding calls", c do
     start_supervised!({NotificationDispatcher, source: c.source})
     assert_receive {:request, pid, _, _}, 1000
-    NotificationDispatch.publish(c.source, %{c.config | bearer_token: "changed"})
+    Mondek.ChoiceSource.publish(c.source, %{c.config | bearer_token: "changed"})
     assert [["fallback", "removed"]] = await_outcome()
     send(pid, {:reply, 1})
     refute_receive {:request, _, _, _}
@@ -287,7 +287,7 @@ defmodule Mondek.NotificationDispatchTest do
     task = run(c)
     assert_receive {:started, pid}, 1000
     assert [[true]] = rows("SELECT started_at IS NOT NULL FROM notification_selections")
-    NotificationDispatch.publish(c.source, nil)
+    Mondek.ChoiceSource.publish(c.source, nil)
     send(pid, :continue)
     Task.await(task)
     refute_receive {:request, _, _, _}
@@ -317,7 +317,7 @@ defmodule Mondek.NotificationDispatchTest do
     {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
     {:ok, port} = :inet.port(socket)
     :gen_tcp.close(socket)
-    NotificationDispatch.publish(c.source, %{c.config | url: "http://127.0.0.1:#{port}/choose"})
+    Mondek.ChoiceSource.publish(c.source, %{c.config | url: "http://127.0.0.1:#{port}/choose"})
     Task.await(run(c))
     assert [["fallback", "unavailable"]] = outcome()
   end

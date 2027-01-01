@@ -11,7 +11,7 @@ defmodule Mondek.NotificationProviderFacts do
     "capacity" => ~w(ample limited low exhausted)
   }
 
-  @doc "Local preview for an admitted schema. Only consecutive declared pairs trigger reassessment."
+  @doc "Local preview for an admitted schema. Only declared pairs count as material transitions."
   def preview(schema, key, code, values) do
     field = Map.fetch!(schema, key)
     fingerprint = Mondek.ContextEvidence.fingerprint(schema)

@@ -38,12 +38,21 @@ defmodule Mondek.NotificationPublicationTest do
 
   defp review(c) do
     assert {:ok, %{valid: true} = preview} =
-             NotificationProjectPreview.review_install(c.manifest, "operator")
+             NotificationProjectPreview.review(%{"manifest" => c.manifest}, "operator")
 
     preview.review_token
   end
 
-  defp apply_review(c), do: NotificationPolicy.rehearse_install(c.manifest, review(c), "operator")
+  defp apply_review(c),
+    do:
+      NotificationPolicy.install(
+        c.manifest,
+        review(c),
+        Mondek.NotificationPolicy.active_revision!(),
+        "operator",
+        live: true
+      )
+
   defp rows(sql), do: Repo.query!(sql).rows
 
   defp await_config do
@@ -86,24 +95,51 @@ defmodule Mondek.NotificationPublicationTest do
     {:ok, offline} = NotificationProjectPreview.review(%{"manifest" => c.manifest})
 
     assert {:error, :stale_review} =
-             NotificationPolicy.rehearse_install(c.manifest, offline.review_token, "operator")
+             NotificationPolicy.install(
+               c.manifest,
+               offline.review_token,
+               Mondek.NotificationPolicy.active_revision!(),
+               "operator",
+               live: true
+             )
 
     token = review(c)
 
     assert {:error, :stale_review} =
-             NotificationPolicy.rehearse_install(c.manifest, token, "other")
+             NotificationPolicy.install(
+               c.manifest,
+               token,
+               Mondek.NotificationPolicy.active_revision!(),
+               "other",
+               live: true
+             )
 
     File.write!(c.path, Jason.encode!(%{c.profile | bearer_token: "other"}))
 
     assert {:error, :stale_review} =
-             NotificationPolicy.rehearse_install(c.manifest, token, "operator")
+             NotificationPolicy.install(
+               c.manifest,
+               token,
+               Mondek.NotificationPolicy.active_revision!(),
+               "operator",
+               live: true
+             )
 
     assert NotificationPublication.active() == nil
   end
 
   test "a reviewed installed choice survives dispatcher restart and reaches only its approved loopback provider",
        c do
-    assert {:ok, 2} = apply_review(c)
+    preview = api("preview", %{manifest: c.manifest}, 200)
+    assert preview["valid"]
+    token = preview["review_token"]
+
+    assert %{"review_token" => ^token} =
+             api("preview", %{manifest: c.manifest, page: 2, review_token: token}, 200)
+
+    assert %{"revision" => 2, "live" => true} =
+             api("apply", %{manifest: c.manifest, revision: 1, review_token: token}, 200)
+
     {id, 2, _} = NotificationPublication.active()
     start_supervised!({NotificationDispatcher, source: :installed})
     stop_supervised!(NotificationDispatcher)
@@ -129,12 +165,14 @@ defmodule Mondek.NotificationPublicationTest do
     File.rm!(c.path)
     start_supervised!({NotificationDispatcher, source: :installed})
     assert :unavailable = NotificationPublication.configuration()
+    assert NotificationPublication.work().provider == "unavailable"
     File.write!(c.path, Jason.encode!(%{c.profile | bearer_token: "changed"}))
     File.chmod!(c.path, 0o600)
     assert ^epoch = NotificationPublication.active()
     assert :unavailable = NotificationPublication.configuration()
     File.write!(c.path, Jason.encode!(c.profile))
     await_config()
+    assert NotificationPublication.work().provider == "loaded"
     assert ^epoch = NotificationPublication.active()
     refute_receive {:request, _, _, _}
   end
@@ -147,14 +185,14 @@ defmodule Mondek.NotificationPublicationTest do
     assert {:ok, 3} = apply_review(c)
     {new, 3, _} = NotificationPublication.active()
     refute new == old
-    NotificationDispatch.recover(:installed)
+    NotificationPublication.restore()
     assert {:ok, [_, _]} = NotificationQualification.stage(event)
     assert [] = rows("SELECT id FROM notification_selections")
   end
 
   test "a reviewed stop is actor-bound, cancels a call in flight and cannot be replayed", c do
     assert {:ok, 2} = apply_review(c)
-    NotificationDispatch.recover(:installed)
+    NotificationPublication.restore()
     stage()
     [[id]] = rows("SELECT id FROM notification_selections")
     worker = Task.async(fn -> NotificationDispatch.run(id, :installed) end)
@@ -175,7 +213,7 @@ defmodule Mondek.NotificationPublicationTest do
 
   test "a menu without exact approval leaves the ordinary route independent", c do
     assert {:ok, 2} = apply_review(c)
-    NotificationDispatch.recover(:installed)
+    NotificationPublication.restore()
     rows("DELETE FROM notification_menu_approvals")
     assert disposition(ingest(measurement("CRIT"))) == "current"
     [[event]] = rows("SELECT event_id::text FROM notification_decision_work")
@@ -189,13 +227,16 @@ defmodule Mondek.NotificationPublicationTest do
     "copy" => %{
       "values" => ~w(verified unavailable),
       "max_age_seconds" => 300,
-      "transitions" => [["verified", "unavailable"]]
+      "transitions" => [["verified", "unavailable"], ["unavailable", "verified"]]
     }
   }
   defp context_setup(c) do
     now = DateTime.utc_now()
 
-    names = if c[:shared], do: ~w(primary second), else: ~w(primary)
+    names =
+      if c[:many],
+        do: Enum.map(1..12, &"source-#{&1}"),
+        else: if(c[:shared], do: ~w(primary second), else: ~w(primary))
 
     checks =
       for name <- names do
@@ -246,7 +287,8 @@ defmodule Mondek.NotificationPublicationTest do
         audiences: %{ops: fields},
         context: %{
           restore_point: %{
-            required: false,
+            required: !c[:optional],
+            release_on: [["verified", "unavailable"]],
             mappings: %{
               Mondek.ContextEvidence.fingerprint(@schema) => %{
                 key: "copy",
@@ -257,52 +299,35 @@ defmodule Mondek.NotificationPublicationTest do
         }
     }
 
-    {profile, manifest} =
-      if c[:siblings] do
-        role = %{
-          recipient: "support",
-          destination: "b",
-          urgency: "immediate",
-          role: "page_backup"
-        }
-
-        profile = %{
-          profile
-          | roles: [role | profile.roles],
-            audiences: %{ops: fields, support: fields}
-        }
-
-        manifest =
-          update_in(manifest(), ["choice_groups", Access.at(0)], fn group ->
-            group
-            |> Map.put("routes", ["ops-page", "support-page"])
-            |> Map.update!("alternatives", fn options ->
-              Enum.map(options, fn option ->
-                [a] = option["omissions"]
-
-                sibling = if c[:ambiguous], do: hd(hd(options)["omissions"]), else: a
-
-                Map.put(option, "omissions", [
-                  a,
-                  %{sibling | "recipient" => "support", "destination" => "b"}
-                ])
-              end)
-            end)
-          end)
-
-        {profile, manifest}
-      else
-        {profile, manifest()}
-      end
+    manifest =
+      if c[:mixed], do: put_in(manifest(), ["defaults", "warn"], "immediate"), else: manifest()
 
     File.write!(c.path, Jason.encode!(profile))
     assert {:ok, 2} = apply_review(%{c | manifest: manifest})
-    NotificationDispatch.recover(:installed)
-    sample(a, 1, "CRIT", "verified", now, 100, c[:impacts] || [])
-    [[event]] = rows("SELECT event_id::text FROM notification_decision_work")
+    NotificationPublication.restore()
+
+    for item <- if(c[:many] || c[:mixed], do: assignments, else: [a]),
+        do:
+          sample(
+            item,
+            1,
+            if(c[:mixed] && item != a, do: "WARN", else: "CRIT"),
+            c[:initial] || "verified",
+            now,
+            100,
+            c[:impacts] || []
+          )
+
+    [[event]] =
+      if c[:shared],
+        do: rows("SELECT event_id::text FROM notification_condition_heads"),
+        else: rows("SELECT event_id::text FROM notification_decision_work")
+
     assert {:ok, _} = NotificationQualification.stage(event)
     [[id]] = rows("SELECT id FROM notification_selections")
-    {event, id, if(c[:shared], do: {a, hd(others)}, else: a), now}
+
+    {event, id, if(c[:many], do: assignments, else: if(c[:shared], do: {a, hd(others)}, else: a)),
+     now}
   end
 
   defp sample(a, seq, health, value, now, seconds, impacts) do
@@ -330,7 +355,7 @@ defmodule Mondek.NotificationPublicationTest do
   end
 
   @tag :empty_source_fixture
-  test "material change during I/O wakes staging and supersedes only once", c do
+  test "material change during I/O fences the reply and falls back without another call", c do
     {event, id, a, now} = context_setup(c)
     worker = Task.async(fn -> NotificationDispatch.run(id, :installed) end)
     assert_receive {:request, pid, body, _}, 1000
@@ -341,10 +366,10 @@ defmodule Mondek.NotificationPublicationTest do
     assert after_change > before
     send(pid, {:reply, 1})
     Task.await(worker)
-    assert [[nil]] = rows("SELECT outcome FROM notification_selections")
     for _ <- 1..2, do: assert({:ok, _} = NotificationQualification.stage(event))
+    refute_receive {:request, _, _, _}
 
-    assert [[0, "superseded"], [1, nil]] =
+    assert [[0, "fallback"]] =
              rows("SELECT revision,outcome FROM notification_selections ORDER BY revision")
   end
 
@@ -361,8 +386,7 @@ defmodule Mondek.NotificationPublicationTest do
     assert after_change > before
     assert {:ok, _} = NotificationQualification.stage(event)
 
-    assert [[0, "silent"], [1, nil]] =
-             rows("SELECT revision,outcome FROM notification_selections ORDER BY revision")
+    assert_released(id)
   end
 
   defp api(action, params, status) do
@@ -380,7 +404,7 @@ defmodule Mondek.NotificationPublicationTest do
 
   test "operator can withdraw without the file and review pending work", c do
     assert {:ok, 2} = apply_review(c)
-    NotificationDispatch.recover(:installed)
+    NotificationPublication.restore()
     stage()
     File.rm!(c.path)
 
@@ -409,11 +433,42 @@ defmodule Mondek.NotificationPublicationTest do
     send(pid, {:reply, 1})
   end
 
+  test "automatic startup resolves pending work without a file", c do
+    key = "MONDEK_NOTIFICATION_DECISIONS_CONFIG"
+    assert {:ok, 2} = apply_review(c)
+
+    Task.async(fn ->
+      NotificationPublication.restore()
+      stage()
+    end)
+    |> Task.await()
+
+    System.delete_env(key)
+    binding = Application.fetch_env!(:mondek, :notification_generation)
+
+    try do
+      Application.put_env(:mondek, :notification_generation, {-1, nil})
+      start_supervised!({NotificationDispatcher, source: :installed})
+      refute_receive {:request, _, _, _}, 100
+      assert [[nil]] = rows("SELECT outcome FROM notification_selections")
+    after
+      Application.put_env(:mondek, :notification_generation, binding)
+    end
+
+    assert Enum.any?(1..100, fn _ ->
+             Process.sleep(10)
+             rows("SELECT outcome FROM notification_selections") == [["fallback"]]
+           end)
+
+    assert NotificationPublication.work().provider == "unavailable"
+    refute_receive {:request, _, _, _}
+  end
+
   test "a restarted controller does not disclose pending work to a changed private file", c do
     assert {:ok, 2} = apply_review(c)
     # The test owner exits with its private table, like a stopped controller.
     Task.async(fn ->
-      NotificationDispatch.recover(:installed)
+      NotificationPublication.restore()
       stage()
     end)
     |> Task.await()
@@ -468,7 +523,7 @@ defmodule Mondek.NotificationPublicationTest do
   test "an acknowledgement cycle during a call fences its reply without spending a material revision",
        c do
     assert {:ok, 2} = apply_review(c)
-    NotificationDispatch.recover(:installed)
+    NotificationPublication.restore()
     stage()
     [[id]] = rows("SELECT id FROM notification_selections")
     worker = Task.async(fn -> NotificationDispatch.run(id, :installed) end)
@@ -530,7 +585,7 @@ defmodule Mondek.NotificationPublicationTest do
           File.write!(c.path, if(seq == 2, do: Jason.encode!(c.profile), else: original))
           revision = seq + 1
           assert {:ok, ^revision} = apply_review(%{c | manifest: manifest()})
-          NotificationDispatch.recover(:installed)
+          NotificationPublication.restore()
         end
 
         sample(
@@ -562,146 +617,200 @@ defmodule Mondek.NotificationPublicationTest do
     assert after_change > before
     assert {:ok, _} = NotificationQualification.stage(event)
 
-    assert [[1, nil]] ==
-             rows("SELECT revision,outcome FROM notification_selections WHERE revision=1")
+    assert_released(id)
+  end
+
+  defp assert_released(id) do
+    assert [[^id, 0, "silent"]] = rows("SELECT id,revision,outcome FROM notification_selections")
+    assert [[^id, "a"]] = rows("SELECT selection_id,destination FROM notification_choice_sends")
+    assert [["expired"]] = rows("SELECT state FROM notification_omissions")
   end
 
   @tag :empty_source_fixture
-  test "a pre-start narrowing preserves the earlier omission", c do
-    impacts = [%{"key" => "blocked", "label" => "Blocked"}]
-    {event, id, a, now} = context_setup(Map.put(c, :impacts, impacts))
+  @tag :optional
+  test "optional evidence continues across generation reset only with the approved schema", c do
+    {event, id, _, now} = context_setup(c)
+    Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, "silent") end)
+    [[stream]] = rows("SELECT stream_id::text FROM output_context_evidence")
 
-    assert {:ok, :ok} =
-             Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, "silent") end)
+    {:ok, [old]} =
+      Repo.transaction(fn ->
+        changes = Mondek.ContextEvidence.invalidate!([stream], now)
+        Mondek.ContextReassessment.record!(changes, now)
+        changes
+      end)
 
-    sample(a, 2, "CRIT", "unavailable", DateTime.add(now, 100, :millisecond), 100, impacts)
     assert {:ok, _} = NotificationQualification.stage(event)
-    [[next]] = rows("SELECT id FROM notification_selections WHERE revision=1")
-    sample(a, 3, "CRIT", "unavailable", DateTime.add(now, 200, :millisecond), 100, [])
+    assert [] == rows("SELECT FROM notification_choice_sends")
 
-    [[latest]] =
-      rows("SELECT id::text FROM notification_events ORDER BY inserted_at DESC,id DESC LIMIT 1")
+    # The first measurement of a fresh generation restarts the revision at one.
+    for {generation, schema} <- [{2, "other"}, {3, old.schema_fingerprint}] do
+      change = %{
+        old
+        | generation: generation,
+          schema_fingerprint: schema,
+          material_revision: 1,
+          previous_value: nil,
+          value: "unavailable",
+          id: old.id + generation
+      }
 
-    assert {:ok, _} = NotificationQualification.stage(latest)
-    NotificationDispatch.run(next, :installed)
-    assert [["changed"]] = rows("SELECT result FROM notification_selections WHERE revision=1")
-    assert [["waiting"]] = rows("SELECT state FROM notification_omissions")
-    assert [] == rows("SELECT destination FROM notification_choice_sends")
-    refute_receive {:request, _, _, _}
+      Repo.transaction(fn -> Mondek.ContextReassessment.record!([change], now) end)
+      assert {:ok, _} = NotificationQualification.stage(event)
+      if generation == 2, do: assert([] == rows("SELECT FROM notification_choice_sends"))
+    end
+
+    assert_released(id)
   end
 
   @tag :empty_source_fixture
-  test "a failed request racing a control change preserves prior silence", c do
+  @tag :optional
+  test "optional expiry preserves the last known code for a later deterioration", c do
     {event, id, a, now} = context_setup(c)
+    Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, "silent") end)
+    assert {:ok, 1} = Mondek.ContextExpiry.tick(DateTime.add(now, 101))
+    assert {:ok, _} = NotificationQualification.stage(event)
+    assert [] == rows("SELECT FROM notification_choice_sends")
+
+    assert [[%{"fields" => [%{"last_known" => "verified"}]}]] =
+             rows("SELECT consumed FROM notification_choice_scopes")
+
+    sample(a, 2, "CRIT", "unavailable", DateTime.add(now, 1), 200, [])
+    assert [[%{"triggered" => [_]}]] = rows("SELECT consumed FROM notification_choice_scopes")
+    assert {:ok, _} = NotificationQualification.stage(event)
+    assert_released(id)
+  end
+
+  for action <- [:withdraw, :missing] do
+    @tag :empty_source_fixture
+    test "expiry releases locally after #{action} even if refreshed before staging", c do
+      {event, id, a, now} = context_setup(c)
+
+      assert {:ok, :ok} =
+               Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, "silent") end)
+
+      if unquote(action) == :withdraw do
+        {:ok, %{review_token: token}} = NotificationPublication.review_withdrawal("op")
+        assert {:ok, _} = NotificationPublication.withdraw(token, "op")
+      end
+
+      File.rm!(c.path)
+      NotificationPublication.restore()
+      assert {:ok, _} = NotificationQualification.stage(event)
+      assert [] == rows("SELECT FROM notification_choice_sends")
+      assert {:ok, 1} = Mondek.ContextExpiry.tick(DateTime.add(now, 101))
+      sample(a, 2, "CRIT", "verified", DateTime.add(now, 1), 200, [])
+      for _ <- 1..2, do: assert({:ok, _} = NotificationQualification.stage(event))
+      assert_released(id)
+      refute_receive {:request, _, _, _}
+    end
+  end
+
+  @tag :empty_source_fixture
+  test "improvement does not page and a reviewed deterioration releases once", c do
+    {event, id, a, now} = context_setup(Map.put(c, :initial, "unavailable"))
 
     assert {:ok, :ok} =
              Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, "silent") end)
 
-    sample(a, 2, "CRIT", "unavailable", DateTime.add(now, 100, :millisecond), 100, [])
+    sample(a, 2, "CRIT", "verified", DateTime.add(now, 1), 100, [])
     assert {:ok, _} = NotificationQualification.stage(event)
-    [[next]] = rows("SELECT id FROM notification_selections WHERE revision=1")
-    worker = Task.async(fn -> NotificationDispatch.run(next, :installed) end)
-    assert_receive {:request, pid, _, _}, 1000
-
-    assert {:ok, "pending"} =
-             Mondek.NotificationRestrictions.deny(Ecto.UUID.generate(), "ops", "*", "op")
-
-    [[request]] = rows("SELECT request_id::text FROM notification_selections WHERE revision=1")
-    NotificationDispatch.release(next, "unavailable", request)
-    send(pid, {:reply, 1})
-    Task.await(worker)
-    assert [["changed"]] == rows("SELECT result FROM notification_selections WHERE revision=1")
-    assert [["waiting"]] = rows("SELECT state FROM notification_omissions")
-    assert [] == rows("SELECT destination FROM notification_choice_sends")
+    assert [] == rows("SELECT FROM notification_choice_sends")
+    sample(a, 3, "CRIT", "unavailable", DateTime.add(now, 2), 100, [])
+    assert {:ok, _} = NotificationQualification.stage(event)
+    assert_released(id)
   end
 
   @tag :empty_source_fixture
   @tag :shared
-  test "a later condition contributor wakes its own reassessed silence", c do
-    {_, id, {a, b}, now} = context_setup(c)
+  test "an equivalent join during HTTP cannot force fallback or a second call", c do
+    {_, id, {_, b}, now} = context_setup(c)
+    worker = Task.async(fn -> NotificationDispatch.run(id, :installed) end)
+    assert_receive {:request, pid, _, _}, 1000
+    sample(b, 1, "CRIT", "verified", now, 100, [])
+    [[head]] = rows("SELECT event_id::text FROM notification_condition_heads")
+    assert {:ok, _} = NotificationQualification.stage(head)
+    assert [[nil]] = rows("SELECT outcome FROM notification_selections")
+    send(pid, {:reply, 1})
+    Task.await(worker)
+    assert [[0, "silent"]] = rows("SELECT revision,outcome FROM notification_selections")
+    refute_receive {:request, _, _, _}
+  end
 
-    head = fn ->
-      [[event]] = rows("SELECT event_id::text FROM notification_condition_heads")
-      event
-    end
+  @tag :empty_source_fixture
+  @tag :shared
+  test "a later joiner cannot extend silence after the last original supporter recovers", c do
+    {_, id, {a, b}, now} = context_setup(c)
 
     assert {:ok, :ok} =
              Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, "silent") end)
 
     sample(b, 1, "CRIT", "verified", now, 100, [])
-    assert {:ok, _} = NotificationQualification.stage(head.())
-    assert [[0]] == rows("SELECT revision FROM notification_selections")
-    sample(a, 2, "OK", "verified", now, 100, [])
-    event = head.()
-    assert {:ok, _} = NotificationQualification.stage(event)
-    [[next]] = rows("SELECT id FROM notification_selections WHERE revision=1")
+    [[head]] = rows("SELECT event_id::text FROM notification_condition_heads")
+    assert {:ok, _} = NotificationQualification.stage(head)
+    assert [] == rows("SELECT FROM notification_choice_sends")
+    sample(a, 2, "OK", "verified", DateTime.add(now, 1), 100, [])
+    [[head]] = rows("SELECT event_id::text FROM notification_condition_heads")
+    assert {:ok, _} = NotificationQualification.stage(head)
+    assert_released(id)
+  end
 
-    assert {:ok, :ok} =
-             Repo.transaction(fn -> Mondek.NotificationSelection.choose!(next, "silent") end)
+  for index <- [0, 1] do
+    @tag :empty_source_fixture
+    @tag :shared
+    @tag :mixed
+    test "recovering mixed severity supporter #{index} leaves the other covered", c do
+      {_, id, members, now} = context_setup(c)
 
-    query = "SELECT staging_version FROM notification_decision_work WHERE event_id='#{event}'"
-    [[before]] = rows(query)
-    sample(b, 2, "CRIT", "unavailable", DateTime.add(now, 100, :millisecond), 100, [])
-    [[after_change]] = rows(query)
-    assert after_change > before
-    assert {:ok, _} = NotificationQualification.stage(event)
+      assert [[2]] =
+               rows("SELECT jsonb_array_length(consumed->'pins') FROM notification_choice_scopes")
 
-    assert [[2, nil]] ==
-             rows("SELECT revision,outcome FROM notification_selections WHERE revision=2")
+      Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, "silent") end)
+      sample(elem(members, unquote(index)), 2, "OK", "verified", DateTime.add(now, 1), 100, [])
+      [[head]] = rows("SELECT event_id::text FROM notification_condition_heads")
+      assert {:ok, _} = NotificationQualification.stage(head)
+      assert [["waiting"]] = rows("SELECT state FROM notification_omissions")
+      assert [] == rows("SELECT FROM notification_choice_sends")
+    end
   end
 
   @tag :empty_source_fixture
-  @tag :siblings
-  @tag :ambiguous
-  test "an indistinguishable reduction retains the remaining silence", c do
-    {event, id, a, now} = context_setup(c)
+  @tag :shared
+  test "an old condition wake cannot release a narrowed impact", c do
+    {old, id, {a, _}, now} =
+      context_setup(Map.put(c, :impacts, [%{"key" => "blocked", "label" => "Blocked"}]))
 
-    assert {:ok, :ok} =
-             Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, "later") end)
-
-    [[omission]] = rows("SELECT id FROM notification_omissions WHERE destination='a'")
-    rows("UPDATE notification_omissions SET due_at=now() WHERE destination='a'")
-    Mondek.NotificationOmission.expire(omission)
-    sample(a, 2, "CRIT", "unavailable", DateTime.add(now, 500, :millisecond), 100, [])
-    assert {:ok, _} = NotificationQualification.stage(event)
-    assert [[0, "later"]] == rows("SELECT revision,outcome FROM notification_selections")
-    assert [["a"]] == rows("SELECT destination FROM notification_choice_sends")
-
-    assert [["waiting", nil]] ==
-             rows("SELECT state,due_at FROM notification_omissions WHERE destination='b'")
+    Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, "silent") end)
+    sample(a, 2, "CRIT", "verified", DateTime.add(now, 1), 100, [])
+    [[head]] = rows("SELECT event_id::text FROM notification_condition_heads")
+    refute old == head
+    for event <- [old, head], do: assert({:ok, _} = NotificationQualification.stage(event))
+    assert [["waiting"]] = rows("SELECT state FROM notification_omissions")
+    assert [] == rows("SELECT FROM notification_choice_sends")
   end
 
-  for action <- [:expire, :rescue] do
-    @tag :empty_source_fixture
-    @tag :siblings
-    test "reassess only the approved sibling after #{action}", c do
-      {event, id, a, now} = context_setup(c)
-      option = if unquote(action) == :expire, do: "later", else: "silent"
+  @tag :empty_source_fixture
+  @tag :shared
+  @tag :many
+  test "twelve rebooting services recover one by one without another request or page", c do
+    {_, id, assignments, now} = context_setup(c)
+    worker = Task.async(fn -> NotificationDispatch.run(id, :installed) end)
+    assert_receive {:request, pid, _, _}, 1000
+    send(pid, {:reply, 1})
+    Task.await(worker)
+    assert [["silent"]] = rows("SELECT outcome FROM notification_selections")
 
-      assert {:ok, :ok} =
-               Repo.transaction(fn -> Mondek.NotificationSelection.choose!(id, option) end)
+    for a <- assignments do
+      sample(a, 2, "OK", "verified", DateTime.add(now, 1), 100, [])
 
-      [[omission]] = rows("SELECT id FROM notification_omissions WHERE destination='a'")
+      for [head] <- rows("SELECT event_id::text FROM notification_condition_heads"),
+          do: assert({:ok, _} = NotificationQualification.stage(head))
 
-      if unquote(action) == :expire do
-        rows("UPDATE notification_omissions SET due_at=now() WHERE destination='a'")
-        Mondek.NotificationOmission.expire(omission)
-      else
-        assert {:ok, [_]} = Mondek.NotificationOmission.send_now(event, omission, id)
-      end
-
-      assert [["a"]] == rows("SELECT destination FROM notification_choice_sends")
-      sample(a, 2, "CRIT", "unavailable", DateTime.add(now, 1), 100, [])
-      assert {:ok, _} = NotificationQualification.stage(event)
-      [[next]] = rows("SELECT id FROM notification_selections WHERE revision=1")
-      worker = Task.async(fn -> NotificationDispatch.run(next, :installed) end)
-      assert_receive {:request, pid, body, _}, 1000
-      assert Jason.encode!(body) =~ "page_backup"
-      refute Jason.encode!(body) =~ "page_owner"
-      send(pid, {:reply, 1})
-      Task.await(worker)
-      assert [["silent"]] == rows("SELECT outcome FROM notification_selections WHERE revision=1")
+      assert [] == rows("SELECT FROM notification_choice_sends")
     end
+
+    assert [[1]] = rows("SELECT count(*) FROM notification_selections")
+    refute_receive {:request, _, _, _}
   end
 
   @tag :empty_source_fixture
@@ -710,7 +819,7 @@ defmodule Mondek.NotificationPublicationTest do
     impact = %{"key" => "blocked", "label" => "Blocked"}
     {_, _, a, now} = context_setup(Map.put(c, :impacts, [impact]))
     assert {:ok, 3} = apply_review(%{c | manifest: manifest()})
-    NotificationDispatch.recover(:installed)
+    NotificationPublication.restore()
     sample(a, 2, "CRIT", "unavailable", DateTime.add(now, 1), 100, [])
 
     [[event]] =
@@ -720,9 +829,12 @@ defmodule Mondek.NotificationPublicationTest do
     assert [["fallback", "removed"]] == rows("SELECT outcome,result FROM notification_selections")
   end
 
-  test "external HTTPS is previewable but refused by the rehearsal installer", c do
+  test "reviewed HTTPS configuration restores without sending a request", c do
     File.write!(c.path, Jason.encode!(%{c.profile | url: "https://example.invalid/decide"}))
-    assert {:error, :stale_review} = apply_review(c)
-    assert is_nil(NotificationPublication.active())
+    assert {:ok, 2} = apply_review(c)
+    NotificationPublication.restore()
+
+    assert {:ok, %{url: "https://example.invalid/decide"}} =
+             NotificationPublication.configuration()
   end
 end

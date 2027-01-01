@@ -217,7 +217,7 @@ defmodule Mondek.NotificationCollectionTest do
       assert disposition(capture_report(measurement("CRIT"), at)) == "current"
       [[event]] = Repo.query!("SELECT event_id::text FROM notification_decision_work").rows
       group = %{Mondek.ChoiceFixture.group() | "routes" => ["collect"]}
-      assert {:ok, _} = NotificationStagingWorker.stage_choices(event, [group], 0, 1)
+      assert {:ok, _} = Mondek.ChoiceSource.stage_choices(event, [group], 0, 1)
       [[id]] = Repo.query!("SELECT id FROM notification_selections").rows
 
       assert {:ok, :ok} =

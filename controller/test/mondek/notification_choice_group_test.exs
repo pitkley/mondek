@@ -53,6 +53,33 @@ defmodule Mondek.NotificationChoiceGroupTest do
   defp compile(manifest), do: NotificationProject.compile_preview!(manifest)
   defp with_group(group), do: %{@proposal | "choice_groups" => [group]}
 
+  test "only one destination can be omitted across alternatives, with fixed sends retained" do
+    inbox = %{@page | "destination" => "ops-mail"}
+    route = %{@route | "destinations" => ["pager", "ops-mail"]}
+    m = %{@proposal | "routes" => [route]}
+    email = %{@replacement | "sends" => [inbox, @email]}
+
+    wait = %{
+      "id" => "wait",
+      "sends" => [inbox],
+      "omissions" => [%{@omit | "disposition" => "until_change"}]
+    }
+
+    build = fn options ->
+      compile(%{m | "choice_groups" => [%{@group | "alternatives" => options}]})
+    end
+
+    assert build.([email, wait]).selected == ~w(mail ops-mail pager)
+    other = %{@omit | "destination" => "ops-mail"}
+
+    for options <- [
+          [%{@replacement | "omissions" => [@omit, other]}],
+          [email, %{"id" => "other", "sends" => [@page, @email], "omissions" => [other]}]
+        ] do
+      assert_raise ArgumentError, ~r/one baseline destination/, fn -> build.(options) end
+    end
+  end
+
   test "offline grants cannot leak into ordinary fallback or live compilation" do
     project = compile(@proposal)
     assert project.choice_groups == [@group]
@@ -174,8 +201,8 @@ defmodule Mondek.NotificationChoiceGroupTest do
         "destinations" => ["standby"]
     }
 
-    omit = %{@omit | "recipient" => "backup", "destination" => "standby"}
-    option = %{@replacement | "omissions" => [@omit, omit]}
+    fixed = %{@page | "recipient" => "backup", "destination" => "standby"}
+    option = %{@replacement | "sends" => [@email, fixed]}
 
     group = %{
       @group

@@ -48,7 +48,7 @@ defmodule Mondek.NotificationSelection do
 
   def reserve!(set, menu, partition, material, controls, eligible, wait_ms, complete \\ true)
       when material >= 0 and wait_ms in 1..2000 do
-    # Serialize creation with withdrawal of the fixture's single source.
+    # Serialize creation with provider withdrawal.
     true = Repo.in_transaction?()
     Repo.cached_query!("SELECT pg_advisory_xact_lock_shared(774032)", [])
     {params, anchor, claims} = coverage(set, menu, partition)
@@ -75,11 +75,6 @@ defmodule Mondek.NotificationSelection do
       claim!(id, claims)
 
       if complete do
-        material =
-          if snapshot = set[:snapshot],
-            do: Mondek.NotificationChoiceRevision.consume!(id, Enum.at(scope, 2), snapshot),
-            else: material
-
         evaluate!(scope, set, menu, anchor, material, controls, eligible, wait_ms)
       end
     end
@@ -157,7 +152,7 @@ defmodule Mondek.NotificationSelection do
   end
 
   defp evaluate!(
-         [id, revision, cursor, ceiling] = scope,
+         [id, revision, cursor, _ceiling] = scope,
          set,
          menu,
          anchor,
@@ -166,82 +161,52 @@ defmodule Mondek.NotificationSelection do
          eligible,
          wait_ms
        ) do
-    ceiling =
-      case NotificationOmission.promote!(id) do
-        :expired -> NotificationOmission.ceiling(id)
-        :stale -> ceiling
-      end
-
-    policy = elem(set.identity, 0)
-    support = for {fact, _, pins} <- Map.get(menu, :support, []), do: %{fact: fact, pins: pins}
-
-    frozen =
-      menu
-      |> Map.put(:snapshot, set[:snapshot])
-      |> Map.delete(:key)
-      |> Map.put(:support, support)
-      |> Map.put(:levels, Map.take(set.levels, menu.fact_ids))
+    NotificationOmission.promote!(id)
 
     case Repo.cached_query!(
            """
            SELECT id,outcome,deadline,CASE WHEN EXISTS
              (SELECT FROM notification_provider_publications p WHERE p.id=d.provider_revision AND p.withdrawn_at IS NOT NULL)
              THEN 'removed' ELSE result END
-           FROM notification_selections d WHERE scope_id=$1 AND revision=$2
+           FROM notification_selections d WHERE scope_id=$1 AND revision=$2 FOR UPDATE
            """,
            [id, revision]
          ).rows do
       [] ->
-        insert!(scope, anchor, policy, controls, frozen, eligible, wait_ms)
+        support =
+          for {fact, _, pins} <- Map.get(menu, :support, []), do: %{fact: fact, pins: pins}
 
-      [[prior, nil, _, "removed"]] ->
-        # A new material change may arrive before the withdrawal wake.
-        # Settle the prior generation and process the change exactly as
-        # if the deadline worker had already run.
-        :ok = choose!(prior, nil)
-        refreshed = [id, revision, cursor, NotificationOmission.ceiling(id)]
-        evaluate!(refreshed, set, menu, anchor, material, controls, eligible, wait_ms)
+        frozen =
+          menu
+          |> Map.put(:snapshot, set[:snapshot])
+          |> Map.delete(:key)
+          |> Map.put(:support, support)
+          |> Map.put(:levels, Map.take(set.levels, menu.fact_ids))
 
-      [[prior, outcome, due, _]] ->
-        if is_nil(outcome) and not DateTime.before?(NotificationScheduler.now(), due) do
-          choose!(prior, nil)
-          prior
-        else
-          if outcome == "superseded" or
-               (material > cursor and revision < 4 and unresolved?(id, prior, outcome)) do
-            material = max(material, cursor)
+        insert!(scope, anchor, elem(set.identity, 0), controls, frozen, eligible, wait_ms)
 
-            ceiling =
-              if outcome in [nil, "superseded"] and
-                   (is_nil(ceiling) or DateTime.before?(due, ceiling)), do: due, else: ceiling
+      [[prior, "superseded", _, _]] ->
+        # A returning lower severity without a covering choice cannot earn
+        # another call. Restore only its original fallback under the owner lock.
+        Repo.cached_query!("UPDATE notification_selections SET outcome=NULL WHERE id=$1", [prior])
+        choose!(prior, nil, "changed")
+        prior
 
-            frozen = remaining!(id, frozen)
-
-            if revision == 3 or frozen.alternatives == [] or is_nil(set[:approved]) or
-                 set.approved.(frozen) do
-              supersede!(prior)
-
-              Repo.cached_query!(
-                "UPDATE notification_choice_scopes SET revision=revision+1,material=$2 WHERE id=$1",
-                [id, material]
-              )
-
-              insert!(
-                [id, revision + 1, material, ceiling],
-                anchor,
-                policy,
-                controls,
-                frozen,
-                eligible,
-                wait_ms
-              )
-            else
-              prior
-            end
-          else
-            prior
-          end
+      [[prior, nil, due, result]] ->
+        # Dispatch rechecks only the originally authorized pins. A later
+        # contributor joining before the reply does not change that request.
+        cond do
+          result == "removed" -> choose!(prior, nil, "removed")
+          not DateTime.before?(NotificationScheduler.now(), due) -> choose!(prior, nil)
+          is_nil(set[:snapshot]) and material > cursor -> choose!(prior, nil, "changed")
+          true -> :ok
         end
+
+        prior
+
+      [[prior, _, _, _]] ->
+        if is_nil(set[:snapshot]) and material > cursor, do: NotificationOmission.release!(id)
+        prior
     end
   end
 
@@ -330,60 +295,6 @@ defmodule Mondek.NotificationSelection do
     end
   end
 
-  # Already selected sends retain their own retry lifecycle. A replacement
-  # settles its omitted baseline even while the replacement is outstanding.
-  @doc false
-  def remaining!(id, menu) do
-    settled =
-      Repo.cached_query!(
-        """
-        SELECT destination FROM notification_choice_sends WHERE scope_id=$1
-        UNION
-        SELECT o->>'destination' FROM notification_selections d,
-          LATERAL jsonb_array_elements(d.dispositions->'omissions') o
-        WHERE d.scope_id=$1 AND o->>'disposition'='replaced'
-        """,
-        [id]
-      ).rows
-      |> MapSet.new(&hd/1)
-
-    reduce_menu(menu, settled)
-  end
-
-  @doc false
-  def reduce_menu(menu, settled) do
-    fallback = Enum.reject(menu.fallback, &(&1.destination in settled))
-
-    alternatives =
-      for a <- menu.alternatives,
-          not Enum.any?(a.sends, &(&1.destination in settled)),
-          do: %{a | omissions: Enum.reject(a.omissions, &(&1["destination"] in settled))}
-
-    %{menu | fallback: fallback, alternatives: alternatives}
-  end
-
-  defp unresolved?(_, _, nil), do: true
-
-  defp unresolved?(id, _prior, _) do
-    Repo.cached_query!(
-      """
-      SELECT FROM notification_omissions o WHERE o.scope_id=$1 AND o.state='waiting'
-        AND NOT EXISTS (SELECT FROM notification_selections d,
-          LATERAL jsonb_array_elements(d.dispositions->'omissions') a
-          WHERE d.scope_id=$1 AND a->>'destination'=o.destination AND a->>'disposition'='replaced')
-      LIMIT 1
-      """,
-      [id]
-    ).num_rows == 1
-  end
-
-  defp supersede!(prior) do
-    Repo.cached_query!(
-      "UPDATE notification_selections SET outcome='superseded' WHERE id=$1 AND outcome IS NULL",
-      [prior]
-    )
-  end
-
   defp insert!(
          [scope, revision, material, ceiling],
          event,
@@ -394,6 +305,14 @@ defmodule Mondek.NotificationSelection do
          wait
        ) do
     {snapshot, menu} = Map.pop(menu, :snapshot)
+
+    if snapshot do
+      Repo.cached_query!("UPDATE notification_choice_scopes SET consumed=$2 WHERE id=$1", [
+        scope,
+        snapshot.watch
+      ])
+    end
+
     material_stamp = if snapshot, do: Mondek.NotificationPublication.hash(snapshot.consumed)
     control_stamp = if snapshot, do: snapshot.control
     {publication, menu} = Map.pop(menu, :publication)
@@ -422,7 +341,7 @@ defmodule Mondek.NotificationSelection do
         ]
       ).rows
 
-    if menu.alternatives == [] or revision == 4 or
+    if menu.alternatives == [] or
          not DateTime.before?(NotificationScheduler.now(), deadline),
        do: choose!(id, nil)
 
@@ -449,7 +368,7 @@ defmodule Mondek.NotificationSelection do
       [] ->
         :stale
 
-      [[scope, menu, first, deadline, ceiling, revision, prior_result, publication]] ->
+      [[scope, menu, first, deadline, ceiling, _revision, prior_result, publication]] ->
         result =
           if prior_result == "removed" or Mondek.NotificationPublication.withdrawn?(publication),
             do: "removed",
@@ -466,19 +385,9 @@ defmodule Mondek.NotificationSelection do
             else: Enum.find(menu["alternatives"], fallback, &(&1["id"] == vote))
 
         {selected, result} =
-          if NotificationOmission.capacity?(scope, selected["omissions"]),
+          if NotificationOmission.capacity?(selected["omissions"]),
             do: {selected, result},
             else: {fallback, "quota"}
-
-        preserve = revision > 0 and result in ~w(removed changed quota rescued)
-
-        {selected, fallback} =
-          if preserve do
-            kept = NotificationOmission.preserve(scope, fallback)
-            {kept, kept}
-          else
-            {selected, fallback}
-          end
 
         [[outcome, decided_at]] =
           Repo.cached_query!(
@@ -496,8 +405,8 @@ defmodule Mondek.NotificationSelection do
         if ceiling && not DateTime.before?(decided_at, ceiling),
           do: NotificationOmission.promote!(scope, decided_at)
 
-        if not preserve and (revision > 0 or outcome["omissions"] != []),
-          do: NotificationOmission.record!(scope, id, menu, outcome, first, ceiling)
+        if outcome["omissions"] != [],
+          do: NotificationOmission.record!(scope, id, menu, outcome, first)
 
         if Enum.any?(outcome["omissions"], &(&1["disposition"] in ~w(defer until_change))),
           do: NotificationOmission.refresh_ceiling!(scope)
@@ -511,8 +420,7 @@ defmodule Mondek.NotificationSelection do
           [scope, id, outcome["sends"]]
         )
 
-        # Reassessment can also settle an overdue decision in staging, before
-        # the deadline worker sees it. Wake every joined event in either case.
+        # Wake every joined event, including those settled during staging.
         NotificationOmission.wake!(scope)
         :ok
     end

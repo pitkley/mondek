@@ -3,8 +3,6 @@
 defmodule Mondek.ChoiceFixture do
   @moduledoc false
   alias Mondek.{
-    NotificationDispatch,
-    NotificationStagingWorker,
     NotificationProvider,
     NotificationQualification,
     NotificationFanout,
@@ -98,7 +96,7 @@ defmodule Mondek.ChoiceFixture do
   def additional(
         count,
         stage \\ fn event ->
-          assert {:ok, [_]} = NotificationStagingWorker.stage_choices(event, [group()], 0, 1)
+          assert {:ok, [_]} = Mondek.ChoiceSource.stage_choices(event, [group()], 0, 1)
         end
       ) do
     count |> assignments() |> fire(stage)
@@ -140,7 +138,7 @@ defmodule Mondek.ChoiceFixture do
   def dispatch(dir) do
     %{event: event} = setup_choice(dir)
     groups = [group()]
-    assert {:ok, [_]} = NotificationStagingWorker.stage_choices(event, groups, 0, 1)
+    assert {:ok, [_]} = Mondek.ChoiceSource.stage_choices(event, groups, 0, 1)
     provider(event, groups, %{{"ops", "a", "immediate"} => "page_owner"})
   end
 
@@ -176,7 +174,7 @@ defmodule Mondek.ChoiceFixture do
       end)
 
     allowed = MapSet.new([approval, :health])
-    source = NotificationDispatch.new_source()
+    source = Mondek.ChoiceSource.new_source()
 
     config = %{
       profile: profile,
@@ -190,7 +188,7 @@ defmodule Mondek.ChoiceFixture do
       timeout_ms: 2000
     }
 
-    NotificationDispatch.publish(source, config)
+    Mondek.ChoiceSource.publish(source, config)
     %{source: source, id: id, event: event, config: config}
   end
 

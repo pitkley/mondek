@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.NotificationDispatcher do
   @moduledoc """
-  Internal, explicitly started dispatch capacity. One instance per controller.
+  Supervised dispatch capacity. One instance per controller.
   PostgreSQL owns the waiting queue. Neither lane uses a staging or Oban slot.
   """
   use Supervisor
@@ -19,15 +19,16 @@ defmodule Mondek.NotificationDispatcher do
     waiting = Keyword.get(opts, :waiting, defaults().waiting)
 
     true =
-      (source == :installed or is_nil(source) or is_reference(source)) and active in 1..8 and
+      (source == :installed or is_nil(source) or match?({module, _} when is_atom(module), source)) and
+        active in 1..8 and
         waiting in 0..32
 
-    if source != :installed, do: Mondek.NotificationDispatch.recover(source)
+    if is_tuple(source), do: elem(source, 0).recover(source)
 
     Supervisor.init(
       [
-        Supervisor.child_spec({LaneSupervisor, {:omission, nil, 2, 0}}, id: :omission),
-        Supervisor.child_spec({LaneSupervisor, {:deadline, nil, 8, 0}}, id: :deadline),
+        Supervisor.child_spec({LaneSupervisor, {:omission, source, 2, 0}}, id: :omission),
+        Supervisor.child_spec({LaneSupervisor, {:deadline, source, 8, 0}}, id: :deadline),
         Supervisor.child_spec({LaneSupervisor, {:dispatch, source, active, waiting}},
           id: :dispatch
         )
@@ -72,8 +73,7 @@ defmodule Mondek.NotificationDispatcher do
     @impl true
     def init({mode, source, limit, queue}) do
       {:ok, tasks} = Task.Supervisor.start_link()
-      if mode == :dispatch and source == :installed, do: send(self(), :reload)
-      send(self(), :scan)
+      send(self(), :start)
 
       {:ok,
        %{
@@ -89,6 +89,31 @@ defmodule Mondek.NotificationDispatcher do
     end
 
     @impl true
+    def handle_info(:start, state) do
+      # Activation must be the last fallible supervisor child. Only look for
+      # restored work once the replacement has fenced the previous writer.
+      cond do
+        state.source == :installed and
+            Application.get_env(:mondek, :notification_generation) == {-1, nil} ->
+          Process.send_after(self(), :start, 20)
+
+        state.source != :installed or
+          System.get_env("MONDEK_NOTIFICATION_DECISIONS_CONFIG") not in [nil, ""] or
+            outstanding?() ->
+          if state.mode == :dispatch and state.source == :installed, do: send(self(), :reload)
+          send(self(), :scan)
+
+        true ->
+          :ok
+      end
+
+      {:noreply, state}
+    rescue
+      _ in [DBConnection.ConnectionError, Postgrex.Error] ->
+        Process.send_after(self(), :start, 500)
+        {:noreply, state}
+    end
+
     def handle_info(:reload, state) do
       # Keep private file reads and database retries off the deadline lanes.
       if Mondek.NotificationPublication.configuration() == :unavailable,
@@ -119,6 +144,13 @@ defmodule Mondek.NotificationDispatcher do
     end
 
     def handle_info({:DOWN, ref, :process, _, _}, state), do: finished(state, ref, true)
+
+    defp outstanding? do
+      Repo.cached_query!(
+        "SELECT WHERE EXISTS (SELECT FROM notification_selections WHERE outcome IS NULL) OR EXISTS (SELECT FROM notification_omissions WHERE state='waiting')",
+        []
+      ).num_rows > 0
+    end
 
     defp finished(state, ref, failed) do
       {{_, id}, running} = Map.pop!(state.running, ref)

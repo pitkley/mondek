@@ -68,6 +68,36 @@ defmodule Mondek.NotificationChoiceRevision do
         {stream <> "/" <> key, row.material_revision + expired}
       end
 
+    # Freeze only the approved local release rules. No provider file or
+    # credentials are needed to honor an omission after withdrawal.
+    watches =
+      for p <- pins,
+          field <- fields,
+          mapping = field.mappings[p["context_fingerprint"]],
+          i = contributions[p["incident_id"]],
+          uniq: true do
+        %{
+          incident: p["incident_id"],
+          stream: i.stream_id,
+          generation: i.generation,
+          schema: p["context_fingerprint"],
+          key: mapping.key,
+          revision: Map.fetch!(revisions, i.stream_id <> "/" <> mapping.key),
+          required: field.required,
+          values: mapping.values,
+          release_on: field.release_on
+        }
+      end
+
+    support_sets =
+      for {fact, level, ps} <- menu.support do
+        %{
+          fact: fact,
+          impact: level["impact_key"],
+          ids: Enum.uniq(Enum.map(ps, & &1["incident_id"]))
+        }
+      end
+
     support =
       for {fact, level, ps} <- menu.support,
           p <- ps,
@@ -112,33 +142,135 @@ defmodule Mondek.NotificationChoiceRevision do
 
     %{
       consumed: Map.merge(support, revisions),
+      watch: %{pins: ids, support: support_sets, fields: watches},
       control: NotificationPublication.hash({owner, members, restrictions, gates}),
       evidence: %{contributions: contributions, rows: rows}
     }
   end
 
-  def consume!(scope, cursor, revision) do
-    [[prior]] =
-      Repo.cached_query!("SELECT consumed FROM notification_choice_scopes WHERE id=$1", [scope]).rows
+  # A refresh can overtake staging. Remember a crossed boundary in the
+  # measurement transaction, independently of the bounded transition log.
+  def mark!(scope, %{"fields" => fields} = watch, transitions) do
+    prior = Map.get(watch, "triggered", [])
 
-    current = revision.consumed
-    # Field approval changes establish a new baseline. A disappearing
-    # contribution, unlike a removed input, is a real support change.
-    changed =
-      Enum.any?(prior || %{}, fn {key, value} ->
-        case Map.fetch(current, key) do
-          {:ok, next} -> next != value
-          :error -> match?([_, true], value)
-        end
+    {fields, triggered} =
+      Enum.map_reduce(fields, prior, fn field, hits ->
+        transitions
+        |> Map.get({field["stream"], field["key"]}, [])
+        |> Enum.sort_by(&{&1.generation, &1.material_revision})
+        |> Enum.reduce({field, hits}, fn t, {f, hits} ->
+          # Optional evidence can resume after reconfiguration only with
+          # the same approved mapping. Revision numbers restart at cutover.
+          f =
+            if not f["required"] and t.generation > f["generation"] and
+                 t.schema_fingerprint == f["schema"] and not is_nil(f["schema"]),
+               do: %{f | "generation" => t.generation, "revision" => 0},
+               else: f
+
+          if t.generation == f["generation"] and t.material_revision > f["revision"] do
+            before = f["values"][t.previous_value] || f["last_known"]
+            value = f["values"][t.value]
+            hit = (f["required"] and is_nil(value)) or [before, value] in f["release_on"]
+            # Expiry alone is harmless for optional input. Preserve the last
+            # known code across the gap for a reviewed worsening on refresh.
+            f =
+              if is_nil(value) and before,
+                do: Map.put(f, "last_known", before),
+                else: Map.delete(f, "last_known")
+
+            {%{f | "revision" => t.material_revision},
+             if(hit, do: [f["incident"] | hits], else: hits)}
+          else
+            {f, hits}
+          end
+        end)
       end)
 
-    if prior != current do
-      Repo.cached_query!("UPDATE notification_choice_scopes SET consumed=$2 WHERE id=$1", [
-        scope,
-        current
-      ])
+    if fields != watch["fields"] or Enum.any?(triggered, &(&1 not in prior)) do
+      Repo.cached_query!(
+        "UPDATE notification_choice_scopes SET consumed=$2 WHERE id=$1",
+        [scope, Map.merge(watch, %{"fields" => fields, "triggered" => Enum.uniq(triggered)})]
+      )
     end
+  end
 
-    if changed, do: cursor + 1, else: cursor
+  def mark!(_, _, _), do: :ok
+
+  # Under the native lock, drop measured recoveries before checking triggers.
+  # A later join cannot replace the last original failing supporter.
+  def release_due!(kind, episode) do
+    watches =
+      Repo.cached_query!(
+        """
+        SELECT s.id,s.consumed FROM notification_choice_scopes s
+        JOIN notification_omissions o ON o.scope_id=s.id
+        WHERE s.kind=$1 AND s.episode=$2 AND s.retired_at IS NULL
+          AND o.state='waiting' AND s.consumed ? 'pins'
+        ORDER BY s.id FOR UPDATE OF s
+        """,
+        [kind, Ecto.UUID.dump!(episode)]
+      ).rows
+
+    if watches != [] do
+      pins = for [_, w] <- watches, id <- w["pins"], uniq: true, do: %{"incident_id" => id}
+      contributions = ContextEvaluation.contributions(pins)
+
+      # A queued wake can refer to the previous condition head.
+      facts =
+        if kind == "condition" do
+          Repo.cached_query!(
+            "SELECT id::text FROM condition_facts WHERE condition_incident_id=$1 AND ended_at IS NULL",
+            [Ecto.UUID.dump!(episode)]
+          ).rows
+          |> List.flatten()
+        end
+
+      for [id, w] <- watches do
+        groups =
+          for group <- w["support"],
+              kind == "individual" or is_nil(group["impact"]) or group["fact"] in facts do
+            {group["impact"],
+             Enum.filter(group["ids"], fn pin ->
+               i = contributions[pin]
+
+               case i do
+                 %{status: "closed"} ->
+                   false
+
+                 %{retired: true} ->
+                   false
+
+                 %{status: "open"} when kind == "condition" ->
+                   is_nil(group["impact"]) or
+                     ContextEvaluation.supports?(%{"impact_key" => group["impact"]}, i)
+
+                 _ ->
+                   true
+               end
+             end)}
+          end
+
+        # Equal-effect severity facts share a single original supporter set.
+        groups =
+          Enum.group_by(groups, &elem(&1, 0), &elem(&1, 1))
+          |> Map.values()
+          |> Enum.map(&List.flatten/1)
+
+        remaining = List.flatten(groups)
+
+        lost =
+          Enum.any?(w["fields"], fn f ->
+            i = contributions[f["incident"]]
+
+            f["required"] and
+              not match?(%{status: "closed", closure_reason: "measured_recovery"}, i) and
+              (is_nil(i) or i.retired or i.status == "closed" or
+                 (f["incident"] in remaining and i.generation != f["generation"]))
+          end)
+
+        if [] in groups or lost or Enum.any?(remaining, &(&1 in (w["triggered"] || []))),
+          do: Mondek.NotificationOmission.release!(id)
+      end
+    end
   end
 end

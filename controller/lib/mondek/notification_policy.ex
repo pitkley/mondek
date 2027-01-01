@@ -67,9 +67,20 @@ defmodule Mondek.NotificationPolicy do
 
   def install(manifest, review_token, expected_revision, actor, opts \\ [])
 
-  # Offline menus have no live executor. Reject even an otherwise valid
-  # preview token before touching capacity, snapshots or endpoint bindings.
-  def install(%{"version" => 2}, _, _, _, _), do: {:error, :invalid_project}
+  def install(%{"version" => 2} = manifest, token, expected_revision, actor, opts)
+      when is_binary(token) do
+    with true <- Keyword.get(opts, :live) == true,
+         {:ok, %{valid: true, revision: ^expected_revision}, plan} <-
+           NotificationProjectPreview.prepare_install(manifest, actor),
+         true <- MapSet.size(plan.approvals) > 0,
+         :ok <- NotificationProjectPreview.verify_approval(token, plan.proof) do
+      install_project(plan.project, manifest, token, expected_revision, actor, true, plan)
+    else
+      {:ok, %{valid: true}, _} -> {:error, :stale_revision}
+      :stale -> {:error, :stale_review}
+      _ -> {:error, :invalid_project}
+    end
+  end
 
   def install(manifest, review_token, expected_revision, actor, opts)
       when is_binary(review_token) do
@@ -91,26 +102,6 @@ defmodule Mondek.NotificationPolicy do
   end
 
   def install(_, _, _, _, _), do: {:error, :stale_review}
-
-  # Internal loopback qualification only. The public apply boundary stays
-  # closed to version 2 until rollout qualification.
-  if Mix.env() == :test do
-    @doc false
-    def rehearse_install(manifest, token, actor) do
-      with {:ok, %{valid: true, revision: revision}, plan} <-
-             NotificationProjectPreview.prepare_install(manifest, actor),
-           {:ok, proof} <-
-             Phoenix.Token.verify(MondekWeb.Endpoint, "review-notification-publication-v1", token,
-               max_age: 900
-             ),
-           true <- plan.project.provider_review.loopback,
-           true <- proof == plan.proof and MapSet.size(plan.approvals) > 0 do
-        install_project(plan.project, manifest, token, revision, actor, true, plan)
-      else
-        _ -> {:error, :stale_review}
-      end
-    end
-  end
 
   defp install_project(project, manifest, review_token, expected_revision, actor, live, plan) do
     file = Application.fetch_env!(:mondek, :notification_destinations)
