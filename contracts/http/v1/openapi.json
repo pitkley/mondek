@@ -4217,6 +4217,11 @@
           "check_id": {
             "type": "string"
           },
+          "coverage_seconds": {
+            "maximum": 86400,
+            "minimum": 0,
+            "type": "integer"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -6837,6 +6842,70 @@
           "assignment_id": {
             "nullable": true,
             "type": "string"
+          },
+          "case_coverage": {
+            "additionalProperties": false,
+            "properties": {
+              "accepted_at": {
+                "format": "date-time",
+                "nullable": true,
+                "type": "string"
+              },
+              "occurrence": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "parent": {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "individual",
+                      "condition"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "id"
+                ],
+                "type": "object"
+              },
+              "receipt": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "recipient": {
+                "type": "string"
+              },
+              "until": {
+                "format": "date-time",
+                "nullable": true,
+                "type": "string"
+              },
+              "via": {
+                "enum": [
+                  "attempt",
+                  "batch"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "until",
+              "accepted_at",
+              "recipient",
+              "via",
+              "parent",
+              "occurrence",
+              "receipt"
+            ],
+            "type": "object"
           },
           "attempt_count": {
             "nullable": true,
@@ -21383,6 +21452,11 @@
                 "properties": {
                   "check_id": {
                     "type": "string"
+                  },
+                  "coverage_seconds": {
+                    "maximum": 86400,
+                    "minimum": 0,
+                    "type": "integer"
                   },
                   "enabled": {
                     "type": "boolean"

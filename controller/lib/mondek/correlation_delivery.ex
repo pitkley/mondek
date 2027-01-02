@@ -155,8 +155,11 @@ defmodule Mondek.CorrelationDelivery do
     a && a["case_id"]
   end
 
-  defp native_eligibility(o, at),
-    do: Monitoring.delivery_context_eligibility(o, Monitoring.lock_delivery_context!(o, at), at)
+  defp native_eligible?(o, at, proofs) do
+    Monitoring.delivery_context_eligibility(o, Monitoring.lock_delivery_context!(o, at), at) ==
+      :eligible and
+      is_nil(Mondek.CaseCoverage.hold(o, at, proofs))
+  end
 
   defp rows(id, original) do
     ms = CaseControls.members(id)
@@ -251,9 +254,16 @@ defmodule Mondek.CorrelationDelivery do
       true ->
         CaseControls.reconcile!(id, at)
 
-        if o.kind not in ["resolved", "flapping_recovery"] and CaseControls.data(id, at).active,
-          do: {:gated, ["case_acknowledgement"], CaseControls.latest(id).until},
-          else: maybe_batch!(o, id, at)
+        cond do
+          o.kind not in ["resolved", "flapping_recovery"] and CaseControls.data(id, at).active ->
+            {:gated, ["case_acknowledgement"], CaseControls.latest(id).until}
+
+          hold = Mondek.CaseCoverage.hold(o, at) ->
+            {:gated, ["case_coverage"], Mondek.CaseCoverage.due(hold, at)}
+
+          true ->
+            maybe_batch!(o, id, at)
+        end
     end
   end
 
@@ -298,11 +308,10 @@ defmodule Mondek.CorrelationDelivery do
     if is_nil(o.projection) and c.batching_enabled and compatible?(o) and
          Mondek.NotificationDelivery.available?(o) and
          is_nil(o.payload["flapping"]) and
-         o.kind not in ["resolved", "flapping_recovery"] and
-         native_eligibility(o, at) == :eligible do
-      eligible =
-        rows(id, o)
-        |> Enum.filter(&(native_eligibility(&1, at) == :eligible))
+         o.kind not in ["resolved", "flapping_recovery"] do
+      candidates = rows(id, o)
+      proofs = Mondek.CaseCoverage.load(candidates)
+      eligible = Enum.filter(candidates, &native_eligible?(&1, at, proofs))
 
       if length(eligible) >= 2 and Enum.any?(eligible, &(&1.id == o.id)) do
         if freeze!(c, eligible, at), do: held(at), else: :eligible
@@ -463,10 +472,12 @@ defmodule Mondek.CorrelationDelivery do
           recover_attempt!(b, at)
 
         b.status == "pending" ->
+          proofs = Mondek.CaseCoverage.load(os)
+
           valid =
             DateTime.compare(at, b.deadline) == :lt and c.revision == b.topology_revision and
               c.batching_enabled and not CaseControls.data(c.id, at).active and
-              Enum.all?(os, &(is_nil(&1.projection) and native_eligibility(&1, at) == :eligible)) and
+              Enum.all?(os, &(is_nil(&1.projection) and native_eligible?(&1, at, proofs))) and
               Enum.all?(rs, fn r ->
                 cr = Repo.get!(CorrelationCredit, r.occurrence_id)
                 r.status == "reserved" and r.epoch == cr.epoch and cr.spent < cr.limit - 1

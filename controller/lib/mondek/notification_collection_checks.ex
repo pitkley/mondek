@@ -254,6 +254,7 @@ defmodule Mondek.NotificationCollectionChecks do
     endpoints = if is_map(file), do: NotificationActivation.endpoint_identities(file), else: %{}
     {current, active} = prepared.projects[prepared.active]
     legacy = legacy_attempts(ids)
+    coverage = if map_size(memberships) == 0, do: %{}, else: Mondek.CaseCoverage.load(rows)
 
     for o <- rows do
       p = o.projection
@@ -296,6 +297,7 @@ defmodule Mondek.NotificationCollectionChecks do
         denied: denied,
         done: done,
         evidence: %{evidence | "facts" => facts},
+        coverage: coverage,
         gates: gates,
         restored: MapSet.new(),
         terminal:

@@ -116,6 +116,15 @@ defmodule MondekWeb.NotificationComponents do
     do:
       "The original notification destination is unavailable. Restore its configuration to resume delivery."
 
+  def notification_gate_summary(%{"case_coverage" => proof} = o) do
+    recipient =
+      if proof["recipient"] == "native",
+        do: o["destination_id"] || "this destination",
+        else: proof["recipient"]
+
+    "Parent notification #{proof["occurrence"]} was accepted for #{recipient}. Recheck by #{acknowledgement_time(proof["until"])}."
+  end
+
   def notification_gate_summary(occurrence) do
     gates = Enum.map_join(occurrence["gates"] || [], " and ", &humanize/1)
 

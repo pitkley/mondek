@@ -15,7 +15,7 @@ defmodule Mondek.CorrelationGroupingEvaluation do
 end
 
 defmodule Mondek.CorrelationGrouping do
-  @moduledoc "Applies approved primary dependency rules before either episode's first delivery attempt."
+  @moduledoc "Applies approved dependency rules before child delivery."
   import Ecto.Query
 
   alias Mondek.{
@@ -213,6 +213,7 @@ defmodule Mondek.CorrelationGrouping do
         do: %{
           "id" => rule.id,
           "revision" => rule.revision,
+          "coverage_seconds" => rule.coverage_seconds,
           "scope" => scope,
           "contributor" => contributor
         }
@@ -226,7 +227,15 @@ defmodule Mondek.CorrelationGrouping do
       {%{"status" => "complete", "conflicting_hints" => false}, [one]} ->
         parent = Map.take(one, ~w(id type))
         refs = [subject, parent]
-        CaseControls.lock_owners!(refs)
+
+        membership =
+          Repo.one(
+            from m in CorrelationMembership,
+              where: field(m, ^key(parent["type"])) == ^parent["id"] and is_nil(m.ended_at)
+          )
+
+        members = if membership, do: CaseControls.members(membership.case_id), else: []
+        CaseControls.lock_owners!(refs ++ Enum.map(members, &CaseControls.ref/1))
         at = at || Monitoring.now()
 
         approved? =
@@ -241,20 +250,44 @@ defmodule Mondek.CorrelationGrouping do
             end)
           end)
 
+        late = Enum.all?(rules, &is_integer(&1["coverage_seconds"]))
+
         reason =
           cond do
-            !approved? -> "unapproved_match"
-            Enum.any?(refs, &Policy.overridden?/1) -> "operator_override"
-            Enum.any?(refs, &member?/1) -> "already_grouped"
-            Enum.any?(refs, &held?(&1, at)) -> "native_hold"
-            Enum.any?(refs, &delivery_started?/1) -> "delivery_history"
-            true -> nil
+            !approved? ->
+              "unapproved_match"
+
+            Enum.any?(refs, &Policy.overridden?/1) ->
+              "operator_override"
+
+            member?(subject) ->
+              "already_grouped"
+
+            membership && (not late or not attachable?(membership, members, at)) ->
+              "already_grouped"
+
+            Enum.any?(refs, &held?(&1, at)) ->
+              "native_hold"
+
+            delivery_started?(subject) or (not late and delivery_started?(parent)) ->
+              "delivery_history"
+
+            true ->
+              nil
           end
 
         if reason do
           record(subject, "review", reason, evidence, nil, at)
         else
-          id = Correlations.create_from_rule!(subject, parent, one["label"], evidence, at)
+          coverage =
+            if late, do: Mondek.CaseCoverage.capture(subject, parent, membership, rules, at)
+
+          evidence =
+            if membership, do: Map.put(evidence, "attach_to", membership.case_id), else: evidence
+
+          id =
+            Correlations.create_from_rule!(subject, parent, one["label"], evidence, at, coverage)
+
           record(subject, "created", "unique_approved_parent", evidence, id, at)
         end
 
@@ -269,6 +302,23 @@ defmodule Mondek.CorrelationGrouping do
 
         record(subject, "review", reason, evidence, nil, at || Monitoring.now())
     end
+  end
+
+  defp attachable?(m, members, at) do
+    id = m.case_id
+
+    m.anchor and m.provenance == "deterministic_rule" and length(members) < 250 and
+      not CaseControls.data(id, at).active and
+      not Repo.exists?(
+        from b in Mondek.CorrelationBatch,
+          where: b.case_id == ^id and b.status in ["pending", "delivering"]
+      ) and
+      not Repo.exists?(
+        from d in Mondek.CorrelationDecision,
+          where:
+            d.case_id == ^id and d.provenance == "operator" and
+              d.action in ~w(attach detach merge split anchor)
+      )
   end
 
   defp key("condition"), do: :condition_incident_id

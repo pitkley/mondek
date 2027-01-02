@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 defmodule Mondek.CorrelationGroupingTest do
   use Mondek.DataCase, async: false
+  import Phoenix.ConnTest
+  import Phoenix.LiveViewTest
+  @endpoint MondekWeb.Endpoint
 
   alias Mondek.{
     CorrelationAutomationPolicy,
@@ -24,7 +27,7 @@ defmodule Mondek.CorrelationGroupingTest do
     },
     "window_seconds" => 10
   }
-  defp rule(hint \\ @hint) do
+  defp rule(hint \\ @hint, extra \\ %{}) do
     CorrelationAutomationPolicy.set_rule(
       Ecto.UUID.generate(),
       %{
@@ -35,7 +38,8 @@ defmodule Mondek.CorrelationGroupingTest do
         "revision" => 0,
         "enabled" => true,
         "reason" => "Approved dependency"
-      },
+      }
+      |> Map.merge(extra),
       at()
     )
   end
@@ -75,6 +79,362 @@ defmodule Mondek.CorrelationGroupingTest do
 
   defp run_jobs do
     Oban.drain_queue(queue: :correlations, with_recursion: true)
+  end
+
+  defp attach(name, offset, seconds \\ 60) do
+    assert {:ok, _} = rule(@hint, %{"coverage_seconds" => seconds, "check_id" => name})
+    child = open(publish(name, name, hint: true), offset)
+    assert {:ok, _} = CorrelationGrouping.evaluate(ref(child), DateTime.add(at(), offset))
+    Repo.get_by!(Occurrence, incident_id: child.id)
+  end
+
+  defp control(id, action) do
+    proposal = %{"action" => action, "note" => "Reviewed", "request_id" => Ecto.UUID.generate()}
+    assert {:ok, review} = Mondek.CaseControls.preview(id, proposal, at())
+    assert {:ok, _} = Mondek.CaseControls.apply(review["review_token"], at())
+  end
+
+  test "an uncovered sibling cannot pull held work into its exact batch" do
+    accepted_parent()
+    covered = attach("app", 0)
+    peer = attach("peer", 1, 0)
+    other = attach("other", 2, 0)
+    control(Repo.one!(CorrelationCase).id, "enable")
+    assert {:ok, {:gated, 1}} = NotificationWorker.begin_attempt(peer.id, DateTime.add(at(), 3))
+
+    assert Enum.sort(Repo.all(from r in Mondek.CorrelationReservation, select: r.occurrence_id)) ==
+             Enum.sort([peer.id, other.id])
+
+    assert {:ok, {:gated, 5}} =
+             NotificationWorker.begin_attempt(covered.id, DateTime.add(at(), 3))
+
+    late = attach("late", 4)
+    refute Correlations.membership("individual", late.incident_id)
+    assert Repo.one!(Mondek.CorrelationBatch).status == "pending"
+  end
+
+  test "a shared Condition holds its severity fact under its canonical episode" do
+    accepted_parent()
+    assert {:ok, _} = rule(@hint, %{"coverage_seconds" => 60})
+    condition = %{"namespace" => "network", "key" => "down", "label" => "Connection"}
+    child = open(publish("app", "app", condition: condition), 0)
+    subject = %{"type" => "condition", "id" => child.condition_incident_id}
+    assert {:ok, "created"} = CorrelationGrouping.evaluate(subject, at())
+
+    critical =
+      Repo.one!(
+        from o in Occurrence,
+          where:
+            o.condition_incident_id == ^child.condition_incident_id and
+              fragment("? #>> '{requested_fact,key}' = 'CRIT'", o.payload)
+      )
+
+    assert {:ok, {:gated, 5}} = NotificationWorker.begin_attempt(critical.id, at())
+
+    # PostgreSQL only permits a native replacement before the first attempt.
+    # It must inherit the original hold and deadline.
+    {:ok, next} =
+      Repo.transaction(fn ->
+        Mondek.Conditions.replace_message!(
+          critical,
+          Mondek.CaseControls.episode(subject),
+          child,
+          DateTime.add(at(), 1)
+        )
+      end)
+
+    assert next.obligation_id == critical.obligation_id
+    assert Mondek.CaseCoverage.hold(next, DateTime.add(at(), 1)).until == DateTime.add(at(), 30)
+
+    Repo.insert!(%Attempt{
+      occurrence_id: next.id,
+      status: "failed_or_ambiguous",
+      started_at: DateTime.add(at(), 1),
+      finished_at: DateTime.add(at(), 2)
+    })
+
+    refute Mondek.CaseCoverage.hold(next, DateTime.add(at(), 2))
+  end
+
+  test "subsequent children join the same anchor, respecting an operator acknowledgement" do
+    parent = accepted_parent()
+    first = attach("app", 0)
+    second = attach("second", 1)
+    id = Repo.one!(CorrelationCase).id
+    assert length(Mondek.CaseControls.members(id)) == 3
+
+    for o <- [first, second] do
+      assert Mondek.CaseCoverage.hold(o, DateTime.add(at(), 2)).parent == ref(parent)
+    end
+
+    control(id, "acknowledge")
+    third = attach("third", 3)
+    refute Correlations.membership("individual", third.incident_id)
+    assert Mondek.CaseControls.data(id, DateTime.add(at(), 3)).active
+  end
+
+  test "an exact accepted reservation can cover a later child without creating a native receipt" do
+    parent = open(publish("upstream", "up"), -60)
+    attach("app", -5)
+    id = Repo.one!(CorrelationCase).id
+    control(id, "enable")
+    o = Repo.get_by!(Occurrence, incident_id: parent.id)
+    assert {:ok, {:gated, 1}} = NotificationWorker.begin_attempt(o.id, at())
+    batch = Repo.one!(Mondek.CorrelationBatch)
+    assert {:ok, {:send, _, a, _}} = Mondek.CorrelationDelivery.begin_attempt(batch.id, at())
+
+    assert {:ok, _} =
+             Mondek.CorrelationDelivery.finish(
+               batch.id,
+               a.id,
+               {:ok, {{~c"HTTP/1.1", 204, ~c""}, [], ""}},
+               at()
+             )
+
+    child = attach("second", 1)
+
+    assert %{via: "batch", receipt: receipt} =
+             Mondek.CaseCoverage.hold(child, DateTime.add(at(), 1))
+
+    assert receipt == batch.id
+    refute Repo.exists?(Attempt)
+  end
+
+  for cause <- [:revoke, :detach, :recovery, :impact] do
+    test "coverage releases on #{cause} without replacing the child" do
+      parent = accepted_parent()
+      child = attach("app", 0)
+      assert {:ok, {:gated, 5}} = NotificationWorker.begin_attempt(child.id, at())
+
+      case unquote(cause) do
+        :revoke ->
+          [r] = CorrelationAutomationPolicy.rules()
+          proposal = Map.take(r, ~w(source_id check_id output_key hint revision reason enabled))
+          assert {:ok, updated} = CorrelationAutomationPolicy.set_rule(r["id"], proposal, at())
+          refute Map.has_key?(updated, "coverage_seconds")
+
+        :detach ->
+          proposal = %{
+            "action" => "detach",
+            "case_id" => Repo.one!(CorrelationCase).id,
+            "request_id" => Ecto.UUID.generate(),
+            "reason" => "Independent",
+            "episodes" => [Mondek.CaseControls.ref(child)]
+          }
+
+          {:ok, r} = Correlations.preview(proposal, at())
+          assert {:ok, _} = Correlations.apply(r["review_token"], at())
+          assert Repo.reload!(child).gate_revision > child.gate_revision
+
+        :recovery ->
+          Monitoring.change(parent, %{status: "closed", closed_at: at()})
+
+        :impact ->
+          Monitoring.change(Repo.get!(Incident, child.incident_id), %{
+            impacts: [%{"key" => "writes", "label" => "Writes"}]
+          })
+      end
+
+      assert {:ok, {sent, %Attempt{}}} =
+               NotificationWorker.begin_attempt(child.id, DateTime.add(at(), 5))
+
+      assert sent.obligation_id == child.obligation_id
+    end
+  end
+
+  test "older accepted evidence does not cover a changed parent" do
+    parent = accepted_parent()
+    Monitoring.change(parent, %{attention_revision: parent.attention_revision + 1})
+    child = attach("app", 0)
+    refute Mondek.CaseCoverage.hold(child, at())
+  end
+
+  test "failed delivery grants nothing" do
+    accepted_parent()
+    a = Repo.one!(Attempt)
+    Monitoring.change(a, %{status: "failed_or_ambiguous"})
+    child = attach("app", 0)
+    refute Mondek.CaseCoverage.hold(child, at())
+  end
+
+  @tag :tmp_dir
+  test "routed coverage holds only the recipient whose endpoint accepted the parent", %{
+    tmp_dir: dir
+  } do
+    alias Mondek.{NotificationPolicy, NotificationQualification, NotificationStagingWorker}
+    Mondek.NotificationFanout.configure(dir)
+    Mondek.NotificationComparisonFixture.install!()
+    up = publish("upstream", "up")
+    app = publish("app", "app")
+    manifest = NotificationPolicy.snapshot!(1).manifest
+
+    mappings =
+      for pub <- [up, app],
+          m <- Enum.filter(manifest["mappings"], &(&1["match"]["kind"] == "health")) do
+        %{
+          m
+          | "id" => m["id"] <> if(pub == up, do: "-up", else: "-app"),
+            "match" => %{
+              "kind" => "health",
+              "source_id" => "coverage-test",
+              "runner_id" => pub["installation_id"]
+            }
+        }
+      end
+
+    mappings =
+      mappings ++
+        for pub <- [up, app],
+            do: %{
+              "id" => "runner-" <> String.slice(pub["installation_id"], 0, 8),
+              "recipient" => "ops",
+              "match" => %{"kind" => "runner", "runner_id" => pub["installation_id"]}
+            }
+
+    manifest = Map.put(manifest, "mappings", mappings)
+
+    assert {:ok, %{valid: true} = preview} =
+             Mondek.NotificationProjectPreview.review(%{"manifest" => manifest})
+
+    assert {:ok, 2} =
+             NotificationPolicy.install(manifest, preview.review_token, 1, "operator", live: true)
+
+    on_exit(fn -> Mondek.NotificationTransactions.reserve(false) end)
+    assert {:ok, _} = rule(@hint, %{"coverage_seconds" => 60})
+
+    stage = fn pub ->
+      CoverageFixtures.sample(pub, "CRIT", 1, Monitoring.now())
+      [a] = CoverageFixtures.assignments(pub)
+      i = Repo.get_by!(Incident, assignment_id: a.id)
+
+      for j <-
+            Repo.all(from j in Oban.Job, where: j.worker == ^inspect(NotificationStagingWorker)) do
+        :ok = NotificationStagingWorker.perform(j)
+      end
+
+      {i, Repo.get_by!(Occurrence, incident_id: i.id, destination: "webhook:a"),
+       Repo.get_by!(Occurrence, incident_id: i.id, destination: "webhook:b")}
+    end
+
+    {_, parent, _} = stage.(up)
+    assert {:ok, {_, a, _}} = NotificationQualification.admit(parent.id)
+    assert {:ok, :ok} = NotificationQualification.finish(a.id, :accepted)
+    {i, covered, independent} = stage.(app)
+    assert {:ok, _} = CorrelationGrouping.evaluate(ref(i))
+
+    job =
+      Repo.one!(
+        from j in Oban.Job,
+          where:
+            j.worker == ^inspect(Mondek.RoutedNotificationWorker) and
+              fragment("?->>'occurrence_id' = ?", j.args, ^covered.id)
+      )
+
+    assert {:ok, {:held, 5}} = NotificationQualification.admit_routed(covered.id, job)
+    assert Repo.reload!(job).args["mondek_hold_revision"] == covered.gate_revision
+
+    assert {:ok, {:held, 5}} =
+             NotificationQualification.admit_routed(covered.id, Repo.reload!(job))
+
+    assert {:ok, %{result: :held, gates: [%{reason: "case_coverage"} | _]}} =
+             NotificationQualification.collection_check(covered.id)
+
+    for {suffix, surface} <- [{"", "#overview-panel"}, {"/full", "#notification-page"}] do
+      {:ok, view, _} = live(build_conn(), "/notifications/#{covered.id}#{suffix}")
+
+      assert has_element?(
+               view,
+               surface <> " [data-notification-body]",
+               "Parent notification #{parent.id} was accepted for ops"
+             )
+    end
+
+    refute Mondek.CaseCoverage.hold(
+             %{covered | transport_expires_at: DateTime.add(Monitoring.now(), 2)},
+             Monitoring.now()
+           )
+
+    refute Mondek.CaseCoverage.hold(
+             put_in(covered.projection["released_by"], "operator"),
+             Monitoring.now()
+           )
+
+    refute Mondek.CaseCoverage.hold(
+             put_in(covered.projection["protected"], true),
+             Monitoring.now()
+           )
+
+    refute Mondek.CaseCoverage.hold(
+             put_in(covered.projection["endpoint"], "changed"),
+             Monitoring.now()
+           )
+
+    assert {:ok, {_, %Attempt{}, _}} = NotificationQualification.admit_routed(independent.id)
+    refute Repo.get_by(Attempt, occurrence_id: covered.id)
+  end
+
+  test "a late second acceptance cannot renew an expired obligation" do
+    accepted_parent()
+    a = Repo.one!(Attempt)
+
+    Repo.insert!(%Attempt{
+      occurrence_id: a.occurrence_id,
+      status: "accepted",
+      started_at: DateTime.add(at(), -10),
+      finished_at: DateTime.add(at(), -5)
+    })
+
+    child = attach("app", 31)
+    refute Mondek.CaseCoverage.hold(child, DateTime.add(at(), 31))
+  end
+
+  test "opt-in to later grouping alone grants no hold" do
+    assert {:ok, _} = rule(@hint, %{"coverage_seconds" => 0})
+    accepted_parent()
+    child = open(publish("app", "app"), 0)
+    assert {:ok, "created"} = CorrelationGrouping.evaluate(ref(child), at())
+    o = Repo.get_by!(Occurrence, incident_id: child.id)
+    assert {:ok, {_, %Attempt{}}} = NotificationWorker.begin_attempt(o.id, at())
+  end
+
+  test "a Warning receipt cannot cover Critical severity" do
+    pub = publish("upstream", "up")
+    CoverageFixtures.sample(pub, "WARN", 1, DateTime.add(at(), -60))
+    o = Repo.one!(Occurrence)
+    time = DateTime.add(at(), -30)
+    assert {:ok, {_, a}} = NotificationWorker.begin_attempt(o.id, time)
+    Monitoring.change(a, %{status: "accepted", finished_at: time})
+    Monitoring.change(o, %{status: "delivered", delivered_at: time})
+    child = attach("app", 0)
+    refute Mondek.CaseCoverage.hold(child, at())
+  end
+
+  defp accepted_parent do
+    parent = open(publish("upstream", "up"), -60)
+    o = Repo.get_by!(Occurrence, incident_id: parent.id)
+    time = DateTime.add(at(), -30)
+    assert {:ok, {_, a}} = NotificationWorker.begin_attempt(o.id, time)
+    Monitoring.change(a, %{status: "accepted", finished_at: time})
+    Monitoring.change(o, %{status: "delivered", delivered_at: time})
+    parent
+  end
+
+  test "accepted parent holds only until the original receipt expires" do
+    assert {:ok, _} = rule(@hint, %{"coverage_seconds" => 60})
+    parent = accepted_parent()
+    child = open(publish("app", "app"), 0)
+    assert {:ok, _} = CorrelationGrouping.evaluate(ref(child), at())
+    o = Repo.get_by!(Occurrence, incident_id: child.id)
+    assert %{parent: p, until: deadline} = Mondek.CaseCoverage.hold(o, at())
+    assert p == ref(parent)
+    assert deadline == DateTime.add(at(), 30)
+    assert {:ok, {:gated, 5}} = NotificationWorker.begin_attempt(o.id, at())
+
+    assert [%{"gates" => ["case_coverage"], "case_coverage" => %{"via" => "attempt"}}] =
+             Monitoring.inspect_occurrences([o], at())
+
+    refute Repo.get_by(Attempt, occurrence_id: o.id)
+    assert {:ok, {_, %Attempt{}}} = NotificationWorker.begin_attempt(o.id, deadline)
   end
 
   test "opening a child with one approved upstream creates one case and preserves standalone delivery" do

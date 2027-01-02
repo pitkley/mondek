@@ -373,6 +373,20 @@ defmodule MondekWeb.API.WorkflowSchemas do
           obligation_id: n(S.uuid()),
           message_version: S.integer(),
           delivery_events: S.array(S.ref("NotificationEvent")),
+          case_coverage:
+            S.record(
+              %{
+                until: S.time(),
+                accepted_at: S.time(),
+                recipient: S.string(),
+                via: S.enum(~w(attempt batch)),
+                parent:
+                  S.record(%{type: S.enum(~w(individual condition)), id: S.uuid()}, [:type, :id]),
+                occurrence: S.uuid(),
+                receipt: S.uuid()
+              },
+              [:until, :accepted_at, :recipient, :via, :parent, :occurrence, :receipt]
+            ),
           destination_id: n(S.string()),
           status:
             S.enum(

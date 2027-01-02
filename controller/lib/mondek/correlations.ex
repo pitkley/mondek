@@ -23,6 +23,7 @@ defmodule Mondek.CorrelationMembership do
     field :incident_id, Ecto.UUID
     field :condition_incident_id, Ecto.UUID
     field :provenance, :string, default: "operator"
+    field :coverage, :map
     field :anchor, :boolean, default: false
     field :inserted_at, :utc_datetime_usec
     field :ended_at, :utc_datetime_usec
@@ -115,7 +116,7 @@ defmodule Mondek.Correlations do
           nil ->
             state = state!(p)
             if state_fingerprint(state) != expected, do: Repo.rollback(:review_changed)
-            id = execute!(p, state, at, actor, nil)
+            id = execute!(p, state, at, actor, nil, nil)
 
             Repo.insert!(%CorrelationReceipt{
               id: p["request_id"],
@@ -362,19 +363,26 @@ defmodule Mondek.Correlations do
   defp change(row, attrs), do: row |> Ecto.Changeset.change(attrs) |> Repo.update!()
 
   @doc false
-  def create_from_rule!(subject, parent, label, evidence, at) do
-    proposal = %{
-      "action" => "create",
-      "episodes" => [parent, subject],
-      "anchor" => parent,
-      "title" => String.slice(label, 0, 200),
-      "reason" => "One eligible upstream episode matched an approved dependency."
-    }
+  def create_from_rule!(subject, parent, label, evidence, at, coverage) do
+    proposal =
+      if id = evidence["attach_to"] do
+        %{"action" => "attach", "case_id" => id, "episodes" => [subject]}
+      else
+        %{
+          "action" => "create",
+          "episodes" => [parent, subject],
+          "anchor" => parent,
+          "title" => String.slice(label, 0, 200)
+        }
+      end
 
-    execute!(proposal, state!(proposal), at, "Mondek correlation rule", evidence)
+    proposal =
+      Map.put(proposal, "reason", "One eligible upstream episode matched an approved dependency.")
+
+    execute!(proposal, state!(proposal), at, "Mondek correlation rule", evidence, coverage)
   end
 
-  defp execute!(p, s, at, actor, rule_evidence) do
+  defp execute!(p, s, at, actor, rule_evidence, coverage) do
     destination =
       if p["action"] in ~w(create split) do
         Repo.insert!(%CorrelationCase{
@@ -387,6 +395,17 @@ defmodule Mondek.Correlations do
       end
 
     for c <- s.cases do
+      if is_nil(rule_evidence) and Enum.any?(s.memberships, & &1.coverage) do
+        Mondek.CaseControls.wake!(c.id)
+
+        Repo.update_all(
+          from(m in CorrelationMembership,
+            where: m.case_id == ^c.id and is_nil(m.ended_at) and not is_nil(m.coverage)
+          ),
+          set: [coverage: nil]
+        )
+      end
+
       Mondek.CaseControls.end!(c.id, "Topology changed", at)
       Mondek.CorrelationDelivery.release_case!(c.id)
     end
@@ -416,6 +435,7 @@ defmodule Mondek.Correlations do
     Enum.each(adding, fn r ->
       Repo.insert!(%CorrelationMembership{
         case_id: destination.id,
+        coverage: if(r != p["anchor"], do: coverage),
         provenance: if(rule_evidence, do: "deterministic_rule", else: "operator"),
         incident_id: if(r["type"] == "individual", do: r["id"]),
         condition_incident_id: if(r["type"] == "condition", do: r["id"]),
@@ -474,7 +494,12 @@ defmodule Mondek.Correlations do
             "ended_membership_ids" => Enum.map(ending, & &1.id),
             "previous_anchor" => Enum.filter(s.memberships, & &1.anchor) |> Enum.map(&ref/1)
           }
-          |> Map.merge(if(rule_evidence, do: %{"rule_evidence" => rule_evidence}, else: %{}))
+          |> Map.merge(
+            if(rule_evidence,
+              do: %{"rule_evidence" => rule_evidence},
+              else: %{}
+            )
+          )
       })
     end
 

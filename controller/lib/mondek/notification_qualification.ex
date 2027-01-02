@@ -280,10 +280,16 @@ defmodule Mondek.NotificationQualification do
         cond do
           not NotificationObligation.current?(c.row) -> :replaced
           (seconds = Mondek.NotificationEnvelope.wait(c.row, c.at)) > 0 -> {:wait, seconds}
-          true -> admission(c)
+          true -> admission(c, fn hold -> {:covered, hold} end)
         end
 
-      NotificationScheduler.routed_result(c, job, result)
+      case result do
+        {:covered, hold} ->
+          NotificationScheduler.routed_result(covered_context(c, hold), job, :held)
+
+        other ->
+          NotificationScheduler.routed_result(c, job, other)
+      end
     end)
   end
 
@@ -1893,8 +1899,29 @@ defmodule Mondek.NotificationQualification do
 
   # A hold cannot preserve an obsolete grant. Collection and direct admission
   # must decide disclosure identically, even when delivery is paused.
+  defp covered_context(c, hold) do
+    gate = %{
+      fact: c.row.projection["fact"],
+      reason: "case_coverage",
+      until: Mondek.CaseCoverage.due(hold, c.at)
+    }
+
+    %{c | gates: [gate | c.gates]}
+  end
+
   defp eligible_candidate(c) do
     case candidate(c) do
+      {:ok, p} = ok ->
+        if hold =
+             is_nil(c.row.projection["released_by"]) &&
+               Mondek.CaseCoverage.hold(
+                 %{c.row | projection: p},
+                 c.at,
+                 Map.get(c, :coverage, :load)
+               ),
+           do: {:covered, hold},
+           else: ok
+
       :held ->
         p = c.row.projection
 
@@ -1933,12 +1960,20 @@ defmodule Mondek.NotificationQualification do
     # A changed choice cannot join this frozen batch. Release just that
     # member for direct requalification, retaining the original credit.
     result = if result == :pending_choice, do: :requalify, else: result
-    %{result: result, gates: c.gates, row: o, at: c.at}
+
+    case result do
+      {:covered, hold} ->
+        %{result: :held, gates: covered_context(c, hold).gates, row: o, at: c.at}
+
+      _ ->
+        %{result: result, gates: c.gates, row: o, at: c.at}
+    end
   end
 
-  defp admission(%{row: %{collection_revision: revision}}) when not is_nil(revision), do: :busy
+  defp admission(c), do: admission(c, fn _ -> :held end)
+  defp admission(%{row: %{collection_revision: revision}}, _) when not is_nil(revision), do: :busy
 
-  defp admission(c) do
+  defp admission(c, covered) do
     o = c.row
 
     cond do
@@ -1969,6 +2004,9 @@ defmodule Mondek.NotificationQualification do
 
       true ->
         case eligible_candidate(c) do
+          {:covered, hold} ->
+            covered.(hold)
+
           :pending_choice ->
             :busy
 
