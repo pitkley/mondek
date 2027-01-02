@@ -16,8 +16,13 @@ defmodule Mondek.NotificationProviderPreview do
     if names == [] do
       project
     else
-      config = read!(names)
-      Map.put(project, :provider_review, Map.drop(config, [:url, :bearer_token]))
+      config = read!(names, groups)
+
+      Map.put(
+        project,
+        :provider_review,
+        Map.drop(config, [:url, :bearer_token, :openai_instructions])
+      )
     end
   end
 
@@ -26,20 +31,31 @@ defmodule Mondek.NotificationProviderPreview do
   @doc false
   def transport!(%{choice_groups: groups}) do
     names = for %{"provider" => name} <- groups, uniq: true, do: name
-    read!(names)
+    read!(names, groups)
   end
 
-  defp read!([name]) do
+  defp read!([name], groups) do
     path = System.fetch_env!("MONDEK_NOTIFICATION_DECISIONS_CONFIG")
     bytes = Mondek.WebhookNotification.read_private_file!(path, nil)
-    raw = Jason.decode!(bytes)
+    raw = NotificationProvider.decode_unique!(bytes)
+
+    openai = raw["url"] == Mondek.OpenAIDecisions.url()
+    keys = ~w(audiences bearer_token context id inputs reasons roles timeout_ms url)
 
     true =
       Enum.sort(Map.keys(raw)) ==
-        ~w(audiences bearer_token context id inputs reasons roles timeout_ms url)
+        Enum.sort(
+          if(openai, do: ["openai_instructions", "openai_requirements" | keys], else: keys)
+        )
+
+    if openai do
+      text = raw["openai_instructions"]
+      true = is_binary(text) and byte_size(text) <= 4096 and String.trim(text) != ""
+    end
 
     true = raw["id"] == name
-    true = raw["timeout_ms"] in 1..2000
+    limit = if openai, do: 5000, else: 2000
+    true = raw["timeout_ms"] in 1..limit
     true = Regex.match?(~r/\A[!-~]{1,2048}\z/, raw["bearer_token"])
     true = Regex.match?(~r/\A[!-~]{1,2048}\z/, raw["url"])
 
@@ -102,10 +118,22 @@ defmodule Mondek.NotificationProviderPreview do
 
     validate!(raw["inputs"], known)
 
+    profile = %{provider_id: name, roles: roles, reasons: raw["reasons"], context: context}
+
+    profile =
+      if openai do
+        rules = requirements!(raw, groups, name, context)
+        Map.put(profile, :requirements, rules)
+      else
+        profile
+      end
+
     %{
+      openai_instructions: raw["openai_instructions"],
+      protocol: if(openai, do: "openai_decisions", else: "mondek_v1"),
       url: raw["url"],
       bearer_token: raw["bearer_token"],
-      profile: %{provider_id: name, roles: roles, reasons: raw["reasons"], context: context},
+      profile: profile,
       transport_timeout_ms: raw["timeout_ms"],
       inputs: raw["inputs"],
       audiences: raw["audiences"],
@@ -115,7 +143,46 @@ defmodule Mondek.NotificationProviderPreview do
     _ -> raise ArgumentError, "Notification provider configuration unavailable or invalid"
   end
 
-  defp read!(_), do: raise(ArgumentError, "Choose one named notification provider")
+  defp read!(_, _), do: raise(ArgumentError, "Choose one named notification provider")
+
+  defp requirements!(raw, groups, name, context) do
+    rules = raw["openai_requirements"]
+    true = is_map(rules) and map_size(rules) > 0
+
+    for {id, alternatives} <- rules do
+      group = Enum.find(groups, &(&1["id"] == id and &1["provider"] == name))
+      true = is_map(alternatives) and map_size(alternatives) > 0
+
+      for {key, conditions} <- alternatives do
+        true = Enum.any?(group["alternatives"], &(&1["id"] == key))
+        true = is_map(conditions) and map_size(conditions) > 0
+
+        for {code, value} <- conditions do
+          true = code in raw["inputs"]
+
+          case code do
+            "health" ->
+              true = value in ~w(WARN CRIT)
+
+            "requested_urgency" ->
+              true = value in ~w(immediate routine)
+
+            _ ->
+              %{required: true, mappings: mappings, release_on: transitions} =
+                Map.fetch!(context, code)
+
+              values = Enum.flat_map(Map.values(mappings), &Map.values(&1.values))
+
+              true =
+                value in values and
+                  Enum.all?(values, &(&1 == value or [value, &1] in transitions))
+          end
+        end
+      end
+    end
+
+    rules
+  end
 
   defp validate!(list, known) do
     true = is_list(list) and "menu" in list and Enum.uniq(list) == list and list -- known == []
@@ -168,12 +235,21 @@ defmodule Mondek.NotificationProviderPreview do
           }
         end
 
+      requirements = get_in(config.profile, [:requirements, group.id]) || %{}
+
+      available =
+        Enum.any?(requirements, fn {_, condition} -> Map.keys(condition) -- inputs == [] end)
+
+      blocked = config.protocol == "openai_decisions" and not available
+
       Map.put(group, :provider, %{
+        requirements: requirements,
         id: config.profile.provider_id,
         transport_timeout_ms: config.transport_timeout_ms,
-        max_decision_ms: 2000,
+        protocol: config.protocol,
+        max_decision_ms: max(2000, config.transport_timeout_ms),
         status:
-          if(Enum.any?(context, &(&1.required and not (&1.approved and &1.complete))),
+          if(blocked or Enum.any?(context, &(&1.required and not (&1.approved and &1.complete))),
             do: "fallback_required_input",
             else: "conditional"
           ),

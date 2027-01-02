@@ -15634,11 +15634,22 @@
                                       },
                                       "type": "array"
                                     },
+                                    "protocol": {
+                                      "enum": [
+                                        "mondek_v1",
+                                        "openai_decisions"
+                                      ],
+                                      "type": "string"
+                                    },
                                     "reasons": {
                                       "items": {
                                         "type": "string"
                                       },
                                       "type": "array"
+                                    },
+                                    "requirements": {
+                                      "additionalProperties": true,
+                                      "type": "object"
                                     },
                                     "status": {
                                       "enum": [

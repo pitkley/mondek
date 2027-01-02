@@ -122,6 +122,61 @@ defmodule Mondek.NotificationProviderTest do
       "reason" => "redundancy_available"
     }
 
+  test "only alternatives matching reviewed projected facts receive reply handles", ctx do
+    rules = %{
+      "restore" => %{
+        "wait" => %{"health" => "CRIT", "restore_point" => "verified"},
+        "email" => %{"health" => "WARN"}
+      }
+    }
+
+    profile = Map.put(ctx.profile, :requirements, rules)
+    assert {:fallback, :not_permitted} = prepare(%{ctx | profile: profile})
+    ctx = %{ctx | profile: profile, permissions: permissions(ctx.menu, profile)}
+    assert {:ok, bytes, binding} = prepare(ctx)
+    req = Jason.decode!(bytes)
+    assert [_, %{"send" => [], "omit" => [%{"until" => until}]}] = req["outcomes"]
+    assert String.ends_with?(until, "Z")
+    assert map_size(binding.choices) == 2
+    {_, adapter} = Mondek.OpenAIDecisions.prepare(bytes, "Choose only from offered actions")
+
+    out_of_range =
+      Jason.encode!(%{
+        model: "gpt-6-luna",
+        answers: [
+          %{type: "choice", name: "action", choice: "option_2"},
+          %{type: "choice", name: "reason", choice: "urgent"}
+        ]
+      })
+
+    assert :error = Mondek.OpenAIDecisions.translate(out_of_range, adapter)
+    [{fact, info, [a, b]}] = ctx.menu.support
+    mixed = put_in(ctx.menu.support, [{fact, info, [a, Map.put(b, "severity", "WARN")]}])
+    mixed = put_in(mixed.evidence.contributions[b["incident_id"]].health, "WARN")
+    assert {:fallback, :not_permitted} = prepare(mixed)
+
+    assert {:ok, votes, _, _} =
+             NotificationProvider.reply(binding, Jason.encode!(response(req)), @now)
+
+    assert votes[ctx.menu.key] == "wait"
+    invalid = Map.put(response(req), "choice", "email")
+
+    assert {:fallback, :invalid_reply} =
+             NotificationProvider.reply(binding, Jason.encode!(invalid), @now)
+
+    denied = update_in(ctx.permissions.audiences["backup"], &MapSet.delete(&1, :health))
+    assert {:fallback, :ineligible} = prepare(denied)
+    merged = Map.put(ctx.menu, :group_ids, ["restore", "alias"])
+
+    assert {:fallback, :ineligible} =
+             prepare(%{ctx | menu: merged, permissions: permissions(merged, profile)})
+
+    changed = put_in(ctx.profile.requirements["restore"]["wait"]["health"], "WARN")
+
+    assert {:fallback, :ineligible} =
+             prepare(%{changed | permissions: permissions(ctx.menu, changed.profile)})
+  end
+
   test "real choice menu emits only reviewed codes and binds one random outcome", ctx do
     assert {:ok, bytes, binding} = prepare(ctx)
     req = Jason.decode!(bytes)

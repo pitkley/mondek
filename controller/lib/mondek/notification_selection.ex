@@ -47,7 +47,7 @@ defmodule Mondek.NotificationSelection do
   end
 
   def reserve!(set, menu, partition, material, controls, eligible, wait_ms, complete \\ true)
-      when material >= 0 and wait_ms in 1..2000 do
+      when material >= 0 and wait_ms in 1..5000 do
     # Serialize creation with provider withdrawal.
     true = Repo.in_transaction?()
     Repo.cached_query!("SELECT pg_advisory_xact_lock_shared(774032)", [])

@@ -128,6 +128,35 @@ defmodule Mondek.NotificationPublicationTest do
     assert NotificationPublication.active() == nil
   end
 
+  test "an installed OpenAI policy reserves the reviewed five seconds from eligibility", c do
+    config =
+      File.read!(c.path)
+      |> Jason.decode!()
+      |> Map.merge(%{
+        "url" => Mondek.OpenAIDecisions.url(),
+        "timeout_ms" => 5000,
+        "openai_requirements" => %{"group" => %{"silent" => %{"health" => "WARN"}}},
+        "openai_instructions" => "Use ordinary fallback."
+      })
+
+    File.write!(c.path, Jason.encode!(config))
+    assert {:ok, 2} = apply_review(c)
+    assert :ok = NotificationPublication.restore()
+    assert {:ok, %{timeout_ms: 5000}} = NotificationPublication.configuration()
+    stage()
+
+    assert [[true]] =
+             rows(
+               "SELECT deadline = eligible + interval '5 seconds' FROM notification_selections"
+             )
+
+    [[id]] = rows("SELECT id FROM notification_selections")
+    NotificationDispatch.run(id, :installed)
+
+    assert [["fallback", "ineligible", nil, nil]] =
+             rows("SELECT outcome,result,request_id,started_at FROM notification_selections")
+  end
+
   test "a reviewed installed choice survives dispatcher restart and reaches only its approved loopback provider",
        c do
     preview = api("preview", %{manifest: c.manifest}, 200)

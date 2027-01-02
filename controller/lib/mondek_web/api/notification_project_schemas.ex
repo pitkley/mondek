@@ -144,6 +144,8 @@ defmodule MondekWeb.API.NotificationProjectSchemas do
 
     S.record(%{
       id: S.string(),
+      requirements: S.object(),
+      protocol: S.enum(~w(mondek_v1 openai_decisions)),
       transport_timeout_ms: S.integer(),
       max_decision_ms: S.integer(),
       status: S.enum(~w(fallback_required_input conditional)),
