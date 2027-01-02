@@ -44,6 +44,7 @@ defmodule Mondek.NotificationDispatch do
               nil,
               cond do
                 obsolete -> "removed"
+                failure == {:fallback, :ineligible} -> "ineligible"
                 failure == {:ok, :changed} -> "changed"
                 true -> "unavailable"
               end
@@ -255,28 +256,36 @@ defmodule Mondek.NotificationDispatch do
     end
   end
 
+  defp post(%{openai_instructions: instructions} = config, _, body, timeout, permit)
+       when is_binary(instructions),
+       do: Mondek.OpenAIDecisions.post(config, body, timeout, permit)
+
+  defp post(config, id, body, timeout, permit),
+    do:
+      Mondek.CorrelationDecisionHTTP.post(
+        URI.new!(config.url),
+        config.bearer_token,
+        id,
+        body,
+        timeout,
+        1024,
+        permit
+      )
+
   defp request(id, source, config, snapshot, body, binding, expires) do
     remaining = min(config.timeout_ms, expires - System.monotonic_time(:millisecond))
 
     with true <- remaining > 0,
          {:ok, ^config} <- configuration(source),
          {:ok, bytes} <-
-           Mondek.CorrelationDecisionHTTP.post(
-             URI.new!(config.url),
-             config.bearer_token,
-             binding.id,
-             body,
-             remaining,
-             1024,
-             fn ->
-               locked(id, fn c, d ->
-                 d.request_id == binding.id and
-                   snapshot(c, d, config) == %{snapshot | deadline: binding.deadline} and
-                   configuration(source) == {:ok, config} and
-                   DateTime.before?(NotificationScheduler.now(), d.deadline)
-               end) == {:ok, true} and configuration(source) == {:ok, config}
-             end
-           ),
+           post(config, binding.id, body, remaining, fn ->
+             locked(id, fn c, d ->
+               d.request_id == binding.id and
+                 snapshot(c, d, config) == %{snapshot | deadline: binding.deadline} and
+                 configuration(source) == {:ok, config} and
+                 DateTime.before?(NotificationScheduler.now(), d.deadline)
+             end) == {:ok, true} and configuration(source) == {:ok, config}
+           end),
          {:ok, ^config} <- configuration(source),
          {:ok, votes, reason, _} <-
            NotificationProvider.reply(binding, bytes, NotificationScheduler.now()) do

@@ -131,7 +131,7 @@ Add `"provider": "advisor"` to the example’s `restore` group to see what the p
 }
 ```
 
-Check each decision’s `provider` summary. Both audiences allow the menu and health here, so requested urgency stays private. Compare the role-based outcomes with the local fallback and alternatives. A numeric omission end is seconds from first eligibility. `material_change` means silence until a qualifying release. `replaced` permanently substitutes another send for this page. The transport timeout is within the two-second decision window, which includes queueing. Neither time bounds delivery to a receiver. Review is hypothetical and grants no permission to transmit a menu.
+Check each decision’s `provider` summary. Both audiences allow the menu and health here, so requested urgency stays private. Compare the role-based outcomes with the local fallback and alternatives. A numeric omission end is seconds from first eligibility. `material_change` means silence until a qualifying release. `replaced` permanently substitutes another send for this page. The Mondek v1 transport timeout fits within a two-second decision window including queueing. Neither time bounds delivery to a receiver. Review is hypothetical and grants no permission to transmit a menu.
 
 For optional coarse evidence, add the coarse code to the relevant input lists and define it in `context`. Each field has a boolean `required` and a `mappings` object keyed by admitted schema fingerprint. A mapping specifies a source `key` and a `values` object translating local codes to allowed coarse values. Review shows whether the mapping covers all values without revealing source labels. A required field without approval or a matching mapping forces fallback. Conditional decisions still require current, unambiguous evidence at execution. Unknown optional fields are omitted.
 
@@ -140,3 +140,43 @@ For a context field, optional `release_on` lists directed pairs of mapped codes 
 The top-level `delegation` section shows reference dispatcher limits, transaction capacity, omission quotas, current diagnostics and removal behavior. The preview token binds the private file contents, admitted and desired schemas, restrictions, capacity and inventory across pages. Changing the file requires a fresh preview, even for credential rotation. No file is read for an unnamed proposal.
 
 Inventory preview shows hypothetical scenarios separately. The [offline comparison](NOTIFICATION-COMPARISON.md#offline-choice-partitions) also handles simultaneous facts from one failure episode. Neither path contacts a provider or executes a timed replay.
+
+### Use OpenAI Decisions
+
+For the [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions), keep the private provider file above and set these fields in it. Use a project key restricted to Decisions and `gpt-6-luna` where available. Never put the key in the manifest or instructions.
+
+```json
+{
+  "url": "https://api.openai.com/v1/decisions",
+  "bearer_token": "replace-me",
+  "timeout_ms": 5000,
+  "openai_requirements": {"restore": {"email": {"health": "CRIT"}}},
+  "openai_instructions": "For CRIT send email_backup instead of page_owner. Otherwise use the ordinary fallback."
+}
+```
+
+The URL must match exactly. Only that URL accepts and requires `openai_instructions` (nonblank, up to 4096 UTF-8 bytes). Review the requirements and verify the instructions privately before applying. Preview shows `protocol: openai_decisions` and the time limits. Changing any private file bytes requires a new review. Withdrawing the provider stops new calls. Reverting to an older controller without this adapter requires withdrawing first and reviewing a compatible configuration.
+
+The private file must include a nonempty `openai_requirements` map. Its keys are choice group IDs, then alternative IDs, then approved input names. All listed facts for an alternative must be present and equal to the configured values. Mondek evaluates each alternative independently. For example, a backup policy with explicit maintenance and stability evidence can use the following requirements in place of the smaller example above.
+
+```json
+{
+  "openai_requirements": {
+    "restore": {
+      "email": {"health": "CRIT", "restore_point": "verified", "maintenance": "none", "stability": "stable"},
+      "wait": {"health": "CRIT", "maintenance": "none", "stability": "flapping"},
+      "silent": {"health": "CRIT", "maintenance": "expected_reboot"}
+    }
+  }
+}
+```
+
+Add each input to the provider and audience grants. Every context input used in a requirement needs a complete source mapping with `required: true`. Include a `release_on` pair from each permitted value to every different mapped value, with matching declared source transitions. For example, map `restore_point` with `[["verified", "unavailable"]]`. When both maintenance states are used, declare both directions. Required context applies across the provider, so a group missing even one required field falls back. A permanent replacement remains final after selection.
+
+Preview shows the full project menu under `outcomes` and the local conditions under `requirements`. Unlisted alternatives are never offered. The ordinary fallback remains available. When no alternative qualifies Mondek keeps the fallback without a request. Ambiguous merged groups and mixed eligible WARN and CRIT health with approved health input also fall back. These checks govern new decisions. Existing omissions retain their reviewed lifetime and release rules. Keep mandatory pages on independent direct routes. In particular, the example protects new WARN decisions by requiring CRIT for every alternative. An instruction alone cannot guarantee that behavior.
+
+Every authorized call sends those instructions to OpenAI, including for restricted audiences. Keep all secrets, identifying details and audience-specific information out of them. The adapter sends the approved facts as `facts` and fallback role codes as `default_send`, describes the permitted actions using roles and omission ends, and offers abstention. When several reasons are allowed it asks a second choice question in the same request. With one reason Mondek assigns that code locally. These codes are labels, not proof of the model's reasoning. Request IDs and handles stay local. Mondek maps the response on that connection back to the original menu and rechecks authorization and time. A refusal, invalid selection, oversized response (over 16 KiB), HTTP error including 429 or expired deadline releases the ordinary fallback without retry.
+
+An OpenAI timeout above 2000 ms also extends the total window from first eligibility up to 5000 ms, including queueing. Earlier omission ends still win. A longer wait can delay a fallback page and occupy one of eight provider slots longer, raising the chance of saturation fallback. Direct routes do not wait for this call.
+
+Only request distinctions the evidence can support. For example, an expected reboot and an unstable result can have identical health and backup evidence. To distinguish them, map fresh source context to `maintenance` (`expected_reboot` or `none`) and `stability` (`flapping` or `stable`). These are explicit source observations. The adapter never infers them from controller maintenance schedules or incident history. Grant each field for the provider and all relevant audiences. Require the fields when missing evidence would make suppression unsafe. Review transitions that should release a held page.

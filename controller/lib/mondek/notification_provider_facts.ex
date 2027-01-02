@@ -8,6 +8,8 @@ defmodule Mondek.NotificationProviderFacts do
     "restore_point" => ~w(verified unavailable),
     "replacement" => ~w(progressing stalled failed complete),
     "redundancy" => ~w(available degraded unavailable),
+    "maintenance" => ~w(expected_reboot none),
+    "stability" => ~w(flapping stable),
     "capacity" => ~w(ample limited low exhausted)
   }
 
@@ -46,7 +48,7 @@ defmodule Mondek.NotificationProviderFacts do
     end)
   end
 
-  def project!(menu, fields, allowed, evidence, deadline) do
+  def project!(menu, fields, allowed, evidence, deadline, uniform_health \\ false) do
     {{_, kind, _, _}, _, _} = menu.key
 
     support =
@@ -72,6 +74,9 @@ defmodule Mondek.NotificationProviderFacts do
 
     facts =
       if :health in allowed do
+        if uniform_health and length(Enum.uniq(levels)) != 1,
+          do: raise(ArgumentError, "Mixed health")
+
         level =
           cond do
             "CRIT" in levels -> "CRIT"

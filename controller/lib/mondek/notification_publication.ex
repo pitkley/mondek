@@ -224,7 +224,8 @@ defmodule Mondek.NotificationPublication do
 
     case configuration() do
       {:ok, %{revision: ^revision} = config} ->
-        {groups, config, 0, 2000, Ecto.UUID.dump!(config.version)}
+        {groups, config, 0, max(2000, config.transport_timeout_ms),
+         Ecto.UUID.dump!(config.version)}
 
       _ ->
         nil

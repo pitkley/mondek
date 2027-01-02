@@ -89,13 +89,19 @@ defmodule Mondek.NotificationProvider do
     descriptor =
       {profile.provider_id, generation, menu.group_ids, roles, outcomes, reasons, profile.context}
 
+    descriptor =
+      if Map.has_key?(profile, :requirements),
+        do:
+          {descriptor, Enum.map(options, & &1.id), Map.take(profile.requirements, menu.group_ids)},
+        else: descriptor
+
     stamp = :crypto.hash(:sha256, :erlang.term_to_binary(descriptor, [:deterministic]))
     %{permission: {:menu, stamp}, outcomes: outcomes, audiences: audiences, reasons: reasons}
   end
 
   @doc "Return encoded JSON and a separate local binding. Use the same absolute omission ends at disclosure and commit."
   def prepare(menu, profile, permissions, evidence, now, deadline, opts \\ []) do
-    require_valid(DateTime.diff(deadline, now, :microsecond) in 1..2_000_000)
+    require_valid(DateTime.diff(deadline, now, :microsecond) in 1..5_000_000)
     eligible = Keyword.get(opts, :eligible, now)
 
     until_at = fn seconds ->
@@ -128,13 +134,39 @@ defmodule Mondek.NotificationProvider do
       end)
 
     require_valid(DateTime.before?(now, deadline))
-    facts = NotificationProviderFacts.project!(menu, profile.context, allowed, evidence, deadline)
+
+    facts =
+      NotificationProviderFacts.project!(
+        menu,
+        profile.context,
+        allowed,
+        evidence,
+        deadline,
+        Map.has_key?(profile, :requirements)
+      )
+
     id = Ecto.UUID.generate()
     choices = ["fallback" | Enum.map(menu.alternatives, & &1.id)]
+
+    {choices, offered} =
+      eligible_options(profile, menu.group_ids, facts, Enum.zip(choices, review.outcomes))
+      |> Enum.unzip()
+
+    if length(choices) == 1 do
+      {:fallback, :ineligible}
+    else
+      encode(id, menu.key, facts, deadline, review.reasons, choices, offered, until_at)
+    end
+  rescue
+    _ in [ArgumentError, BadMapError, KeyError, FunctionClauseError, MatchError] ->
+      {:fallback, :not_permitted}
+  end
+
+  defp encode(id, key, facts, deadline, reasons, choices, offered, until_at) do
     handles = Enum.map(choices, fn _ -> Ecto.UUID.generate() end)
 
     outcomes =
-      Enum.zip_with(review.outcomes, handles, fn outcome, handle ->
+      Enum.zip_with(offered, handles, fn outcome, handle ->
         omit =
           Enum.map(outcome.omit, fn o ->
             until =
@@ -159,25 +191,34 @@ defmodule Mondek.NotificationProvider do
         facts: facts,
         fallback: hd(handles),
         outcomes: outcomes,
-        reason_codes: review.reasons
+        reason_codes: reasons
       })
 
     require_valid(byte_size(body) <= @max_request)
 
     binding = %{
       id: id,
-      key: menu.key,
+      key: key,
       deadline: deadline,
       choices:
         Map.new(Enum.zip(outcomes, choices), fn {o, choice} -> {o.handle, {choice, o.omit}} end),
-      reasons: review.reasons
+      reasons: reasons
     }
 
     {:ok, body, binding}
-  rescue
-    _ in [ArgumentError, BadMapError, KeyError, FunctionClauseError, MatchError] ->
-      {:fallback, :not_permitted}
   end
+
+  @doc false
+  def decode_unique!(bytes), do: Jason.decode!(bytes, objects: :ordered_objects) |> unique!()
+
+  defp unique!(%Jason.OrderedObject{values: pairs}) do
+    map = Map.new(pairs, fn {k, v} -> {k, unique!(v)} end)
+    true = map_size(map) == length(pairs)
+    map
+  end
+
+  defp unique!(list) when is_list(list), do: Enum.map(list, &unique!/1)
+  defp unique!(value), do: value
 
   @doc "Only accept one exact, timely reply. Never include untrusted bytes in errors."
   def reply(binding, bytes, now) when is_binary(bytes) and byte_size(bytes) <= @max_reply do
@@ -202,6 +243,22 @@ defmodule Mondek.NotificationProvider do
   end
 
   def reply(_, _, _), do: {:fallback, :invalid_reply}
+
+  @doc false
+  def eligible_options(%{requirements: rules}, [group], facts, [fallback | alternatives]) do
+    allowed =
+      Enum.filter(alternatives, fn {id, _} ->
+        conditions = get_in(rules, [group, id])
+
+        is_map(conditions) and map_size(conditions) > 0 and
+          Enum.all?(conditions, fn {k, v} -> Map.fetch(facts, k) == {:ok, v} end)
+      end)
+
+    [fallback | allowed]
+  end
+
+  def eligible_options(%{requirements: _}, _, _, [fallback | _]), do: [fallback]
+  def eligible_options(_, _, _, options), do: options
 
   defp require_valid(true), do: :ok
   defp require_valid(false), do: raise(ArgumentError, "Unapproved notification projection")

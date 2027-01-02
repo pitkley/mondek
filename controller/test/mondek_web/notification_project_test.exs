@@ -184,6 +184,85 @@ defmodule MondekWeb.NotificationProjectTest do
              "outcomes" => [%{"send" => ["page_owner"]} | _]
            } = group["provider"]
 
+    openai =
+      Map.merge(config, %{
+        url: Mondek.OpenAIDecisions.url(),
+        timeout_ms: 5000,
+        openai_requirements: %{"response" => %{"notify-backup" => %{"health" => "CRIT"}}},
+        openai_instructions: "private-instructions"
+      })
+
+    duplicate =
+      String.replace(
+        Jason.encode!(openai),
+        ~s("health":"CRIT"),
+        ~s("health":"WARN","health":"CRIT")
+      )
+
+    File.write!(path, duplicate)
+    request(project, %{}, 422)
+
+    missing_release =
+      put_in(
+        %{openai | openai_requirements: %{"response" => %{"wait" => %{"capacity" => "low"}}}},
+        [
+          :context,
+          :capacity,
+          :mappings,
+          Mondek.ContextEvidence.fingerprint(schema),
+          :values,
+          "other"
+        ],
+        "ample"
+      )
+
+    transitions = put_in(missing_release, [:context, :capacity, :release_on], [["low", "ample"]])
+    File.write!(path, Jason.encode!(transitions))
+    request(project)
+
+    for bad <- [
+          missing_release,
+          %{config | timeout_ms: 2001},
+          Map.delete(openai, :openai_instructions),
+          Map.delete(openai, :openai_requirements),
+          %{openai | openai_requirements: %{"response" => %{"unknown" => %{"health" => "WARN"}}}},
+          %{openai | openai_requirements: %{"response" => %{"wait" => %{}}}},
+          put_in(
+            %{openai | openai_requirements: %{"response" => %{"wait" => %{"capacity" => "low"}}}},
+            [:context, :capacity, :required],
+            false
+          ),
+          %{openai | url: config.url, timeout_ms: 1500},
+          %{openai | timeout_ms: 5001},
+          %{openai | openai_instructions: " "}
+        ] do
+      File.write!(path, Jason.encode!(bad))
+      request(project, %{}, 422)
+    end
+
+    File.write!(path, Jason.encode!(openai))
+    reviewed = request(project)
+    refute Jason.encode!(reviewed) =~ "private-instructions"
+
+    assert Enum.any?(reviewed["rows"], fn r ->
+             Enum.any?(
+               r["choice_groups"] || [],
+               &match?(
+                 %{
+                   "provider" => %{
+                     "requirements" => %{"notify-backup" => %{"health" => "CRIT"}},
+                     "protocol" => "openai_decisions",
+                     "max_decision_ms" => 5000
+                   }
+                 },
+                 &1
+               )
+             )
+           end)
+
+    File.write!(path, Jason.encode!(%{openai | openai_instructions: "changed"}))
+    request(project, %{"review_token" => reviewed["review_token"]}, 409)
+    File.write!(path, Jason.encode!(config))
     token = %{"review_token" => preview["review_token"]}
     reserved = Mondek.NotificationTransactions.status().reserved
 
