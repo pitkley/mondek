@@ -65,14 +65,14 @@ defmodule MondekWeb.PreviewMaintenanceSummary do
           </td>
         </tr>
       </PreviewDetail.facts>
-      <p :if={Enum.any?(@windows, & &1["series_id"])} class="preview-caption">
+      <p :if={Enum.any?(@windows, & &1["series_id"])} class="preview-caption preview-detail-note">
         Repeating series show their active windows, or their next upcoming window. Open the series for all dates.
       </p>
-      <div class="preview-recorded-actions">
+      <div class="preview-recorded-actions preview-maintenance-actions">
         <.link :if={!@retired} navigate={@schedule_path}>Schedule maintenance</.link>
         <.link navigate={@history_path}>View maintenance history</.link>
       </div>
-      <p class="preview-caption">
+      <p class="preview-caption preview-detail-note">
         Maintenance holds notifications within its reviewed scope. Checks continue running, and recovery notifications can still be delivered.
       </p>
     </PreviewDetail.card>

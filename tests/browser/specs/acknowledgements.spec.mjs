@@ -44,6 +44,20 @@ async function acknowledgementFits(page) {
   expect(layout.submitHeight).toBeLessThanOrEqual(88);
 }
 
+async function alignedCardText(card, selector) {
+  const offsets = await card.evaluate((section, selector) => {
+    const textLeft = element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return range.getBoundingClientRect().left;
+    };
+    const left = textLeft(section.querySelector('.preview-section-heading'));
+    return [...section.querySelectorAll(selector)].map(p => Math.abs(textLeft(p) - left));
+  }, selector);
+  expect(offsets.length).toBeGreaterThan(0);
+  for (const offset of offsets) expect(offset).toBeLessThanOrEqual(1);
+}
+
 test('acknowledgements retain reviewed drafts, long deadlines and original held deliveries',async({page,request},testInfo)=>{
   const errors=[];
   page.on('pageerror',error=>errors.push(error.message));
@@ -64,6 +78,21 @@ test('acknowledgements retain reviewed drafts, long deadlines and original held 
   await checkpoint(overview,testInfo,'overview-unacknowledged-result-desktop');
   await overview.locator(`#open-result-${result.id}`).click();
   await expect(overview.locator('#overview-panel')).toBeVisible();
+  const desktop = overview.viewportSize();
+  await overview.setViewportSize({width:320,height:844});
+  const summary = overview.locator('#overview-panel #result-maintenance');
+  await alignedCardText(summary, ':scope > p');
+  const actions = summary.locator('.preview-recorded-actions a');
+  await expect(actions).toHaveCount(2);
+  const [schedule, history] = await actions.evaluateAll(links => links.map(link => {
+    const range = document.createRange();
+    range.selectNodeContents(link);
+    const {top, bottom} = link.getBoundingClientRect();
+    return {top, bottom, lines: range.getClientRects().length};
+  }));
+  expect([schedule.lines, history.lines]).toEqual([1, 1]);
+  expect(history.top).toBeGreaterThan(schedule.bottom);
+  await overview.setViewportSize(desktop);
   await overview.locator('#overview-panel [data-overview-close]').click();
   await expect(overview).toHaveURL(url=>url.pathname==='/');
   await listing.goto('/incidents');
@@ -72,6 +101,8 @@ test('acknowledgements retain reviewed drafts, long deadlines and original held 
   await expect(listing.locator('script[src]')).toHaveAttribute('src',/\/assets\/preview-[a-f0-9]+\.js\?vsn=d$/);
   await page.goto(`/incidents/health/${incident.id}/full`);
   await connected(page);
+  await alignedCardText(page.locator('#provider-decisions'), 'p');
+  await alignedCardText(page.locator('#secondary-links'), 'p');
   await expect(form(page).locator('input[name=mode][value=until_incident_ends]')).toBeChecked();
   await keyboardFill(page,form(page).locator('textarea[name=note]'),'Investigating until the incident ends');
   await acknowledgementFits(page);

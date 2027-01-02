@@ -19,13 +19,15 @@ defmodule MondekWeb.RelationshipDetail do
       id={@id_prefix <> "secondary-links"}
       title="Secondary relationships"
     >
-      <p>These links record hypotheses about related incidents.</p>
-      <p :if={@listing["subject"]["id"] != @incident_id}>
-        These relationships apply to the <.link patch={
-          @incident_path.(@listing["subject"]["id"], false)
-        }>containing Condition</.link>.
-      </p>
-      <p :if={@message} role="status">{@message}</p>
+      <div class="preview-incident-evidence">
+        <p>These links record hypotheses about related incidents.</p>
+        <p :if={@listing["subject"]["id"] != @incident_id}>
+          These relationships apply to the <.link patch={
+            @incident_path.(@listing["subject"]["id"], false)
+          }>containing Condition</.link>.
+        </p>
+        <p :if={@message} role="status">{@message}</p>
+      </div>
       <div :if={@review} class="preview-incident-evidence">
         <strong>Review {if @review["proposal"]["action"] == "add", do: "addition", else: "removal"}</strong>
         <p>
@@ -50,7 +52,7 @@ defmodule MondekWeb.RelationshipDetail do
           phx-value-entity={@entity}
         >Cancel review</button>
       </div>
-      <div :for={candidate <- @candidates} :if={!@review}>
+      <div :for={candidate <- @candidates} :if={!@review} class="preview-incident-evidence">
         <details
           :for={
             dimension <-
@@ -71,7 +73,7 @@ defmodule MondekWeb.RelationshipDetail do
           </form>
         </details>
       </div>
-      <p :if={@listing["total"] == 0}>No recorded links.</p>
+      <p :if={@listing["total"] == 0} class="preview-empty">No recorded links.</p>
       <article :for={link <- @listing["items"]} class="preview-incident-evidence">
         <strong>{link["dimension"]} · {String.replace(link["status"], "_", " ")}</strong>
         <p :for={key <- ["subject", "target"]}>
