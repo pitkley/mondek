@@ -11,31 +11,33 @@ defmodule MondekWeb.ProviderDecisionDetail do
       level={if @full_page, do: 2, else: 3}
       title="Provider decisions"
     >
-      <p :if={!@listing["provider"]}>No advisory provider is available.</p>
-      <p :if={@listing["provider"]}>
-        Advisory provider · {@listing["provider"]["id"]} · {@listing["provider"]["destination"]}
-      </p>
-      <p :if={@listing["subject"]["id"] != @incident_id}>
-        Decisions apply to the <.link patch={@incident_path.(@listing["subject"]["id"], false)}>containing Condition</.link>.
-      </p>
-      <div :if={
-        @listing["requestable"] && !Enum.any?(@listing["items"], &(&1["status"] == "pending"))
-      }>
-        <p>
-          Send candidate handles and search status<span :if={@listing["provider"]["evidence"] != []}> with {Enum.join(
-            @listing["provider"]["evidence"],
-            ", "
-          )}</span> to this provider. Grouping requires a separate operator review.
+      <div class="preview-incident-evidence">
+        <p :if={!@listing["provider"]}>No advisory provider is available.</p>
+        <p :if={@listing["provider"]}>
+          Advisory provider · {@listing["provider"]["id"]} · {@listing["provider"]["destination"]}
         </p>
-        <button
-          type="button"
-          phx-click="request_provider_decision"
-          phx-target={@target}
-          phx-value-entity={@entity}
-          phx-value-request={@request_id}
-        >Request provider decision</button>
+        <p :if={@listing["subject"]["id"] != @incident_id}>
+          Decisions apply to the <.link patch={@incident_path.(@listing["subject"]["id"], false)}>containing Condition</.link>.
+        </p>
+        <div :if={
+          @listing["requestable"] && !Enum.any?(@listing["items"], &(&1["status"] == "pending"))
+        }>
+          <p>
+            Send candidate handles and search status<span :if={@listing["provider"]["evidence"] != []}> with {Enum.join(
+              @listing["provider"]["evidence"],
+              ", "
+            )}</span> to this provider. Grouping requires a separate operator review.
+          </p>
+          <button
+            type="button"
+            phx-click="request_provider_decision"
+            phx-target={@target}
+            phx-value-entity={@entity}
+            phx-value-request={@request_id}
+          >Request provider decision</button>
+        </div>
+        <p :if={@message} role="status">{@message}</p>
       </div>
-      <p :if={@message} role="status">{@message}</p>
       <div :if={@review} class="preview-incident-evidence">
         <.decision_review
           request_id={elem(@review, 0)}
@@ -72,7 +74,11 @@ defmodule MondekWeb.ProviderDecisionDetail do
           phx-value-request={row["request_id"]}
         >Review proposed grouping</button>
       </article>
-      <nav :if={@listing["page"] > 1 || @listing["has_more"]} aria-label="Provider decision pages">
+      <nav
+        :if={@listing["page"] > 1 || @listing["has_more"]}
+        class="preview-pager"
+        aria-label="Provider decision pages"
+      >
         <.link :if={@listing["page"] > 1} patch={@page_path.("decisions_page", @listing["page"] - 1)}>Previous</.link>
         Page {@listing["page"]}
         <.link :if={@listing["has_more"]} patch={@page_path.("decisions_page", @listing["page"] + 1)}>Next</.link>
