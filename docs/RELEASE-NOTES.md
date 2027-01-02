@@ -1,19 +1,17 @@
-# Mondek 0.0.21
+# Mondek 0.0.22
 
-Controller and SDK versions are both `0.0.21`, with Git tag `v0.0.21` and controller image tag `0.0.21`.
+Controller and SDK versions are both `0.0.22`, with Git tag `v0.0.22` and controller image tag `0.0.22`.
 
-## Upcoming upgrade after 0.0.21
+## Upgrading from 0.0.21
 
-Back up every stopped runner journal before upgrading, including runners without output context. The new journal format prevents older runners from consuming queued reports on the wrong path. See the [rollback instructions](UPGRADING.md#output-context-after-0021).
+**Back up PostgreSQL, configuration and every stopped runner journal together before upgrading.** Opening a journal upgrades it even for checks without output context. A 0.0.21 runner cannot reopen it. Upgrade the controller and [gateway routes](CONTROLLER-AUTH.md) first, then the runners. See the [upgrade and rollback instructions](UPGRADING.md#output-context-after-0021) before deployment.
 
-## Choose how quickly a check needs attention
+## Give notification decisions more context
 
-A backup failure can be Critical and still wait for email. A warning about the last available failover node can need an immediate page. [Declare urgency in Python](SDK.md#a-first-check) with `@check(..., urgency=Urgency(warn="routine", crit="immediate"))`. Individual outputs can override either level. Omitted levels inherit existing policy.
+Checks can now [declare typed context per output](../runner/README.md#optional-output-context). For example, a backup check can report whether a verified restore point is available. The controller tracks freshness and changes separately from measured health.
 
-Controller overrides take precedence. [Preview the routing project](NOTIFICATION-PROJECT.md) to check which destinations will receive each alert and whether a new configuration is still awaiting authorization. Delivery details show the winning preference. Immediate alerts bypass batching. Routine alerts group only on routes configured for batching. Existing checks without declarations keep their current routing.
+Operators can [delegate a limited set of notification choices](NOTIFICATION-PROJECT.md#delegate-choices-with-version-2) to a reviewed provider, including OpenAI Decisions. Review which facts may leave the controller and which alternatives the provider may choose. Missing required evidence, an invalid reply or a timeout keeps the ordinary fallback. Existing projects continue to route directly unless configured for delegation.
 
-## Upgrading from 0.0.20
+## Avoid redundant pages for related incidents
 
-Back up the controller database, configuration and stopped runner journals together. Upgrade the controller first and allow `POST /api/v1/runner/inventory/urgency-v1` through the [gateway](CONTROLLER-AUTH.md). Upgrade runners without adding declarations and verify fresh results first. An older controller can reject the entire declared inventory, and an incompatible saved snapshot can stop collection for that source.
-
-Prefer a controller override for timing-only changes. Editing a source can restart pending sustain timers for sibling checks and end acknowledgements on recovery. Review the [upgrade and rollback guidance](UPGRADING.md#source-urgency-after-0020) before deployment. Restoring an older database can repeat notifications accepted since the backup.
+An [approved dependency rule](RUNTIME-INCIDENT-CORRELATION.md#cover-later-children) can let a later child join a case after the parent has notified. Set `coverage_seconds` to zero for grouping alone or specify a positive window to hold a matching page temporarily. Each recipient needs a confirmed parent receipt covering the destination, severity and impacts. Notification detail shows the covering message and expiry. Existing rules keep their behavior.
