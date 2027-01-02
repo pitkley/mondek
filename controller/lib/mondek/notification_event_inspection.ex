@@ -399,6 +399,9 @@ defmodule Mondek.NotificationEventInspection do
       "exact_batch_delivery" in gates ->
         "Recheck case batch delivery"
 
+      "case_coverage" in gates ->
+        "Recheck parent notification coverage"
+
       "case_acknowledgement" in gates ->
         "Recheck case acknowledgement"
 

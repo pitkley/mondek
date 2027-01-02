@@ -150,7 +150,11 @@ defmodule MondekWeb.API.CorrelationSchemas do
     }
 
     fields = Map.merge(fields, extra)
-    S.record(fields, fields |> Map.keys() |> Enum.sort_by(&Atom.to_string/1))
+
+    S.record(
+      Map.put(fields, :coverage_seconds, %Schema{type: :integer, minimum: 0, maximum: 86400}),
+      fields |> Map.keys() |> Enum.sort_by(&Atom.to_string/1)
+    )
   end
 
   defp override_proposal do

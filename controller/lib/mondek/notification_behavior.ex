@@ -384,6 +384,7 @@ defmodule Mondek.NotificationBehavior do
         "warning_evidence" -> "a contributor reporting Warning"
         "higher_severity_delivery" -> "higher severity delivery"
         "maintenance" -> "maintenance"
+        "case_coverage" -> "parent notification coverage"
         "case_acknowledgement" -> "case acknowledgement"
         "exact_batch_delivery" -> "case delivery"
         "transport_unavailable" -> "the original notification destination to be restored"
@@ -443,6 +444,10 @@ defmodule Mondek.NotificationBehavior do
         do: "Automatic retries for the recorded notification have stopped."
       ),
       if(c.shared, do: shared_hold(c.latest)),
+      if(!c.shared && c.latest && c.latest["case_coverage"],
+        do:
+          "The parent notification was accepted for this destination. Recheck by #{time(c.latest["gated_until"])}."
+      ),
       if(
         c.latest && c.latest["kind"] == "resolved" &&
           c.latest["status"] in ["pending", "retrying"] && c.controls != [],

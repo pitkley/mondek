@@ -2273,6 +2273,8 @@ defmodule Mondek.Monitoring do
 
     delivery_enabled = Mondek.NotificationDelivery.enabled?()
 
+    proofs = Mondek.CaseCoverage.load(occurrences)
+
     # Ordinary history may expire between the bounded reads. Current and open
     # work is protected; omit a concurrently expired historical parent.
     rows =
@@ -2318,6 +2320,12 @@ defmodule Mondek.Monitoring do
             do: Mondek.CorrelationDelivery.inspect_gate(occurrence, at),
             else: eligibility
 
+        coverage =
+          if eligibility == :eligible, do: Mondek.CaseCoverage.hold(occurrence, at, proofs)
+
+        eligibility =
+          if coverage, do: {:gated, ["case_coverage"], coverage.until}, else: eligibility
+
         # A running restoration deadline takes precedence over a later
         # acknowledgement or maintenance hold, as it does at admission.
         eligibility =
@@ -2355,6 +2363,11 @@ defmodule Mondek.Monitoring do
 
         occurrence
         |> public()
+        |> Map.merge(
+          if coverage && gates == ["case_coverage"],
+            do: %{"case_coverage" => Mondek.CaseCoverage.public(coverage)},
+            else: %{}
+        )
         |> Map.merge(%{
           "destination_id" =>
             get_in(occurrence.payload, ["email", "destination_id"]) ||

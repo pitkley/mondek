@@ -36,7 +36,7 @@ defmodule MondekWeb.CorrelationAutomationPolicyAPITest do
     assert %{"id" => ^id, "revision" => 1} = put_rule(id, first, 200)
 
     assert CorrelationAutomationPolicy.approved_rules([scope]) == %{
-             scope => %{id: id, revision: 1}
+             scope => %{id: id, revision: 1, coverage_seconds: nil}
            }
 
     assert CorrelationAutomationPolicy.approved_rules([
@@ -49,8 +49,22 @@ defmodule MondekWeb.CorrelationAutomationPolicyAPITest do
 
     assert put_rule(id, first, 409)["error"]["code"] == "review_changed"
 
-    disabled = %{first | "enabled" => false, "revision" => 1, "reason" => "Revoke grouping"}
-    assert %{"id" => ^id, "revision" => 2, "enabled" => false} = put_rule(id, disabled, 200)
+    for invalid <- [-1, 86_401, "60", nil] do
+      put_rule(id, Map.merge(first, %{"revision" => 1, "coverage_seconds" => invalid}), 422)
+    end
+
+    assert %{"revision" => 2, "coverage_seconds" => 86_400} =
+             put_rule(id, Map.merge(first, %{"revision" => 1, "coverage_seconds" => 86_400}), 200)
+
+    assert [%{"coverage_seconds" => 86_400}] =
+             (build_conn() |> get(@rules) |> json_response(200))["data"]
+
+    disabled = %{first | "enabled" => false, "revision" => 2, "reason" => "Revoke grouping"}
+
+    assert %{"id" => ^id, "revision" => 3, "enabled" => false} =
+             result = put_rule(id, disabled, 200)
+
+    refute Map.has_key?(result, "coverage_seconds")
     assert CorrelationAutomationPolicy.approved_rules([scope]) == %{}
   end
 

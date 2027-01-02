@@ -8,6 +8,7 @@ defmodule Mondek.CorrelationAutomationRule do
     field :check_id, :string
     field :output_key, :string
     field :hint, :map
+    field :coverage_seconds, :integer
     field :enabled, :boolean
     field :revision, :integer
     field :reason, :string
@@ -68,7 +69,12 @@ defmodule Mondek.CorrelationAutomationPolicy do
       }
 
       if MapSet.member?(requested, scope),
-        do: Map.put(approved, scope, %{id: rule.id, revision: rule.revision}),
+        do:
+          Map.put(approved, scope, %{
+            id: rule.id,
+            revision: rule.revision,
+            coverage_seconds: rule.coverage_seconds
+          }),
         else: approved
     end)
   end
@@ -111,6 +117,7 @@ defmodule Mondek.CorrelationAutomationPolicy do
         output_key: p["output_key"],
         hint: p["hint"],
         enabled: p["enabled"],
+        coverage_seconds: p["coverage_seconds"],
         revision: revision + 1,
         reason: p["reason"],
         updated_at: at || Monitoring.now()
@@ -130,7 +137,11 @@ defmodule Mondek.CorrelationAutomationPolicy do
   defp rule!(
          %{"revision" => revision, "enabled" => enabled, "hint" => hint, "reason" => reason} = p
        ) do
-    unless map_size(p) == 7 and is_integer(revision) and revision >= 0 and is_boolean(enabled) and
+    if Map.has_key?(p, "coverage_seconds") and p["coverage_seconds"] not in 0..86400,
+      do: invalid!("Supply coverage_seconds as an integer from 0 to 86400 or omit it.")
+
+    unless map_size(Map.delete(p, "coverage_seconds")) == 7 and
+             is_integer(revision) and revision >= 0 and is_boolean(enabled) and
              Enum.all?(~w(source_id check_id output_key), &Parameters.text?(p[&1], 200)) and
              Protocol.correlation_hints?([hint]) and valid_reason?(reason),
            do: invalid!("Supply an exact source, check, output, hint, revision and reason.")
@@ -143,7 +154,10 @@ defmodule Mondek.CorrelationAutomationPolicy do
   defp rule_view(row) do
     row
     |> Monitoring.public()
-    |> Map.take(~w(id source_id check_id output_key hint enabled revision reason updated_at))
+    |> Map.take(
+      ~w(id source_id check_id output_key hint enabled revision reason updated_at coverage_seconds)
+    )
+    |> Map.reject(fn {k, v} -> k == "coverage_seconds" and is_nil(v) end)
   end
 
   def overridden?(ref) do
